@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "komapress"
-version = "1.0.0"
+version = "1.1.0"
 description = "Upright smart-panel manga & comic encoder with hybrid 1-bit/2-bit e-ink dithering for CrossPoint XTC/XTCH readers"
 readme = "README.md"
 license = "MIT"

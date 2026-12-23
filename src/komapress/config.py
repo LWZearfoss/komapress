@@ -38,6 +38,7 @@ class EncoderConfig:
     min_solo_ratio: float = 0.61
     landscape_rotation: LandscapeRotation = "cw"
     margin_pad: int = 2
+    auto_deskew: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.width, int) or isinstance(self.width, bool) or not (1 <= self.width <= 32768):
@@ -105,6 +106,7 @@ class EncoderConfig:
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
             f":msr={self.min_solo_ratio:.3f}:rot={self.landscape_rotation}:pad={self.margin_pad}"
+            f":dsk={int(self.auto_deskew)}"
         )
 
     def with_overrides(self, **kwargs: object) -> EncoderConfig:

@@ -101,8 +101,14 @@ def _can_hstack_pair(b0: list[int], b1: list[int], rtl: bool) -> bool:
     y_ov = min(b0[3], b1[3]) - max(b0[1], b1[1])
     if y_ov < 0.40 * min(h0, h1):
         return False
-    # Allow dramatic narrow vertical reaction panels beside wider partner when cleanly height-aligned
-    max_w_ratio = 3.2 if y_ov >= 0.70 * min(h0, h1) else 2.2
+    # Allow dramatic narrow vertical reaction/divider slivers beside a height-aligned tall panel
+    is_sliver = (h0 >= 2.8 * w0) or (h1 >= 2.8 * w1)
+    if is_sliver and y_ov >= 0.80 * min(h0, h1):
+        max_w_ratio = 5.5
+    elif y_ov >= 0.70 * min(h0, h1):
+        max_w_ratio = 3.2
+    else:
+        max_w_ratio = 2.2
     if max(w0, w1) > max_w_ratio * min(w0, w1):
         return False
     cx0 = (b0[0] + b0[2]) * 0.5
@@ -190,7 +196,7 @@ def pack_upright_dp(
                 ):
                     continue
 
-                cost = 1.0 + 0.90 * max(0.0, 0.85 - fill)
+                cost = 1.0 + 0.90 * max(0.0, 0.85 - fill) + 2.4 * (max(0.0, 0.36 - fill) ** 2)
                 for m, sc in enumerate(scs):
                     mag = sc / base_scale
                     solo_mag = solo_scales[i + m] / base_scale
@@ -263,7 +269,7 @@ def compose_screen(
         tot_w = ordered[0][1] + ordered[1][1] + eff_gap
         if tot_w > target_w:
             over = tot_w - target_w
-            eff_gap = max(2, eff_gap - over)
+            eff_gap = max(min(eff_gap, 2), eff_gap - over)
             tot_w = ordered[0][1] + ordered[1][1] + eff_gap
             if tot_w > target_w:
                 idx_max = 0 if ordered[0][1] >= ordered[1][1] else 1

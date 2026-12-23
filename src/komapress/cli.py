@@ -95,6 +95,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         threshold=args.threshold,
         split_spreads=not args.no_split_spreads,
         landscape_rotation=args.landscape_rot,
+        auto_deskew=not args.no_deskew,
     )
 
     sources = _discover_inputs([Path(x) for x in args.inputs])
@@ -183,6 +184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--strength", type=float, default=0.94, help="Dither error diffusion strength (default: 0.94).")
     p_conv.add_argument("--threshold", type=float, default=128.0, help="1-bit quantization threshold (default: 128.0).")
     p_conv.add_argument("--no-split-spreads", action="store_true", help="Disable automatic double-page spread splitting.")
+    p_conv.add_argument("--no-deskew", action="store_true", help="Disable automatic small-angle deskew for crooked scans.")
     p_conv.add_argument("--landscape-rot", choices=("cw", "ccw"), default="cw", help="Rotation for landscape_halves.")
     p_conv.add_argument("--title", default="", help="Volume title embedded in XTC metadata.")
     p_conv.add_argument("--author", default="", help="Author embedded in XTC metadata.")

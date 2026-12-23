@@ -9,15 +9,16 @@
 ## Key Features
 
 - **Upright Smart-Panel DP Packing (`1–4 panels/screen`)**
-  - Closed-form uniform relative magnification solver (`_solve_vstack_scales` / `_solve_hstack_scales`) with strict original-page row-affinity (`hstack` only for genuine side-by-side panels).
+  - Closed-form uniform relative magnification solver (`_solve_vstack_scales` / `_solve_hstack_scales`) with strict original-page row-affinity (`hstack` only for genuine side-by-side panels, including narrow vertical divider slivers up to 5.5× ratio beside height-aligned partners) and quadratic low-fill orphan avoidance.
   - Exact RTL manga & LTR Western comic reading order, including automatic **dual-column 4-koma (yonkoma)** column-first recognition.
   - Zero-zoom & orphan low-fill collapse (never wastes page turns when splitting gives negligible magnification).
   - Handles both continuous ultra-tall webtoons (full-width Suri strips) and multi-panel short-strip webtoons.
   - Optional `whole` and `landscape_halves` (`cw`/`ccw`) layout modes.
-- **Unified Multi-Gutter Panel Detection**
+- **Unified Multi-Gutter Panel Detection & Scan Rescue**
   - **White gutters:** 3-pass border-validated XY-cut + C-accelerated 8-connected component splitter with straight-border verification for interlocking/pinwheel/wavy layouts (never fragments borderless organic illustrations).
-  - **Black & Gray flashback gutters:** Solid black gutters (`bg=0` sleek letterboxing), post-validation dark-column sub-splitting, and perimeter-verified gray-gutter flashbacks.
-  - **Speech-bubble, caption & foreground protection:** Localized sliding-window cut veto protects straddling white bubbles, narration boxes, white-on-black text, and wide foreground faces, with zero-deletion minimum-ink seams and a mathematical `<2.2%` zero-ink-loss invariant.
+  - **Black & Gray flashback gutters:** Solid black gutters (`bg=0` sleek letterboxing) with white-on-black chapter typography protection, post-validation dark-column sub-splitting, and perimeter-verified gray-gutter flashbacks.
+  - **Speech-bubble, caption & foreground protection:** Localized sliding-window cut veto (across both XY-cut and 8-CC paths, including borderless inter-line bubbles and tall vertical CJK bubbles) protects straddling white bubbles, narration boxes, white-on-black text, and wide foreground faces, with a mathematical `<2.2%` zero-ink-loss invariant.
+  - **Automatic crooked-scan deskew & spread bubble avoidance:** Fast small-angle skew detection (`±0.6°..±3.8°`, disable via `--no-deskew`) rescues tilted tankōbon scans (both white- and black-gutter) with zero corner clipping, while double-page and 3-page foldout spreads automatically shift seams off multi-line center-fold speech bubbles without false triggers on crosshatching or speedlines.
   - **Title & cover safety:** Sparse-page protection and title-banner anti-shredding prevent covers, TOCs, and giant chapter logos from being sliced into isolated letters.
 - **Hybrid 1-bit Tone + Text Renderer (`csrc/eink_fast.c`)**
   - **93% tonal fidelity** via register-carried Serpentine Floyd-Steinberg (`strength=0.94`, `gamma=1.06`, `thr=128`), keeping pure paper `[248..255]` spotless white and pure ink `[0..9]` solid black.
@@ -70,7 +71,7 @@ Benchmarked with the native C11 accelerator (`gcc -O3 -std=c11`) on a 10-chapter
 | 10-chapter volume build (6 threads) | **~1.9 s** | 660 rendered screens (~350 screens/sec, 33.4 MB `.xtc`) |
 | 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~1.1 ms / screen** | Register-carried 2-row L1 sliding buffer |
 | 1-bit Hybrid + Bubble-Clean (`552×768`) | **~3.9 ms / screen** | L1-streaming 20 KB arena, zero full-frame allocations |
-| Full synthetic test suite (58 tests) | **0.90 s** | Bit-exact parity verified against pure-NumPy fallback |
+| Full synthetic test suite (61 tests) | **~1.1 s** | Bit-exact parity verified against pure-NumPy fallback |
 
 ---
 

@@ -53,13 +53,19 @@ def test_non_vacuous_hstack_trigger_and_pixel_placement(rtl: bool):
     assert left_half_mean < 90.0 and right_half_mean > 160.0
 
 
-def test_narrow_reaction_panel_hstacks_with_wider_partner():
-    """Height-aligned side-by-side vertical panels up to 3.2x width ratio MUST be allowed to hstack."""
+def test_narrow_reaction_and_skinny_sliver_hstacks_with_wider_partner():
+    """Height-aligned side-by-side vertical panels (including dramatic skinny vertical slivers up to 5.5x ratio)
+    MUST hstack beside their tall neighbor instead of emitting a lonely 18%-fill sliver screen."""
     im = Image.new("L", (1000, 1400), 255)
-    # 2.8x width ratio (120px narrow dramatic text strip beside 330px tall panel), exact same height!
+    # 2.8x width ratio
     boxes = [[550, 40, 670, 880], [180, 40, 510, 880], [40, 920, 960, 1360]]
     screens = pack_upright_dp(im, boxes, rtl=True, target_w=552, target_h=768)
     assert any(lay == "hstack" for _, _, lay in screens), f"Expected narrow+wide hstack, got {screens}"
+
+    # 4.2x skinny vertical divider sliver (80x700) beside tall campfire panel (340x700)
+    boxes_sliv = [[540, 40, 880, 740], [440, 40, 520, 740], [40, 780, 960, 1360]]
+    screens_sliv = pack_upright_dp(im, boxes_sliv, rtl=True, target_w=552, target_h=768)
+    assert any(lay == "hstack" for _, _, lay in screens_sliv), f"Skinny vertical sliver failed hstack: {screens_sliv}"
 
 
 def test_short_panel_webtoon_stacks_multiple_panels_per_screen():
@@ -122,6 +128,15 @@ def test_compose_screen_overflow_survival():
     )
     assert composed.shape == (768, 552)
     assert (composed[-6:, 50:500] < 128).any()
+
+    # hstack with gap=0 and rounding overflow MUST NOT inject a spurious 2px gap
+    arr_h = np.full((400, 600), 60, dtype=np.uint8)
+    g_h = Image.fromarray(arr_h, "L")
+    c_h = np.asarray(
+        compose_screen(g_h, [[0, 0, 277, 400], [280, 0, 557, 400]], [1.0, 1.0], "hstack", target_w=552, target_h=768, gap=0)
+    )
+    assert c_h.shape == (768, 552)
+    assert np.all(c_h[250:500, :] < 128)
 
 
 @pytest.mark.parametrize("slug", ["eego-a4", "xteink-x4", "xteink-x3", "kindle-basic"])

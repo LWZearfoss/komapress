@@ -19,6 +19,7 @@ from komapress.config import EncoderConfig
 from komapress.dither import XTC_PAGE_HEADER_SIZE, render_canvas_to_page
 from komapress.image_ops import (
     decode_gray_image,
+    estimate_skew_angle,
     is_valid_archive_image,
     natural_sort_key,
     normalize_levels,
@@ -102,6 +103,36 @@ def encode_image_to_canvases(img_bytes: bytes, config: EncoderConfig | None = No
                 min_solo_ratio=cfg.min_solo_ratio,
                 gap=cfg.panel_gap,
             )
+            # Automatic crooked-scan deskew: ONLY when straight packing collapsed to 1 whole screen
+            # (either p=1 or unsplit full-width strips from mild 1.0..1.6 deg skew) AND a small global
+            # rotation unlocks genuine multi-panel zoomed screens!
+            if cfg.auto_deskew and len(screens) == 1 and screens[0][2] == "whole":
+                ang = estimate_skew_angle(bp)
+                if ang != 0.0:
+                    rot_raw = bp.rotate(ang, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=bg_val)
+                    # On black-gutter pages preserve enough outer black border so detect_panels'
+                    # perimeter black-gutter check succeeds after rotation.
+                    rot_pad = (
+                        max(cfg.margin_pad, int(round(0.025 * min(rot_raw.size))))
+                        if bg_val == 0
+                        else cfg.margin_pad
+                    )
+                    rot = trim_margins(rot_raw, pad=rot_pad)
+                    r_boxes, r_bg = detect_panels(rot, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height)
+                    if len(r_boxes) >= max(3, len(boxes) + 2):
+                        r_screens = pack_upright_dp(
+                            rot,
+                            r_boxes,
+                            rtl=cfg.rtl,
+                            target_w=cfg.width,
+                            target_h=cfg.height,
+                            target_zoom=cfg.target_zoom,
+                            max_zoom=cfg.max_zoom,
+                            min_solo_ratio=cfg.min_solo_ratio,
+                            gap=cfg.panel_gap,
+                        )
+                        if len(r_screens) >= 2:
+                            bp, boxes, bg_val, screens = rot, r_boxes, r_bg, r_screens
             for grp, scs, layout in screens:
                 canvases.append(
                     compose_screen(

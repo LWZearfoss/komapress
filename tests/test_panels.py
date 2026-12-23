@@ -93,6 +93,31 @@ def test_bleeding_and_pass1_interline_speech_bubbles_never_sliced():
         for b in b2:
             assert not (730 <= b[1] <= 790 and b[0] < 730 and b[2] > 470), f"Pass-1 sliced bubble (outlined={outlined}): {b2}"
 
+    # Borderless inter-line bubble whose white gap physically disconnects top & bottom 8-CC components:
+    # NEITHER XY-cut NOR _cc_split_box may slice through the borderless speech bubble!
+    im_cc = Image.new("L", (1000, 1400), 255)
+    drc = ImageDraw.Draw(im_cc)
+    drc.rectangle([40, 40, 960, 680], fill=190, outline=0, width=6)
+    drc.rectangle([40, 700, 960, 1360], fill=180, outline=0, width=6)
+    drc.rectangle([380, 610, 620, 770], fill=255)  # borderless white bubble bridging y=680..700
+    for x in range(400, 600, 10):
+        drc.rectangle([x, 625, x + 4, 678], fill=12)  # connected to top panel
+        drc.rectangle([x, 702, x + 4, 755], fill=12)  # connected to bottom panel
+    boxes_cc, _ = detect_panels(im_cc, rtl=True)
+    assert len(boxes_cc) == 1, f"_cc_split_box bypassed borderless bubble veto: {boxes_cc}"
+
+    # Vertical Japanese-style text bubble cut along vertical gutter (axis=1) MUST also be vetoed!
+    im_v = Image.new("L", (1000, 1400), 255)
+    drv = ImageDraw.Draw(im_v)
+    drv.rectangle([40, 40, 490, 1360], fill=185, outline=0, width=6)
+    drv.rectangle([510, 40, 960, 1360], fill=180, outline=0, width=6)
+    drv.rectangle([420, 450, 580, 950], fill=255, outline=0, width=2)
+    for y in range(470, 930, 12):
+        drv.rectangle([435, y, 488, y + 5], fill=12)
+        drv.rectangle([512, y, 565, y + 5], fill=12)
+    boxes_v, _ = detect_panels(im_v, rtl=True)
+    assert len(boxes_v) == 1, f"Vertical Japanese-style text bubble sliced along axis=1: {boxes_v}"
+
 
 def test_prose_notes_page_not_shredded_into_paragraphs():
     """A full page of dense multi-line prose text (no continuous panel borders) MUST remain intact p=1."""
@@ -156,6 +181,19 @@ def test_black_gutter_and_dark_striped_panels():
     im_striped = make_dark_striped_black_gutter_page()
     boxes_s, bg_s = detect_panels(im_striped, rtl=True)
     assert bg_s == 0 and len(boxes_s) == 3
+
+    # White-on-black chapter title typography page (~45% black gaps between giant white letters)
+    # MUST stay intact p=1 (bg=0) instead of splitting title lines into shifted colliding strips!
+    dark_title = Image.new("L", (1000, 1450), 0)
+    dr = ImageDraw.Draw(dark_title)
+    for row_y, row_h in [(160, 160), (420, 140), (720, 380)]:
+        for lx in range(80, 900, 110):
+            # Giant white block letter strokes with ~50% black background gaps between letters
+            dr.rectangle([lx, row_y, lx + 26, row_y + row_h], fill=250)
+            dr.rectangle([lx + 52, row_y, lx + 74, row_y + row_h], fill=250)
+            dr.rectangle([lx, row_y + row_h // 2 - 12, lx + 74, row_y + row_h // 2 + 12], fill=250)
+    boxes_dt, bg_dt = detect_panels(dark_title, rtl=True)
+    assert len(boxes_dt) == 1 and bg_dt == 0, f"White-on-black title page falsely split: {boxes_dt}"
 
 
 def test_gray_gutter_flashback_and_flat_gray_l_shape_protection():
@@ -230,3 +268,20 @@ def test_cc_split_dense_noise_speed_guard():
     g = rng.integers(0, 255, size=(1600, 1200), dtype=np.uint8)
     cm = np.ascontiguousarray(g < 205, dtype=np.uint8)
     assert _cc_split_box(g, cm, [0, 0, 1200, 1600], 1200 * 1600, rtl=True) == [[0, 0, 1200, 1600]]
+
+
+def test_high_dpi_borderless_vertical_cjk_bubble_protected():
+    """A high-DPI (2400x3400) page with a 40px vertical gutter bridged by a borderless vertical
+    bubble MUST stay intact (scale-invariant borderless inter-line gap veto)."""
+    im = Image.new("L", (2400, 3400), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([80, 80, 1180, 3320], fill=190, outline=10, width=8)
+    dr.rectangle([1220, 80, 2320, 3320], fill=175, outline=10, width=8)
+    # Borderless pure-white vertical speech bubble spanning x=1040..1360 with 40px center gap between two text columns
+    dr.rectangle([1040, 900, 1360, 2300], fill=255)
+    for col_x0, col_x1 in [(1060, 1180), (1220, 1340)]:
+        for y in range(940, 2240, 32):
+            for x in range(col_x0, col_x1 - 8, 14):
+                dr.rectangle([x, y, x + 6, y + 18], fill=10)
+    boxes, _ = detect_panels(im, rtl=True)
+    assert len(boxes) == 1, f"High-DPI borderless vertical bubble sliced into {len(boxes)} boxes: {boxes}"

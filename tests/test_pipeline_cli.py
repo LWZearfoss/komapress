@@ -107,6 +107,13 @@ def test_cli_devices_convert_inspect_single_image_and_error_handling(tmp_path: P
     assert cli_main(["convert", str(single_png), "-o", str(out_single)]) == 0
     assert inspect_xtc(out_single).page_count >= 2
 
+    # --no-deskew CLI flag disables automatic crooked-scan deskew
+    tilted_png = tmp_path / "tilted.png"
+    p1.rotate(2.4, fillcolor=255).save(tilted_png, format="PNG")
+    out_nodsk = tmp_path / "tilted_nodsk.xtc"
+    assert cli_main(["convert", str(tilted_png), "-o", str(out_nodsk), "--no-deskew"]) == 0
+    assert inspect_xtc(out_nodsk).page_count == 1
+
     # Landscape-halves + 2-bit XTCH + LTR CLI combo
     out_xtch = tmp_path / "out_land.xtch"
     rc2 = cli_main([

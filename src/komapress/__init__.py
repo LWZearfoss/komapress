@@ -9,6 +9,7 @@ from komapress.dither import render_canvas_to_page
 from komapress.image_ops import (
     IMAGE_EXTS,
     decode_gray_image,
+    estimate_skew_angle,
     is_valid_archive_image,
     natural_sort_key,
     normalize_levels,
@@ -33,7 +34,7 @@ from komapress.xtc import (
     read_xtc_page,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "__version__",
@@ -54,6 +55,7 @@ __all__ = [
     "encode_chapter_source",
     "encode_image_bytes",
     "encode_image_to_canvases",
+    "estimate_skew_angle",
     "get_device_preset",
     "get_or_encode_chapter_cached",
     "infer_canvas_bg",

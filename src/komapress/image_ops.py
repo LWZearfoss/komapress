@@ -210,10 +210,123 @@ def _find_best_vertical_seam(arr: np.ndarray, target_x: float, lo: int, hi: int)
     return lo + best_idx, float(unif[best_idx]) >= 0.90
 
 
+def _col_slices_bubble(arr: np.ndarray, x: int) -> bool:
+    """High-precision detector for a multi-line white speech bubble / caption box straddling vertical fold `x`.
+
+    Requires >= 3 uniform-height horizontal text bands separated by pure-white inter-line gaps,
+    with crisp letter-stroke density, horizontal transitions, AND internal vertical stroke variation
+    on BOTH flanks over a clean paper-white background (low midtone). Rejects crosshatching,
+    solid/dashed speedlines, hair, clothing folds, and halftone shading.
+    """
+    H, W = arr.shape
+    half = 24
+    x0, x1 = max(0, x - half), min(W, x + half + 1)
+    if x1 - x0 < 40 or H < 90:
+        return False
+    strip = arr[:, x0:x1]
+    rel_x = x - x0
+    dark = strip < 140
+    mid = (strip >= 140) & (strip < 228)
+    white_row = (strip >= 230).sum(axis=1) >= (strip.shape[1] - 1)
+    win = 150
+    for y0 in range(0, max(1, H - win + 1), 30):
+        y1 = min(H, y0 + win)
+        w_sub = strip[y0:y1]
+        if float((w_sub >= 230).mean()) < 0.48:
+            continue
+        if float(mid[y0:y1].mean()) > 0.12:
+            continue
+        wr = white_row[y0:y1]
+        if float(wr.mean()) < 0.12:
+            continue
+        lines: list[tuple[int, int, int]] = []
+        i = 0
+        n = len(wr)
+        while i < n:
+            if wr[i]:
+                i += 1
+                continue
+            j = i
+            while j < n and not wr[j]:
+                j += 1
+            lh = j - i
+            if 7 <= lh <= 38:
+                l_band = dark[y0 + i : y0 + j, :rel_x]
+                r_band = dark[y0 + i : y0 + j, rel_x + 1 :]
+                if l_band.shape[1] >= 14 and r_band.shape[1] >= 14:
+                    ld = float(l_band.mean())
+                    rd = float(r_band.mean())
+                    tl = float((l_band[:, 1:] != l_band[:, :-1]).mean())
+                    tr = float((r_band[:, 1:] != r_band[:, :-1]).mean())
+                    vl = float((l_band[1:, :] != l_band[:-1, :]).mean())
+                    vr = float((r_band[1:, :] != r_band[:-1, :]).mean())
+                    if (
+                        0.16 <= ld <= 0.62
+                        and 0.16 <= rd <= 0.62
+                        and tl >= 0.06
+                        and tr >= 0.06
+                        and vl >= 0.005
+                        and vr >= 0.005
+                    ):
+                        lines.append((i, j, lh))
+            i = j
+        if len(lines) >= 3:
+            lhs = [lh for _, _, lh in lines]
+            gaps = [lines[k + 1][0] - lines[k][1] for k in range(len(lines) - 1)]
+            if max(lhs) <= 2.3 * min(lhs) and all(1 <= g <= 26 for g in gaps):
+                return True
+    return False
+
+
+def _shift_seam_off_bubble(arr: np.ndarray, mid: int, lo_lim: int, hi_lim: int) -> tuple[int, bool, bool]:
+    """If binding fold `mid` slices or grazes a speech bubble, shift `mid` cleanly past the bubble's
+    outer edge within `[lo_lim, hi_lim]`.
+
+    Uses a full `±28px` clearance kernel around each candidate cut position (matching `_col_slices_bubble`'s
+    24px flank radius plus border margin, so `not _is_clear(p)` is the exact morphological dilation
+    `[bx0 - 4, bx1 + 4]` of every bubble). This guarantees word-space gaps inside a bubble, edges near
+    `mid`, wide bubbles exceeding `[lo_lim, hi_lim]`, and flanking adjacent bubbles are never sliced
+    with zero overlap.
+    Returns `(adjusted_mid, shifted, seam_is_bubble_clear)`.
+    """
+    W = arr.shape[1]
+    cache: dict[int, bool] = {}
+
+    def _hit(x: int) -> bool:
+        if x < 0 or x >= W:
+            return False
+        res = cache.get(x)
+        if res is None:
+            res = _col_slices_bubble(arr, x)
+            cache[x] = res
+        return res
+
+    def _is_clear(p: int) -> bool:
+        if p - 28 < 0 or p + 28 >= W:
+            return False
+        for k in (-28, -20, -12, -4, 0, 4, 12, 20, 28):
+            if _hit(p + k):
+                return False
+        return True
+
+    if _is_clear(mid):
+        return mid, False, True
+
+    max_r = max(mid - lo_lim, hi_lim - mid)
+    for d in range(6, max_r + 1, 6):
+        if mid - d >= lo_lim and _is_clear(mid - d):
+            return mid - d, True, True
+        if mid + d <= hi_lim and _is_clear(mid + d):
+            return mid + d, True, True
+    return mid, False, False
+
+
 def split_spread_smart(gray: Image.Image, rtl: bool = True) -> list[Image.Image]:
     """Split a double-page (or 3-page foldout) spread along the quietest binding seam(s).
 
-    Adds a subtle 1.2% overlap ONLY when artwork crosses a fold (seam uniformity < 90%).
+    - Automatically shifts a binding seam off any straddling multi-line speech bubble (within 42%..58%)
+      so dialogue near the center fold is never truncated mid-word — even across white center gutters.
+    - Adds a subtle 1.2% overlap ONLY when continuous artwork (or an unshiftable wide bubble) crosses a fold.
     """
     w, h = gray.size
     if w < 16 or h < 2:
@@ -228,15 +341,81 @@ def split_spread_smart(gray: Image.Image, rtl: bool = True) -> list[Image.Image]
     if w > h * 2.15 and w >= 48:
         c1, clean1 = _find_best_vertical_seam(arr, w / 3.0, int(w * 0.30), int(w * 0.37))
         c2, clean2 = _find_best_vertical_seam(arr, 2.0 * w / 3.0, int(w * 0.63), int(w * 0.70))
-        ov1 = 0 if clean1 else int(round(w * 0.012))
-        ov2 = 0 if clean2 else int(round(w * 0.012))
+        c1, sh1, clr1 = _shift_seam_off_bubble(arr, c1, max(1, int(w * 0.27)), min(w - 2, int(w * 0.40)))
+        c2, sh2, clr2 = _shift_seam_off_bubble(arr, c2, max(c1 + 4, int(w * 0.60)), min(w - 2, int(w * 0.73)))
+        ov1 = 0 if (sh1 or (clean1 and clr1)) else int(round(w * 0.012))
+        ov2 = 0 if (sh2 or (clean2 and clr2)) else int(round(w * 0.012))
         p_left = gray.crop((0, 0, min(w, c1 + ov1), h))
         p_mid = gray.crop((max(0, c1 - ov1), 0, min(w, c2 + ov2), h))
         p_right = gray.crop((max(0, c2 - ov2), 0, w, h))
         return [p_right, p_mid, p_left] if rtl else [p_left, p_mid, p_right]
 
     mid, clean_seam = _find_best_vertical_seam(arr, w / 2.0, int(w * 0.47), int(w * 0.53))
-    ov = 0 if clean_seam else int(round(w * 0.012))
+    mid, shifted, mid_clear = _shift_seam_off_bubble(arr, mid, max(1, int(w * 0.42)), min(w - 2, int(w * 0.58)))
+    # When shifted directly to a bubble's outer edge, use 0 overlap so the other half doesn't get a chopped edge
+    ov = 0 if (shifted or (clean_seam and mid_clear)) else int(round(w * 0.012))
     left = gray.crop((0, 0, min(w, mid + ov), h))
     right = gray.crop((max(0, mid - ov), 0, w, h))
     return [right, left] if rtl else [left, right]
+
+
+def estimate_skew_angle(gray: Image.Image) -> float:
+    """Fast (~1–2 ms) small-angle skew detector for crooked book scans (±0.6°..±3.8°).
+
+    Returns a non-zero correction angle ONLY when a global rotation produces a dramatic jump in
+    clean orthogonal horizontal gutters (preventing false triggers on intentionally slanted art
+    or continuous ultra-tall webtoon strips).
+    """
+    w, h = gray.size
+    if w < 180 or h < 220 or h < w * 1.15 or h > w * 2.5:
+        return 0.0
+    tw = 320
+    th = max(1, int(round(tw * h / float(w))))
+    sm = gray.resize((tw, th), Image.Resampling.BILINEAR)
+    sm_a = np.asarray(sm, dtype=np.uint8)
+
+    # Determine page gutter background first so content-density check works on BOTH white & black gutters
+    border = np.concatenate([sm_a[:4, :].ravel(), sm_a[-4:, :].ravel(), sm_a[:, :4].ravel(), sm_a[:, -4:].ravel()])
+    fill_bg = 0 if float(np.median(border)) < 40.0 else 255
+    content_frac = float((sm_a > 32).mean()) if fill_bg == 0 else float((sm_a < 205).mean())
+    if not (0.08 <= content_frac <= 0.94):
+        return 0.0
+
+    # Measure clean horizontal gutter rows inside the middle 80% of page height
+    y_lo, y_hi = int(0.10 * th), int(0.90 * th)
+
+    def _gutter_score(arr_u8: np.ndarray) -> int:
+        mid_band = arr_u8[y_lo:y_hi, :]
+        if fill_bg == 0:
+            return int(((mid_band > 32).mean(axis=1) <= 0.015).sum())
+        return int(((mid_band < 205).mean(axis=1) <= 0.015).sum())
+
+    base_score = _gutter_score(sm_a)
+    best_ang = 0.0
+    best_score = base_score
+    # Dense 0.4-degree coarse sweep removes half-grid blind spots on 3-row pages
+    for step in (-9, -8, -7, -6, -5, -4, -3, -2, 2, 3, 4, 5, 6, 7, 8, 9):
+        ang = step * 0.4
+        rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
+        sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
+        if sc > best_score:
+            best_score = sc
+            best_ang = ang
+
+    if best_ang == 0.0 or best_score <= base_score + 2:
+        return 0.0
+
+    # Fine-tune within ±0.2° around best coarse angle BEFORE applying the strict acceptance gate
+    refined_ang = best_ang
+    refined_score = best_score
+    for delta in (-0.2, -0.1, 0.1, 0.2):
+        ang = round(best_ang + delta, 2)
+        rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
+        sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
+        if sc > refined_score:
+            refined_score = sc
+            refined_ang = ang
+
+    if refined_score < base_score + 10 or refined_score < int(round(2.2 * max(4, base_score))):
+        return 0.0
+    return refined_ang

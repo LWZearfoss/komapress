@@ -168,15 +168,18 @@ def _cut_slices_speech_bubble(
     if span < 20:
         return False
 
+    dpi_scale = max(1.0, max(H, W) / 1450.0)
+    flank_d = max(22, int(round(20 * dpi_scale)))
+    pad_d = flank_d + 2
     if axis == 0:
-        r0 = max(0, s - 24)
-        r1 = min(H, e + 24)
+        r0 = max(0, s - pad_d)
+        r1 = min(H, e + pad_d)
         patch = g[r0:r1, a0:a1]
         bs = s - r0
         be = e - r0
     else:
-        c0 = max(0, s - 24)
-        c1 = min(W, e + 24)
+        c0 = max(0, s - pad_d)
+        c1 = min(W, e + pad_d)
         patch = g[a0:a1, c0:c1].T
         bs = s - c0
         be = e - c0
@@ -195,10 +198,11 @@ def _cut_slices_speech_bubble(
     # (0 dark pixels inside `in_cut`, bright white paper on both sides with aligned text strokes
     # and NO continuous dark panel border separating them!)
     if not dark_cols.any():
-        if (be - bs) > 36:
+        max_gap = max(36, int(0.025 * max(H, W)))
+        if (be - bs) > max_gap:
             return False
-        sa_all = patch[max(0, bs - 22) : max(1, bs), :]
-        sb_all = patch[min(depth - 1, be) : min(depth, be + 22), :]
+        sa_all = patch[max(0, bs - flank_d) : max(1, bs), :]
+        sb_all = patch[min(depth - 1, be) : min(depth, be + flank_d), :]
         if sa_all.size == 0 or sb_all.size == 0:
             return False
         both_dark = (sa_all < 150).any(axis=0) & (sb_all < 150).any(axis=0)
@@ -206,32 +210,36 @@ def _cut_slices_speech_bubble(
             return False
         bxs = np.flatnonzero(both_dark)
         b_clusters: list[tuple[int, int]] = []
+        merge_gap = max(16, int(round(14 * dpi_scale)))
         cs, ce = int(bxs[0]), int(bxs[0])
         for x in bxs[1:]:
             xi = int(x)
-            if xi - ce <= 16:
+            if xi - ce <= merge_gap:
                 ce = xi
             else:
                 b_clusters.append((cs, ce + 1))
                 cs, ce = xi, xi
         b_clusters.append((cs, ce + 1))
+        min_t = max(0.015, 0.04 / dpi_scale)
         for cx0, cx1 in b_clusters:
             cw = cx1 - cx0
-            if not (24 <= cw <= 340):
+            if not (24 <= cw <= max(340, int(0.60 * L))):
                 continue
             sa = sa_all[:, cx0:cx1]
             sb = sb_all[:, cx0:cx1]
-            # Bordered panel edges right at bs-1 or be have continuous dark lines (>=42% dark) -> NOT a bubble!
-            edge_a = patch[max(0, bs - 3) : max(1, bs), cx0:cx1]
-            edge_b = patch[min(depth - 1, be) : min(depth, be + 3), cx0:cx1]
-            if float((edge_a < 155).mean(axis=1).max()) >= 0.42 or float((edge_b < 155).mean(axis=1).max()) >= 0.42:
+            # Bordered panel edges right at bs-1 or be have a continuous straight dark line -> NOT a bubble!
+            edge_a = patch[max(0, bs - 3) : max(1, bs), cx0:cx1] < 155
+            edge_b = patch[min(depth - 1, be) : min(depth, be + 3), cx0:cx1] < 155
+            has_border_a = any(_line_is_continuous_border(edge_a[r], 0.50) for r in range(edge_a.shape[0]))
+            has_border_b = any(_line_is_continuous_border(edge_b[r], 0.50) for r in range(edge_b.shape[0]))
+            if has_border_a or has_border_b:
                 continue
             swa, swb = float((sa >= 232).mean()), float((sb >= 232).mean())
             sda, sdb = float((sa < 150).mean()), float((sb < 150).mean())
-            if swa >= 0.50 and swb >= 0.50 and 0.04 <= sda <= 0.45 and 0.04 <= sdb <= 0.45:
+            if swa >= 0.45 and swb >= 0.45 and 0.04 <= sda <= 0.52 and 0.04 <= sdb <= 0.52:
                 ta = float(((sa[:, 1:] < 155) != (sa[:, :-1] < 155)).mean())
                 tb = float(((sb[:, 1:] < 155) != (sb[:, :-1] < 155)).mean())
-                if ta >= 0.04 and tb >= 0.04:
+                if ta >= min_t and tb >= min_t:
                     return True
         return False
 
@@ -301,10 +309,11 @@ def _cut_slices_speech_bubble(
             return True
 
         # Mode 2: Between-word / between-line cut inside an enclosed white bubble or narration box
+        # (Scale-invariant upper bound handles tall vertical Japanese speech bubbles & high-DPI scans!)
         if idx_c + 1 < len(clusters):
             nx0, _nx1 = clusters[idx_c + 1]
             gap_w = nx0 - x1
-            if 22 <= gap_w <= 340:
+            if 22 <= gap_w <= max(340, int(0.60 * L)):
                 mid_white = float((in_cut[:, x1:nx0] >= 232).mean())
                 if mid_white >= 0.90:
                     sa = patch[max(0, bs - 22) : max(1, bs), x1:nx0]
@@ -569,6 +578,7 @@ def _cc_split_box(
             if ov > 0.15 * min_a:
                 return [box]
 
+    # Verify zero-ink-loss inside this box
     sub_cov = np.zeros((h, w), dtype=bool)
     for bx0, by0, bx1, by1 in keep:
         sub_cov[by0 - y0 : by1 - y0, bx0 - x0 : bx1 - x0] = True
@@ -576,6 +586,28 @@ def _cc_split_box(
     tot_ink = int(sub_b.sum())
     if tot_ink > 0 and int((sub_b & ~sub_cov).sum()) / float(tot_ink) > 0.025:
         return [box]
+
+    # Guard against bypassing speech-bubble veto when a borderless inter-line white gap disconnects
+    # an upper and lower half into two separate 8-CC components!
+    max_cc_gap = max(36, int(0.025 * max(g.shape[0], g.shape[1])))
+    for i in range(len(keep)):
+        for j in range(i + 1, len(keep)):
+            a, c = keep[i], keep[j]
+            # Check vertical adjacency (horizontal gap between a and c)
+            x_ov0, x_ov1 = max(a[0], c[0]), min(a[2], c[2])
+            if x_ov1 - x_ov0 >= 40:
+                if 0 <= c[1] - a[3] <= max_cc_gap and _cut_slices_speech_bubble(g, 0, a[3], c[1], x_ov0, x_ov1):
+                    return [box]
+                if 0 <= a[1] - c[3] <= max_cc_gap and _cut_slices_speech_bubble(g, 0, c[3], a[1], x_ov0, x_ov1):
+                    return [box]
+            # Check horizontal adjacency (vertical gap between a and c)
+            y_ov0, y_ov1 = max(a[1], c[1]), min(a[3], c[3])
+            if y_ov1 - y_ov0 >= 40:
+                if 0 <= c[0] - a[2] <= max_cc_gap and _cut_slices_speech_bubble(g, 1, a[2], c[0], y_ov0, y_ov1):
+                    return [box]
+                if 0 <= a[0] - c[2] <= max_cc_gap and _cut_slices_speech_bubble(g, 1, c[2], a[0], y_ov0, y_ov1):
+                    return [box]
+
     return _order_boxes(keep, rtl=rtl, tol=max(6, int(round(0.012 * max(w, h)))))
 
 
@@ -866,7 +898,13 @@ def detect_panels(
                     and ((b[2] - b[0]) * (b[3] - b[1])) / float(page_area) >= 0.03
                 ]
                 if len(dkeep) >= 2:
-                    bright_panels = sum(1 for b in dkeep if float(g[b[1]:b[3], b[0]:b[2]].mean()) >= 95.0)
+                    # Require genuine filled bright panels (>=60% non-black interior), rejecting
+                    # white-on-black title typography pages where ~45-55% of each box is black between letters!
+                    bright_panels = sum(
+                        1 for b in dkeep
+                        if float(g[b[1]:b[3], b[0]:b[2]].mean()) >= 95.0
+                        and float((g[b[1]:b[3], b[0]:b[2]] > 35).mean()) >= 0.60
+                    )
                     if bright_panels >= 2 and _dropped_ink_fraction(black_content_u8, dkeep) <= 0.022:
                         return _order_boxes(dkeep, rtl=rtl, tol=tol), 0
 
