@@ -14,6 +14,7 @@ from komapress._geom import (
     WHITE_TEXT_THR,
     border_col_mask,
     cluster_indices,
+    find_runs,
     has_continuous_border_in_band,
     line_is_continuous_border,
 )
@@ -199,22 +200,9 @@ def _is_local_dust_sealed(
 
 
 def _veto_direct_or_vertical_note_crossing(
-    patch: np.ndarray,
-    tr_src: np.ndarray,
-    side_a: np.ndarray,
-    side_b: np.ndarray,
-    bs: int,
-    be: int,
-    depth: int,
-    L: int,
-    x0: int,
-    x1: int,
-    lx0: int,
-    lx1: int,
-    pad_x: int,
-    flank_d: int,
-    mode1b_min_cw: int,
-    mode1b_max_cw: int,
+    patch: np.ndarray, tr_src: np.ndarray, side_a: np.ndarray, side_b: np.ndarray,
+    bs: int, be: int, depth: int, L: int, x0: int, x1: int, lx0: int, lx1: int,
+    pad_x: int, flank_d: int, mode1b_min_cw: int, mode1b_max_cw: int,
 ) -> bool:
     """Mode 1 (direct ink crossing inside white/light-toned bubble/title) & Mode 1b (vertical margin notes)."""
     sub_band = tr_src[:, lx0:lx1]
@@ -304,18 +292,9 @@ def _veto_continuous_perpendicular_frame(
 
 
 def _veto_white_gutter_ink_crossing(
-    patch: np.ndarray,
-    band: np.ndarray,
-    in_cut: np.ndarray,
-    in_cut_core: np.ndarray,
-    dark_cols: np.ndarray,
-    bs: int,
-    be: int,
-    depth: int,
-    L: int,
-    dpi_scale: float,
-    flank_d: int,
-    veto_wide_bridge: bool,
+    patch: np.ndarray, band: np.ndarray, in_cut: np.ndarray, in_cut_core: np.ndarray,
+    dark_cols: np.ndarray, bs: int, be: int, depth: int, L: int,
+    dpi_scale: float, flank_d: int, veto_wide_bridge: bool,
 ) -> bool:
     """Veto cuts crossing ink strokes inside white bubbles (Mode 1/1b), enclosed bubbles (Mode 2),
     or wide shaded foreground bridges on Pass 3."""
@@ -351,26 +330,30 @@ def _veto_white_gutter_ink_crossing(
         ):
             return True
 
-        # Mode 2: Between-word / between-line cut inside an enclosed white bubble or narration box
-        if idx_c + 1 < len(clusters):
-            nx0, _nx1 = clusters[idx_c + 1]
+        # Mode 2: Between-word / between-line (or single-letter crossing) cut inside an enclosed white bubble
+        for step in (1, 2):
+            if idx_c + step >= len(clusters):
+                break
+            nx0, _nx1 = clusters[idx_c + step]
             gap_w = nx0 - x1
-            if min_gap_m2 <= gap_w <= max_gap_m2 and float((in_cut[:, x1:nx0] >= PAPER_WHITE_THR).mean()) >= 0.90:
-                if full_border_checked is None:
-                    ea_full = patch[max(0, bs - edge_d) : max(1, bs), :] < DARK_BORDER_THR
-                    eb_full = patch[min(depth - 1, be) : min(depth, be + edge_d), :] < DARK_BORDER_THR
-                    full_border_checked = has_continuous_border_in_band(ea_full, 0.50) or has_continuous_border_in_band(
-                        eb_full, 0.50
-                    )
-                if full_border_checked:
-                    continue
-                sa = patch[max(0, bs - flank_d) : max(1, bs), x1:nx0]
-                sb = patch[min(depth - 1, be) : min(depth, be + flank_d), x1:nx0]
-                if sa.size > 0 and sb.size > 0:
-                    swa, swb = float((sa >= PAPER_WHITE_THR).mean()), float((sb >= PAPER_WHITE_THR).mean())
-                    sda, sdb = float((sa < BUBBLE_INK_THR).mean()), float((sb < BUBBLE_INK_THR).mean())
-                    if swa >= 0.45 and swb >= 0.45 and sda >= 0.035 and sdb >= 0.035:
-                        return True
+            min_white = 0.90 if step == 1 else 0.78
+            if not (min_gap_m2 <= gap_w <= max_gap_m2 and float((in_cut[:, x1:nx0] >= PAPER_WHITE_THR).mean()) >= min_white):
+                continue
+            if full_border_checked is None:
+                ea_full = patch[max(0, bs - edge_d) : max(1, bs), :] < DARK_BORDER_THR
+                eb_full = patch[min(depth - 1, be) : min(depth, be + edge_d), :] < DARK_BORDER_THR
+                full_border_checked = has_continuous_border_in_band(ea_full, 0.50) or has_continuous_border_in_band(
+                    eb_full, 0.50
+                )
+            if full_border_checked:
+                continue
+            sa = patch[max(0, bs - flank_d) : max(1, bs), x1:nx0]
+            sb = patch[min(depth - 1, be) : min(depth, be + flank_d), x1:nx0]
+            if sa.size > 0 and sb.size > 0:
+                swa, swb = float((sa >= PAPER_WHITE_THR).mean()), float((sb >= PAPER_WHITE_THR).mean())
+                sda, sdb = float((sa < BUBBLE_INK_THR).mean()), float((sb < BUBBLE_INK_THR).mean())
+                if swa >= 0.45 and swb >= 0.45 and sda >= 0.035 and sdb >= 0.035:
+                    return True
     return False
 
 
@@ -547,3 +530,106 @@ def maybe_absorb_gutter_footnote(
     if cut_lower > length - min_piece:
         return None
     return cut_upper, cut_lower, e + gap_start, e + gap_end
+
+
+def choose_noisy_gutter_seam(
+    dark_strip: np.ndarray | None,
+    ink_profile: np.ndarray,
+    s: int,
+    e: int,
+    length: int,
+    axis: int,
+) -> int:
+    """Choose a bubble-safe split coordinate inside a noisy gutter `[s, e)`.
+
+    When a speech bubble overhangs from one open-framed panel into `[s, e)` behind a solid
+    opposite frame wall — and NO other cluster overhangs from the opposite panel — snaps the
+    cut flush against the solid wall rather than slicing mid-bubble.
+    """
+    if dark_strip is not None and e > s + 2 and dark_strip.shape[0] == length:
+        other_len = dark_strip.shape[1]
+        in_band = dark_strip[s:e, :] != 0
+        col_sums = in_band.sum(axis=0)
+        clusters = cluster_indices(col_sums > 0, max_gap=max(6, int(round(0.015 * other_len))))
+        min_span = max(8, int(round(0.012 * other_len)))
+        sig_clusters = [c for c in clusters if min_span <= (c[1] - c[0]) <= int(0.65 * other_len)]
+        if sig_clusters:
+            wall_d = max(3, int(round(0.005 * length)))
+            def _flank_walls(c0: int, c1: int) -> tuple[float, float]:
+                sb = dark_strip[max(0, s - wall_d) : s, c0:c1] != 0
+                eb = dark_strip[e : min(length, e + wall_d), c0:c1] != 0
+                return (
+                    float(sb.mean(axis=1).max()) if sb.shape[0] > 0 else 0.0,
+                    float(eb.mean(axis=1).max()) if eb.shape[0] > 0 else 0.0,
+                )
+            p0, p1 = max(sig_clusters, key=lambda c: int(col_sums[c[0] : c[1]].sum()))
+            ws, we = _flank_walls(p0, p1)
+            # Only snap to `e` (or `s`) if NO other overhanging cluster is open on that opposite flank!
+            if we >= 0.50 and ws <= 0.32:
+                if not any(
+                    in_band[-1, c0:c1].any() and _flank_walls(c0, c1)[1] <= 0.32
+                    for c0, c1 in sig_clusters if (c0, c1) != (p0, p1)
+                ):
+                    return e
+            if ws >= 0.50 and we <= 0.32:
+                if not any(
+                    in_band[0, c0:c1].any() and _flank_walls(c0, c1)[0] <= 0.32
+                    for c0, c1 in sig_clusters if (c0, c1) != (p0, p1)
+                ):
+                    return s
+
+    seg = ink_profile[s:e]
+    min_val = int(seg.min())
+    min_runs = find_runs(seg == min_val, 1)
+    rs_m, re_m = (
+        min_runs[-1]
+        if (axis == 0 and min_val == 0 and len(min_runs) >= 2)
+        else max(min_runs, key=lambda r: r[1] - r[0])
+    )
+    return s + (rs_m + re_m) // 2
+
+
+def trim_box_detached_edge_slivers(
+    g: np.ndarray,
+    content_u8: np.ndarray,
+    box: list[int],
+) -> list[int]:
+    """Strip thin outer page-boundary scanner slivers separated from a panel box by a wide empty moat."""
+    H, W = g.shape
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    min_box = max(32, int(round(0.04 * min(H, W))))
+    if bw < min_box or bh < min_box:
+        return box
+    sub = content_u8[y0:y1, x0:x1] != 0
+    tot_ink = int(sub.sum())
+    if tot_ink < max(64, int(round(0.0001 * H * W))):
+        return box
+    # Bound effective aspect dimension so ultra-tall webtoons never blow up sliver width
+    eff_dim = min(max(H, W), int(2.5 * min(H, W)))
+    dpi_scale = max(0.45, eff_dim / REF_PAGE_DIM)
+    slv = max(3, int(round(3.5 * dpi_scale)))
+    moat_x, moat_y = max(12, int(round(0.035 * bw))), max(12, int(round(0.035 * bh)))
+    max_drop = max(200, int(0.02 * tot_ink))
+
+    def _edge_shift(slv_m: np.ndarray, slv_g: np.ndarray, moat_m: np.ndarray, rest_fg: np.ndarray, moat: int) -> int:
+        if slv_m.size == 0 or moat_m.size == 0 or not slv_m.any() or float(moat_m.mean()) >= 0.002 or int(slv_m.sum()) > max_drop:
+            return 0
+        # Never strip a crisp continuous black panel frame (e.g. an open-top panel's top border)
+        if any(line_is_continuous_border(slv_g[r] < 90, 0.50) for r in range(slv_g.shape[0])):
+            return 0
+        after = np.flatnonzero(rest_fg >= 0.005)
+        return (slv + int(after[0])) if (after.size > 0 and int(after[0]) >= moat) else 0
+
+    g_sub = g[y0:y1, x0:x1]
+    if bw > slv + 2 * moat_x:
+        if x0 == 0:
+            x0 += _edge_shift(sub[:, :slv], g_sub[:, :slv].T, sub[:, slv : slv + moat_x], sub[:, slv:].mean(axis=0), moat_x)
+        if x1 == W:
+            x1 -= _edge_shift(sub[:, -slv:], g_sub[:, -slv:].T, sub[:, -(slv + moat_x) : -slv], sub[:, :-slv].mean(axis=0)[::-1], moat_x)
+    if bh > slv + 2 * moat_y:
+        if y0 == 0:
+            y0 += _edge_shift(sub[:slv, :], g_sub[:slv, :], sub[slv : slv + moat_y, :], sub[slv:, :].mean(axis=1), moat_y)
+        if y1 == H:
+            y1 -= _edge_shift(sub[-slv:, :], g_sub[-slv:, :], sub[-(slv + moat_y) : -slv, :], sub[:-slv, :].mean(axis=1)[::-1], moat_y)
+    return [x0, y0, x1, y1] if (x1 - x0 >= 32 and y1 - y0 >= 32) else box

@@ -130,7 +130,7 @@ class EncoderConfig:
     def cache_signature(self) -> str:
         """Deterministic string capturing every parameter that affects rendered bytes."""
         sig = (
-            f"kp3:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
+            f"kp4:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
             f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
@@ -143,6 +143,10 @@ class EncoderConfig:
             sig += ":sb=1"
         if self.split_wide_panels:
             sig += ":swp=1"
+        if self.progress_bar:
+            sig += f":pb={self.progress_bar_height}"
+        if self.page_numbers:
+            sig += ":pn=1"
         if self.detector != "classical" or self.detector_model:
             sig += f":det={self.detector}:{self.detector_model}"
         return sig

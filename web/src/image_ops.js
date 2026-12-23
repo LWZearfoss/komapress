@@ -127,6 +127,23 @@ export function rotateGray90(gray, w, h, dir = "cw") {
 /** High-quality grayscale resize using browser bicubic/Lanczos-grade canvas resampling. */
 export function resizeGray(gray, sw, sh, dw, dh) {
   if (sw === dw && sh === dh) return new Uint8Array(gray);
+  if (typeof OffscreenCanvas === "undefined" && typeof document === "undefined") {
+    // Pure-JS bilinear fallback for headless Node.js / worker parity tests
+    const out = new Uint8Array(dw * dh);
+    const sx = sw / Math.max(1, dw), sy = sh / Math.max(1, dh);
+    for (let y = 0; y < dh; y++) {
+      const fy = Math.min(sh - 1, Math.max(0, (y + 0.5) * sy - 0.5));
+      const y0 = Math.floor(fy), y1 = Math.min(sh - 1, y0 + 1), wy = fy - y0;
+      for (let x = 0; x < dw; x++) {
+        const fx = Math.min(sw - 1, Math.max(0, (x + 0.5) * sx - 0.5));
+        const x0 = Math.floor(fx), x1 = Math.min(sw - 1, x0 + 1), wx = fx - x0;
+        const v00 = gray[y0 * sw + x0], v10 = gray[y0 * sw + x1];
+        const v01 = gray[y1 * sw + x0], v11 = gray[y1 * sw + x1];
+        out[y * dw + x] = Math.round((v00 * (1 - wx) + v10 * wx) * (1 - wy) + (v01 * (1 - wx) + v11 * wx) * wy);
+      }
+    }
+    return out;
+  }
   const srcC = makeCanvas(sw, sh);
   const sctx = srcC.getContext("2d");
   const imgData = sctx.createImageData(sw, sh);

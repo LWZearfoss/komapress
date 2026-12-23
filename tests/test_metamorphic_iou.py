@@ -375,10 +375,10 @@ def test_negative_controls_single_illustrations_and_prose_never_false_split() ->
 
 
 def test_cache_signature_epoch_and_sensitivity() -> None:
-    """cache_signature() must carry the v2.0.0 kp3: epoch and vary with every rendering toggle."""
+    """cache_signature() must carry the v2.1.0 kp4: epoch and vary with every rendering toggle."""
     base = EncoderConfig()
     sig = base.cache_signature()
-    assert sig.startswith("kp3:"), f"Expected kp3: cache epoch, got {sig}"
+    assert sig.startswith("kp4:"), f"Expected kp4: cache epoch, got {sig}"
     for overrides in (
         {"width": 600},
         {"bit_depth": 2},
@@ -388,7 +388,14 @@ def test_cache_signature_epoch_and_sensitivity() -> None:
         {"skip_blank_pages": True},
         {"diagonal_panels": False},
         {"split_wide_panels": True},
+        {"progress_bar": True},
+        {"progress_bar": True, "progress_bar_height": 12},
+        {"page_numbers": True},
         {"gamma": math.nextafter(base.gamma, 2.0) + 0.01},
     ):
         alt = base.with_overrides(**overrides)
         assert alt.cache_signature() != sig, f"cache_signature unchanged for {overrides}"
+    assert (
+        base.with_overrides(progress_bar=True, progress_bar_height=4).cache_signature()
+        != base.with_overrides(progress_bar=True, progress_bar_height=10).cache_signature()
+    )

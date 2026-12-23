@@ -305,6 +305,13 @@ def _find_pair_footnote_boxes(
             continue
         if l_attached_cols[max(0, fx0 - h_sep) : min(ow, fx1 + h_sep)].any():
             continue
+        # A genuine upper-panel footnote sits above L's intact top border; if L's top border is
+        # broken open beneath [fx0..fx1] (e.g. a speech bubble protruding up from L, even if a
+        # second line of bubble lettering sits near y_bot), reject — never steal L's bubble text!
+        b_pad = max(1, int(round(dpi_scale)))
+        under_b = g[max(0, y_bot - b_pad) : min(H, y_bot + b_pad + 1), ox0 + fx0 : ox0 + fx1] < DARK_BORDER_THR
+        if under_b.size == 0 or not any(line_is_continuous_border(under_b[r], 0.75) for r in range(under_b.shape[0])):
+            continue
         gap_above, gap_below = fy0, gh - fy1
         if gap_above < 1 or gap_below < 1:
             continue

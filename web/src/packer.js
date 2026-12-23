@@ -141,25 +141,35 @@ export function packUprightDp(regions, pageW, pageH, config) {
   return screens;
 }
 
+/** Match Python `komapress.xtc._footer_reserve_px`: side-by-side bar & page-number chip height. */
+export function footerReservePx(config, screenH) {
+  const barH = config.progressBar ? ((config.progressBarHeight ?? 4) + 2) : 0;
+  const numH = config.pageNumbers ? 12 : 0;
+  const reserve = Math.max(barH, numH);
+  return reserve > 0 ? Math.min(reserve, screenH >> 3) : 0;
+}
+
 /** Compose packed panels onto a crisp targetW x targetH grayscale canvas. */
-export function composeScreen(gray, sw, sh, screen, targetW, targetH, bg, gap, rtl) {
+export function composeScreen(gray, sw, sh, screen, targetW, targetH, bg, gap, rtl, bottomReserve = 0) {
   const out = new Uint8Array(targetW * targetH);
   out.fill(bg);
+  const res = Math.max(0, Math.min(bottomReserve, Math.floor(targetH / 6)));
+  const availH = Math.max(1, targetH - res);
 
-  const rendered = screen.regions.map((r, idx) => {
+  const items = screen.regions.map((r, idx) => {
     const crop = cropGray(gray, sw, sh, r.box);
     let masked = r.polygon ? maskGrayWithPolygon(crop.gray, crop.w, crop.h, r.box, r.polygon, bg) : crop.gray;
     if (r.mask) masked = maskGrayWithBinaryMask(masked, r.mask, bg);
     const s = screen.scales[idx];
     const dw = Math.max(1, Math.min(targetW, Math.round(crop.w * s)));
-    const dh = Math.max(1, Math.min(targetH, Math.round(crop.h * s)));
-    return { gray: resizeGray(masked, crop.w, crop.h, dw, dh), w: dw, h: dh };
+    const dh = Math.max(1, Math.min(availH, Math.round(crop.h * s)));
+    return { masked, cw: crop.w, ch: crop.h, w: dw, h: dh };
   });
 
   const blit = (src, rw, rh, dx, dy) => {
     for (let y = 0; y < rh; y++) {
       const ty = dy + y;
-      if (ty < 0 || ty >= targetH) continue;
+      if (ty < 0 || ty >= availH) continue;
       const sx0 = Math.max(0, -dx);
       const sx1 = Math.min(rw, targetW - dx);
       if (sx1 <= sx0) continue;
@@ -169,21 +179,55 @@ export function composeScreen(gray, sw, sh, screen, targetW, targetH, bg, gap, r
 
   if (screen.layout === "hstack") {
     // RTL places first panel on the right, second on the left!
-    const ordered = rtl ? rendered.slice().reverse() : rendered;
-    const totalW = ordered.reduce((a, p) => a + p.w, 0) + gap * (ordered.length - 1);
+    const ordered = rtl ? items.slice().reverse() : items;
+    let effGap = gap;
+    let totalW = ordered.reduce((a, p) => a + p.w, 0) + effGap * (ordered.length - 1);
+    if (totalW > targetW && ordered.length > 1) {
+      const over = totalW - targetW;
+      const red = Math.min(Math.max(0, effGap - 2), Math.ceil(over / (ordered.length - 1)));
+      effGap -= red;
+      totalW = ordered.reduce((a, p) => a + p.w, 0) + effGap * (ordered.length - 1);
+    }
+    if (totalW > targetW) {
+      let imax = 0;
+      for (let i = 1; i < ordered.length; i++) if (ordered[i].w > ordered[imax].w) imax = i;
+      const p = ordered[imax];
+      const nw = Math.max(1, p.w - (totalW - targetW));
+      p.h = Math.max(1, Math.min(availH, Math.round(p.h * (nw / Math.max(1, p.w)))));
+      p.w = nw;
+      totalW = ordered.reduce((a, q) => a + q.w, 0) + effGap * (ordered.length - 1);
+    }
     let cx = Math.max(0, Math.floor((targetW - totalW) * 0.5));
     for (const p of ordered) {
-      const cy = Math.max(0, Math.floor((targetH - p.h) * 0.5));
-      blit(p.gray, p.w, p.h, cx, cy);
-      cx += p.w + gap;
+      const rg = resizeGray(p.masked, p.cw, p.ch, p.w, p.h);
+      const cy = Math.max(0, Math.floor((availH - p.h) * 0.5));
+      blit(rg, p.w, p.h, cx, cy);
+      cx += p.w + effGap;
     }
   } else {
-    const totalH = rendered.reduce((a, p) => a + p.h, 0) + gap * (rendered.length - 1);
-    let cy = Math.max(0, Math.floor((targetH - totalH) * 0.5));
-    for (const p of rendered) {
+    let effGap = gap;
+    let totalH = items.reduce((a, p) => a + p.h, 0) + effGap * (items.length - 1);
+    if (totalH > availH && items.length > 1) {
+      const over = totalH - availH;
+      const red = Math.min(Math.max(0, effGap - 2), Math.ceil(over / (items.length - 1)));
+      effGap -= red;
+      totalH = items.reduce((a, p) => a + p.h, 0) + effGap * (items.length - 1);
+    }
+    if (totalH > availH) {
+      let imax = 0;
+      for (let i = 1; i < items.length; i++) if (items[i].h > items[imax].h) imax = i;
+      const p = items[imax];
+      const nh = Math.max(1, p.h - (totalH - availH));
+      p.w = Math.max(1, Math.min(targetW, Math.round(p.w * (nh / Math.max(1, p.h)))));
+      p.h = nh;
+      totalH = items.reduce((a, q) => a + q.h, 0) + effGap * (items.length - 1);
+    }
+    let cy = Math.max(0, Math.floor((availH - totalH) * 0.5));
+    for (const p of items) {
+      const rg = resizeGray(p.masked, p.cw, p.ch, p.w, p.h);
       const cx = Math.max(0, Math.floor((targetW - p.w) * 0.5));
-      blit(p.gray, p.w, p.h, cx, cy);
-      cy += p.h + gap;
+      blit(rg, p.w, p.h, cx, cy);
+      cy += p.h + effGap;
     }
   }
 
@@ -216,9 +260,11 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
     const targetW = config.width;
     const targetH = config.height;
     const layout = config.layoutMode || "smart_panels";
+    const footerReserve = footerReservePx(config, targetH);
+    const packH = Math.max(1, targetH - footerReserve);
 
     if (layout === "whole") {
-      const scale = Math.min(targetW / trimmed.w, targetH / trimmed.h);
+      const scale = Math.min(targetW / trimmed.w, packH / trimmed.h);
       const screen = {
         regions: [{ box: [0, 0, trimmed.w, trimmed.h], polygon: null }],
         layout: "solo",
@@ -226,7 +272,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
         zoom: 1.0,
       };
       const bg = inferCanvasBg(norm, trimmed.w, trimmed.h);
-      const canvas = composeScreen(norm, trimmed.w, trimmed.h, screen, targetW, targetH, bg, 0, config.rtl);
+      const canvas = composeScreen(norm, trimmed.w, trimmed.h, screen, targetW, targetH, bg, 0, config.rtl, footerReserve);
       debugPages.push({ gray: norm, w: trimmed.w, h: trimmed.h, regions: screen.regions, bg });
       screensOut.push({ gray: canvas, w: targetW, h: targetH, zoom: 1.0, panelCount: 1, debugPageIdx: debugPages.length - 1 });
       continue;
@@ -250,14 +296,16 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
         regions: halvesBoxes.map((box) => ({ box, polygon: null })),
         bg,
       });
+      const landRes = footerReservePx(config, landH);
+      const landAvailH = Math.max(1, landH - landRes);
       for (const box of halvesBoxes) {
         const bw = box[2] - box[0];
         const bh = box[3] - box[1];
-        const scale = Math.min(landW / bw, landH / bh);
+        const scale = Math.min(landW / bw, landAvailH / bh);
         const vis = composeScreen(
           norm, trimmed.w, trimmed.h,
           { regions: [{ box, polygon: null }], layout: "solo", scales: [scale], zoom: scale / Math.min(targetW / trimmed.w, targetH / trimmed.h) },
-          landW, landH, bg, 0, config.rtl
+          landW, landH, bg, 0, config.rtl, landRes
         );
         const rot = rotateGray90(vis, landW, landH, config.landscapeRotation || "cw");
         screensOut.push({
@@ -282,9 +330,9 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
       splitWidePanels: config.splitWidePanels,
     });
     debugPages.push({ gray: norm, w: trimmed.w, h: trimmed.h, regions, bg });
-    const packed = packUprightDp(regions, trimmed.w, trimmed.h, config);
+    const packed = packUprightDp(regions, trimmed.w, trimmed.h, { ...config, height: packH });
     for (const scr of packed) {
-      const canvas = composeScreen(norm, trimmed.w, trimmed.h, scr, targetW, targetH, bg, config.panelGap ?? 6, config.rtl);
+      const canvas = composeScreen(norm, trimmed.w, trimmed.h, scr, targetW, targetH, bg, config.panelGap ?? 6, config.rtl, footerReserve);
       screensOut.push({
         gray: canvas,
         w: targetW,

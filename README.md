@@ -79,7 +79,7 @@ Custom dimensions (`--width W --height H`, including non-divisible-by-8 widths) 
 
 Enforced in CI via `make bench` (`benchmarks/bench_ci.py --check`) and reproducible against academic datasets (Manga109, PopManga, COCO, eBDtheque) via `benchmarks/eval_datasets.py`:
 
-| Metric | Measured (`komapress v2.0.0` C11) | Notes |
+| Metric | Measured (`komapress v2.1.0` C11) | Notes |
 | :--- | ---: | :--- |
 | 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~2.0 ms / screen** | Register-carried 2-row L1 sliding buffer |
 | 1-bit Hybrid Ostromoukhov + Bubble-Clean (`552×768`) | **~3.2 ms / screen** | L1-streaming 20 KB arena; **5.3 ms** in browser WASM (`14.2 KB`) |

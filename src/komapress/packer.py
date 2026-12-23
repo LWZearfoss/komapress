@@ -267,9 +267,11 @@ def compose_screen(
     bg: int = 255,
     polygons: Sequence[Sequence[tuple[int, int]] | None] | None = None,
     masks: Sequence[np.ndarray | None] | None = None,
+    bottom_reserve: int = 0,
 ) -> Image.Image:
-    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon or pixel masking."""
+    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon, pixel masking & footer reserve."""
     canvas = Image.new("L", (target_w, target_h), bg)
+    avail_h = max(1, target_h - max(0, min(bottom_reserve, target_h // 6)))
     dims: list[tuple[Image.Image, int, int]] = []
     for idx, (b, sc) in enumerate(zip(grp, scales, strict=True)):
         c = gray.crop(tuple(b))
@@ -288,7 +290,7 @@ def compose_screen(
             masked.paste(c, (0, 0), Image.fromarray(m_u8, mode="L"))
             c = masked
         nw = max(1, min(target_w, int(round(c.width * sc))))
-        nh = max(1, min(target_h, int(round(c.height * sc))))
+        nh = max(1, min(avail_h, int(round(c.height * sc))))
         dims.append((c, nw, nh))
 
     if layout == "hstack" and len(dims) == 2:
@@ -303,7 +305,7 @@ def compose_screen(
                 idx_max = 0 if ordered[0][1] >= ordered[1][1] else 1
                 c, nw, nh = ordered[idx_max]
                 new_nw = max(1, nw - (tot_w - target_w))
-                new_nh = max(1, min(target_h, int(round(nh * (new_nw / float(max(1, nw)))))))
+                new_nh = max(1, min(avail_h, int(round(nh * (new_nw / float(max(1, nw)))))))
                 ordered[idx_max] = (c, new_nw, new_nh)
                 tot_w = ordered[0][1] + ordered[1][1] + eff_gap
         x = max(0, (target_w - tot_w) // 2)
@@ -311,27 +313,27 @@ def compose_screen(
             sc_eff = nw / float(max(1, c.width))
             filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC
             rc = c.resize((nw, nh), filt)
-            y = max(0, (target_h - nh) // 2)
+            y = max(0, (avail_h - nh) // 2)
             canvas.paste(rc, (x, y))
             x += nw + eff_gap
     else:
         eff_gap = gap
         tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
-        if tot_h > target_h and len(dims) > 1:
-            over = tot_h - target_h
+        if tot_h > avail_h and len(dims) > 1:
+            over = tot_h - avail_h
             reduce_per = min(max(0, eff_gap - 2), (over + len(dims) - 2) // (len(dims) - 1))
             if reduce_per > 0:
                 eff_gap -= reduce_per
                 tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
-        if tot_h > target_h:
-            over = tot_h - target_h
+        if tot_h > avail_h:
+            over = tot_h - avail_h
             idx_max = max(range(len(dims)), key=lambda idx: dims[idx][2])
             c, nw, nh = dims[idx_max]
             new_nh = max(1, nh - over)
             new_nw = max(1, min(target_w, int(round(nw * (new_nh / float(max(1, nh)))))))
             dims[idx_max] = (c, new_nw, new_nh)
             tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
-        y = max(0, (target_h - tot_h) // 2)
+        y = max(0, (avail_h - tot_h) // 2)
         for c, nw, nh in dims:
             sc_eff = nh / float(max(1, c.height))
             filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC

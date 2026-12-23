@@ -480,7 +480,49 @@ assert.equal(pResWhole.screens.length, 1);
 
   // (d) Cache-bust query string on eink_fast.wasm prevents returning-visitor immutable cache crash
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.0.0"), "web/src/wasm.js missing ?v=2.0.0 cache-busting!");
+  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.1.0"), "web/src/wasm.js missing ?v=2.1.0 cache-busting!");
+
+  // (e) v2.1.0 footerReservePx & composeScreen bottomReserve clamp (never spills into footer!)
+  const { composeScreen, footerReservePx } = await import(path.join(root, "web/src/packer.js"));
+  assert.equal(footerReservePx({ progressBar: true, pageNumbers: true }, 768), 12, "Side-by-side footer reserve must be max(6, 12) = 12");
+  assert.equal(footerReservePx({ progressBar: true, progressBarHeight: 14, pageNumbers: true }, 768), 16);
+  const srcDark = new Uint8Array(400 * 400).fill(20);
+  const compRes = composeScreen(
+    srcDark, 400, 400,
+    { regions: [{ box: [0, 0, 400, 400], polygon: null }, { box: [0, 0, 400, 400], polygon: null }], layout: "vstack", scales: [1.0, 1.0], zoom: 1.0 },
+    552, 768, 255, 12, true, 24,
+  );
+  // Bottom 24 rows (y=744..767) MUST remain untouched background (255)
+  for (let y = 744; y < 768; y++) {
+    for (let x = 0; x < 552; x++) {
+      assert.equal(compRes[y * 552 + x], 255, `composeScreen spilled into bottomReserve at (${x},${y})`);
+    }
+  }
+
+  // (f) Web Worker OffscreenCanvas guard: resizeGray MUST prefer OffscreenCanvas when document is undefined!
+  const { resizeGray } = await import(path.join(root, "web/src/image_ops.js"));
+  let usedOffscreen = false;
+  const origOffscreen = globalThis.OffscreenCanvas;
+  globalThis.OffscreenCanvas = class MockOffscreenCanvas {
+    constructor(cw, ch) { this.width = cw; this.height = ch; usedOffscreen = true; }
+    getContext() {
+      const w = this.width, h = this.height;
+      return {
+        imageSmoothingEnabled: true, imageSmoothingQuality: "high",
+        createImageData: (iw, ih) => ({ data: new Uint8ClampedArray(iw * ih * 4) }),
+        putImageData: () => {}, drawImage: () => {},
+        getImageData: () => ({ data: new Uint8ClampedArray(w * h * 4).fill(128) }),
+      };
+    }
+  };
+  try {
+    const resOff = resizeGray(new Uint8Array(16 * 16).fill(42), 16, 16, 8, 8);
+    assert.equal(usedOffscreen, true, "resizeGray bypassed OffscreenCanvas in simulated Web Worker!");
+    assert.equal(resOff.length, 64);
+  } finally {
+    if (origOffscreen === undefined) delete globalThis.OffscreenCanvas;
+    else globalThis.OffscreenCanvas = origOffscreen;
+  }
 }
 
-console.log("[PASS] komapress v2.0.0 WebAssembly & web modules verified!");
+console.log("[PASS] komapress v2.1.0 WebAssembly & web modules verified!");

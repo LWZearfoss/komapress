@@ -115,6 +115,14 @@ def _detect_regions(
     )
 
 
+def _footer_reserve_px(cfg: EncoderConfig, screen_h: int) -> int:
+    """Reserve clean bottom clearance when progress bar or page numbers are stamped."""
+    bar_h = (cfg.progress_bar_height + 2) if cfg.progress_bar else 0
+    num_h = 12 if cfg.page_numbers else 0
+    reserve = max(bar_h, num_h)
+    return min(reserve, screen_h // 8) if reserve > 0 else 0
+
+
 def encode_image_to_canvases(
     img_bytes: bytes,
     config: EncoderConfig | None = None,
@@ -131,6 +139,8 @@ def encode_image_to_canvases(
     else:
         base_pages = [gray]
 
+    footer_res = _footer_reserve_px(cfg, cfg.height)
+    pack_h = max(1, cfg.height - footer_res)
     canvases: list[Image.Image] = []
     for bp in base_pages:
         if cfg.skip_blank_pages and is_blank_page(bp):
@@ -148,7 +158,7 @@ def encode_image_to_canvases(
                 boxes,
                 rtl=cfg.rtl,
                 target_w=cfg.width,
-                target_h=cfg.height,
+                target_h=pack_h,
                 target_zoom=cfg.target_zoom,
                 max_zoom=cfg.max_zoom,
                 min_solo_ratio=cfg.min_solo_ratio,
@@ -177,7 +187,7 @@ def encode_image_to_canvases(
                             r_boxes,
                             rtl=cfg.rtl,
                             target_w=cfg.width,
-                            target_h=cfg.height,
+                            target_h=pack_h,
                             target_zoom=cfg.target_zoom,
                             max_zoom=cfg.max_zoom,
                             min_solo_ratio=cfg.min_solo_ratio,
@@ -212,29 +222,34 @@ def encode_image_to_canvases(
                         bg=bg_val,
                         polygons=grp_polys,
                         masks=grp_masks,
+                        bottom_reserve=footer_res,
                     )
                 )
         elif cfg.layout_mode == "landscape_halves":
             land_w, land_h = cfg.height, cfg.width
+            land_res = _footer_reserve_px(cfg, land_h)
+            land_pack_h = max(1, land_h - land_res)
             slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
             for sl in slices:
                 sw, sh = sl.size
                 bg_val = infer_canvas_bg(np.asarray(sl, dtype=np.uint8))
-                sc = min(land_w / float(max(1, sw)), land_h / float(max(1, sh)))
+                sc = min(land_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
                 canvases.append(
                     compose_screen(
                         sl, [[0, 0, sw, sh]], [sc], "whole",
                         rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=bg_val,
+                        bottom_reserve=land_res,
                     )
                 )
         else:  # "whole"
             gw, gh = bp.size
             bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
-            sc = min(cfg.width / float(max(1, gw)), cfg.height / float(max(1, gh)))
+            sc = min(cfg.width / float(max(1, gw)), pack_h / float(max(1, gh)))
             canvases.append(
                 compose_screen(
                     bp, [[0, 0, gw, gh]], [sc], "whole",
                     rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
+                    bottom_reserve=footer_res,
                 )
             )
     return canvases

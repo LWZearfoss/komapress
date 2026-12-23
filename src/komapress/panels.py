@@ -29,15 +29,21 @@ from komapress._geom import (
     PanelRegion,
     border_col_mask,
     cluster_indices,
+    dilate_u8,
     find_runs,
     has_continuous_border_in_band,
     line_is_continuous_border,
     sample_border_ring,
 )
 from komapress._masking import apply_overlap_exclusion_masks, reattribute_gutter_footnotes
-from komapress._native import box_project_u8, cc_find_bboxes_subbox_ds
+from komapress._native import box_project_u8, cc_find_bboxes_subbox_ds, cc_label_u8
 from komapress._ordering import order_panel_boxes as _order_boxes
-from komapress._veto import cut_slices_speech_bubble, maybe_absorb_gutter_footnote
+from komapress._veto import (
+    choose_noisy_gutter_seam,
+    cut_slices_speech_bubble,
+    maybe_absorb_gutter_footnote,
+    trim_box_detached_edge_slivers,
+)
 from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, WEBTOON_ASPECT_RATIO
 from komapress.image_ops import _strip_scanner_edge_lines
 
@@ -215,15 +221,17 @@ def _bounds_from_cuts(
                 continue
 
         if ink_profile is not None and e > s and int(ink_profile[s:e].sum()) > 0:
-            seg = ink_profile[s:e]
-            min_val = int(seg.min())
-            min_runs = find_runs(seg == min_val, 1)
-            rs_m, re_m = (
-                min_runs[-1]
-                if (axis == 0 and min_val == 0 and len(min_runs) >= 2)
-                else max(min_runs, key=lambda r: r[1] - r[0])
-            )
-            mid = s + (rs_m + re_m) // 2
+            mid = choose_noisy_gutter_seam(dark_strip, ink_profile, s, e, length, axis)
+            # Monotonicity guard: if a wide noisy gutter (e.g. Pass 3) swallowed higher-ink rows/cols
+            # (>2.6% span), re-check the quietest inner sub-run and chosen seam so Pass 3 can never
+            # bypass a Pass 2 speech-bubble veto by widening the gutter envelope across bubble text.
+            if veto_fn is not None and other_len > 0 and int(ink_profile[s:e].max()) > int(0.026 * other_len):
+                q_runs = find_runs(ink_profile[s:e] <= 0.026 * other_len, 2)
+                if any(veto_fn(s + qs, s + qe) for qs, qe in q_runs):
+                    continue
+                half = max(3, min(6, (e - s) // 4))
+                if veto_fn(max(0, mid - half), min(length, mid + half)):
+                    continue
             b.append((prev, mid))
             prev = mid
         else:
@@ -481,6 +489,28 @@ def _cc_split_box(
             if ov > 0.15 * min_a:
                 return [box]
 
+    # Absorb adjacent detached text/bubble/footnote clusters (e.g. overhanging words or footnotes)
+    # before conservation checks so small residual CCs outside panel frames are never dropped.
+    rem = sub != 0
+    for kx0, ky0, kx1, ky1 in keep:
+        rem[ky0 - y0 : ky1 - y0, kx0 - x0 : kx1 - x0] = False
+    if rem.any():
+        r_dil = max(3, int(round(0.006 * min(g.shape[0], g.shape[1]))))
+        _, r_boxes, _ = cc_label_u8(dilate_u8(np.ascontiguousarray(rem, dtype=np.uint8), r_dil), max_bboxes=512)
+        min_d = max(6, int(round(0.010 * min(g.shape[0], g.shape[1]))))
+        orphans = []
+        for rx0, ry0, rx1, ry1, _ in r_boxes.tolist()[:256]:
+            if (rx1 - rx0) < min_d or (ry1 - ry0) < min_d:
+                continue
+            ys_r, xs_r = np.nonzero(rem[ry0:ry1, rx0:rx1])
+            if ys_r.size > 0:
+                orphans.append([
+                    x0 + rx0 + int(xs_r.min()), y0 + ry0 + int(ys_r.min()),
+                    x0 + rx0 + int(xs_r.max()) + 1, y0 + ry0 + int(ys_r.max()) + 1,
+                ])
+        if orphans:
+            _absorb_nearby_orphans(content_u8, keep, orphans, g.shape[1], g.shape[0])
+
     if _violates_ink_conservation(
         g, sub, keep, bg_val=255, page_area=page_area, max_frac=0.025, min_total=1, origin=(x0, y0)
     ):
@@ -562,19 +592,21 @@ def _absorb_nearby_orphans(
     content_u8: np.ndarray, keep: list[list[int]], orphans: list[list[int]], W: int, H: int
 ) -> None:
     """Absorb nearby ink-bearing floating dialogue/narration boxes into their nearest kept panel."""
-    if not orphans or H > W * WEBTOON_ASPECT_RATIO or len(orphans) > 2 * len(keep):
+    if not orphans or H > W * WEBTOON_ASPECT_RATIO:
         return
     page_area = W * H
     max_dist = max(28, int(round(0.08 * min(W, H))))
     min_o_side = max(6, int(round(0.010 * min(W, H))))
     min_o_ink = max(80, int(round(0.00018 * page_area)))
-    for ob in orphans:
-        ow, oh = ob[2] - ob[0], ob[3] - ob[1]
-        if ow < min_o_side or oh < min_o_side:
-            continue
-        if int((content_u8[ob[1] : ob[3], ob[0] : ob[2]] != 0).sum()) < min_o_ink:
-            continue
-        ob_area = ow * oh
+    qualifying = [
+        ob for ob in orphans
+        if (ob[2] - ob[0]) >= min_o_side and (ob[3] - ob[1]) >= min_o_side
+        and int((content_u8[ob[1] : ob[3], ob[0] : ob[2]] != 0).sum()) >= min_o_ink
+    ]
+    if not qualifying or len(qualifying) > 2 * len(keep):
+        return
+    for ob in qualifying:
+        ob_area = (ob[2] - ob[0]) * (ob[3] - ob[1])
         cands: list[tuple[int, int]] = []
         for idx_k, kb in enumerate(keep):
             dx = max(0, max(ob[0] - kb[2], kb[0] - ob[2]))
@@ -589,13 +621,15 @@ def _absorb_nearby_orphans(
             merged_area = (merged[2] - merged[0]) * (merged[3] - merged[1])
             if merged_area > int(1.35 * kb_area) + 2 * ob_area:
                 continue
-            overlaps_other = any(
+            adds_overlap = any(
                 idx_j != idx_k
-                and min(merged[2], jb[2]) > max(merged[0], jb[0])
-                and min(merged[3], jb[3]) > max(merged[1], jb[1])
+                and max(0, min(merged[2], jb[2]) - max(merged[0], jb[0]))
+                * max(0, min(merged[3], jb[3]) - max(merged[1], jb[1]))
+                > max(0, min(kb[2], jb[2]) - max(kb[0], jb[0]))
+                * max(0, min(kb[3], jb[3]) - max(kb[1], jb[1]))
                 for idx_j, jb in enumerate(keep)
             )
-            if not overlaps_other:
+            if not adds_overlap:
                 keep[idx_k] = merged
                 break
 
@@ -617,6 +651,7 @@ def _validate_panel_set(
     if len(keep) < 2 or _is_toc_or_sparse_title(g, content_u8, keep, bg_val):
         return None
     _absorb_nearby_orphans(content_u8, keep, orphans, W, H)
+    keep = [trim_box_detached_edge_slivers(g, content_u8, b) for b in keep]
     if _violates_ink_conservation(g, content_u8, keep, bg_val=bg_val, page_area=page_area, max_frac=0.022):
         return None
     return _order_boxes(keep, rtl=rtl, tol=tol), bg_val
@@ -741,21 +776,9 @@ def _run_three_pass(
 
 
 def _try_black_gutter(
-    g: np.ndarray,
-    dark_u8: np.ndarray,
-    inner: list[int] | None,
-    perim: np.ndarray | None,
-    outer_ring: np.ndarray | None,
-    sub_inner: np.ndarray | None,
-    *,
-    is_dark_canvas: bool,
-    rtl: bool,
-    gh: int,
-    gv: int,
-    min_piece: int,
-    stop_w: int,
-    stop_h: int,
-    tol: int,
+    g: np.ndarray, dark_u8: np.ndarray, inner: list[int] | None, perim: np.ndarray | None,
+    outer_ring: np.ndarray | None, sub_inner: np.ndarray | None, *,
+    is_dark_canvas: bool, rtl: bool, gh: int, gv: int, min_piece: int, stop_w: int, stop_h: int, tol: int,
 ) -> tuple[list[list[int]], int] | None:
     """Detect bright manga panels framed by solid black flashback gutters."""
     if inner is None or perim is None or outer_ring is None or sub_inner is None:
@@ -804,19 +827,8 @@ def _try_black_gutter(
 
 
 def _try_gray_gutter(
-    g: np.ndarray,
-    dark_u8: np.ndarray,
-    inner: list[int] | None,
-    perim: np.ndarray | None,
-    outer_ring: np.ndarray | None,
-    *,
-    rtl: bool,
-    gh: int,
-    gv: int,
-    min_piece: int,
-    stop_w: int,
-    stop_h: int,
-    tol: int,
+    g: np.ndarray, dark_u8: np.ndarray, inner: list[int] | None, perim: np.ndarray | None,
+    outer_ring: np.ndarray | None, *, rtl: bool, gh: int, gv: int, min_piece: int, stop_w: int, stop_h: int, tol: int,
 ) -> tuple[list[list[int]], int] | None:
     """Detect perimeter-verified flat-gray flashback gutter pages."""
     if inner is None or perim is None or outer_ring is None:
@@ -891,9 +903,9 @@ def detect_panels(
     # --- 2) WHITE-GUTTER PAGES ---
     white_res: tuple[list[list[int]], int] | None = None
     white_content_u8 = np.ascontiguousarray(g < WHITE_GUTTER_THR, dtype=np.uint8)
-    if is_dark_canvas:
-        # Dark-canvas fallback pages may carry detached 1-3px dark edge lines/specks on white outer bars
-        _strip_scanner_edge_lines(white_content_u8, inplace=True)
+    # Clear detached 1..edge_px scanner/spine edge lines on ALL white-gutter pages (prevents
+    # edge slivers adjacent to full-bleed panels from trapping empty right/left margins in boxes!)
+    _strip_scanner_edge_lines(white_content_u8, inplace=True)
     if float(white_content_u8.mean()) >= 0.030:
         wboxes = _run_three_pass(
             g, white_content_u8, dark_u8, [0, 0, W, H],

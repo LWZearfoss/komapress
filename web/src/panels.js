@@ -1045,6 +1045,7 @@ export function detectPanelRegions(gray, w, h, opts = {}) {
   };
 
   let { cm: contentMask, dm: darkMask } = buildMasks(darkBg);
+  if (!darkBg) stripScannerEdgeLines(contentMask, w, h);
   let boxes = xySplitRecursive(gray, contentMask, darkMask, w, h, [0, 0, w, h], darkBg, 0);
 
   // Dark full-bleed outer edges with WHITE interior gutters: fall back seamlessly to white-gutter pass!

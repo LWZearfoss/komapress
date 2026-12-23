@@ -4,6 +4,12 @@ from __future__ import annotations
 
 from komapress._native import is_native_available
 from komapress._ordering import order_panel_boxes
+from komapress.audit import (
+    PageAuditReport,
+    ScreenAuditMetrics,
+    audit_chapter_source,
+    audit_image_bytes,
+)
 from komapress.config import EncoderConfig
 from komapress.detectors import (
     ClassicalPanelDetector,
@@ -58,7 +64,7 @@ from komapress.xtc import (
     read_xtc_thumbnail,
 )
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 __all__ = [
     "__version__",
@@ -70,11 +76,15 @@ __all__ = [
     "EncoderConfig",
     "IMAGE_EXTS",
     "OnnxPanelDetector",
+    "PageAuditReport",
     "PanelDetector",
     "PanelRegion",
+    "ScreenAuditMetrics",
     "XtcChapter",
     "XtcMetadata",
     "XtcPageEntry",
+    "audit_chapter_source",
+    "audit_image_bytes",
     "build_cbz_volume",
     "build_epub_volume",
     "build_xtc_volume",
