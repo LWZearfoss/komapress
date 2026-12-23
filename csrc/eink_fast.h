@@ -1,0 +1,115 @@
+#ifndef KOMAPRESS_EINK_FAST_H
+#define KOMAPRESS_EINK_FAST_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KOMAPRESS_MAX_DIM 32768
+
+/* Serpentine Floyd-Steinberg 1-bit dithering into CrossPoint XTG (row-major, MSB-first, 0=Black, 1=White). */
+int floyd_serp_to_xtg(
+    const uint8_t *gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
+/* True Serpentine Bill Atkinson 1-bit dithering (6/8 error diffusion) into CrossPoint XTG. */
+int atkinson_serp_to_xtg(
+    const uint8_t *gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
+/* Hybrid 1-bit XTG renderer: Serpentine Floyd-Steinberg + dark-ink-gated speech-bubble clean + white-on-black text. */
+int hybrid_bubble_clean_to_xtg(
+    const uint8_t *raw_gray,
+    const uint8_t *gamma_gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
+/* Backwards-compatible alias for hybrid_bubble_clean_to_xtg. */
+int atkinson_bubble_clean_to_xtg(
+    const uint8_t *raw_gray,
+    const uint8_t *gamma_gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
+/* Serpentine Floyd-Steinberg 4-level (2-bit) dithering into CrossPoint XTH (2 column-major RTL bit-planes). */
+int floyd_serp_to_xth(
+    const uint8_t *gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength
+);
+
+/* Single-pass row-major projection & tight bounding-box trim for uint8 content (and optional dark) masks.
+ * Writes trimmed coords into out_trim[4] = {tx0, ty0, tx1, ty1} (half-open), and row/col sums over
+ * the input box [x0, y0, x1, y1). Returns 1 if non-empty, 0 if empty, -1 on invalid args. */
+int box_project_u8(
+    const uint8_t *content_mask,
+    const uint8_t *dark_mask,
+    int img_w,
+    int img_h,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    int *row_sums,
+    int *col_sums,
+    int *dark_row_sums,
+    int *dark_col_sums,
+    int *out_trim
+);
+
+/* Fast 8-connected component bounding-box extractor on a binary uint8 mask.
+ * Writes [minx, miny, maxx_incl, maxy_incl] into out_boxes. Returns count or -1 on error. */
+int cc_find_bboxes(
+    const uint8_t *mask,
+    int w,
+    int h,
+    int min_side,
+    int min_area,
+    int *out_boxes,
+    int max_boxes
+);
+
+/* Fast block-OR downsampled 8-CC bounding-box extractor directly from a full-page sub-box [x0,y0,x1,y1).
+ * Outputs boxes in full-page coordinates [bx0, by0, bx1, by1) (half-open). Returns count or -1 on error. */
+int cc_find_bboxes_subbox_ds(
+    const uint8_t *mask,
+    int img_w,
+    int img_h,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    int step,
+    int min_side_ds,
+    int min_area_ds,
+    int *out_boxes,
+    int max_boxes
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KOMAPRESS_EINK_FAST_H */

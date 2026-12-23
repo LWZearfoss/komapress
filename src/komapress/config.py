@@ -1,0 +1,112 @@
+"""Immutable encoder configuration for komapress."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from typing import Literal
+
+LayoutMode = Literal["smart_panels", "whole", "landscape_halves"]
+DitherMode = Literal["hybrid", "floyd", "atkinson"]
+LandscapeRotation = Literal["cw", "ccw"]
+BitDepth = Literal[1, 2]
+
+DEFAULT_WIDTH = 552
+DEFAULT_HEIGHT = 768
+
+
+@dataclass(frozen=True, slots=True)
+class EncoderConfig:
+    """Configuration controlling panel detection, layout packing, dithering, and XTC output.
+
+    All fields are immutable so a single config instance can be safely shared across worker threads.
+    """
+
+    width: int = DEFAULT_WIDTH
+    height: int = DEFAULT_HEIGHT
+    rtl: bool = True
+    bit_depth: BitDepth = 1
+    layout_mode: LayoutMode = "smart_panels"
+    dither_mode: DitherMode = "hybrid"
+    gamma: float = 1.06
+    dither_strength: float = 0.94
+    threshold: float = 128.0
+    split_spreads: bool = True
+    panel_gap: int = 12
+    target_zoom: float = 1.48
+    max_zoom: float = 2.45
+    min_solo_ratio: float = 0.61
+    landscape_rotation: LandscapeRotation = "cw"
+    margin_pad: int = 2
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.width, int) or isinstance(self.width, bool) or not (1 <= self.width <= 32768):
+            raise ValueError(f"width must be an int in [1, 32768], got {self.width!r}")
+        if not isinstance(self.height, int) or isinstance(self.height, bool) or not (1 <= self.height <= 32768):
+            raise ValueError(f"height must be an int in [1, 32768], got {self.height!r}")
+        if self.bit_depth not in (1, 2):
+            raise ValueError(f"bit_depth must be 1 (XTC) or 2 (XTCH), got {self.bit_depth}")
+        if self.layout_mode not in ("smart_panels", "whole", "landscape_halves"):
+            raise ValueError(f"Invalid layout_mode: {self.layout_mode!r}")
+        if self.dither_mode not in ("hybrid", "floyd", "atkinson"):
+            raise ValueError(f"Invalid dither_mode: {self.dither_mode!r}")
+        if self.landscape_rotation not in ("cw", "ccw"):
+            raise ValueError(f"Invalid landscape_rotation: {self.landscape_rotation!r}")
+        if not (math.isfinite(self.gamma) and self.gamma > 0.0):
+            raise ValueError(f"gamma must be finite and > 0, got {self.gamma}")
+        if not (math.isfinite(self.dither_strength) and 0.0 <= self.dither_strength <= 1.0):
+            raise ValueError(f"dither_strength must be finite and in [0.0, 1.0], got {self.dither_strength}")
+        if not (math.isfinite(self.threshold) and 0.0 <= self.threshold <= 255.0):
+            raise ValueError(f"threshold must be finite and in [0.0, 255.0], got {self.threshold}")
+        if self.panel_gap < 0:
+            raise ValueError(f"panel_gap must be >= 0, got {self.panel_gap}")
+        if self.margin_pad < 0:
+            raise ValueError(f"margin_pad must be >= 0, got {self.margin_pad}")
+        if not (math.isfinite(self.target_zoom) and self.target_zoom >= 1.0):
+            raise ValueError(f"target_zoom must be finite and >= 1.0, got {self.target_zoom}")
+        if not (math.isfinite(self.max_zoom) and self.max_zoom >= self.target_zoom):
+            raise ValueError(f"max_zoom must be finite and >= target_zoom, got {self.max_zoom}")
+        if not (math.isfinite(self.min_solo_ratio) and 0.0 < self.min_solo_ratio <= 1.0):
+            raise ValueError(f"min_solo_ratio must be finite and in (0.0, 1.0], got {self.min_solo_ratio}")
+
+    @property
+    def row_bytes(self) -> int:
+        return (self.width + 7) // 8
+
+    @property
+    def col_bytes(self) -> int:
+        return (self.height + 7) // 8
+
+    @property
+    def xtg_data_size(self) -> int:
+        return self.row_bytes * self.height
+
+    @property
+    def xth_data_size(self) -> int:
+        return self.width * self.col_bytes * 2
+
+    @property
+    def page_data_size(self) -> int:
+        return self.xtg_data_size if self.bit_depth == 1 else self.xth_data_size
+
+    @property
+    def page_size(self) -> int:
+        return 22 + self.page_data_size
+
+    @property
+    def file_extension(self) -> str:
+        return ".xtc" if self.bit_depth == 1 else ".xtch"
+
+    def cache_signature(self) -> str:
+        """Deterministic string capturing every parameter that affects rendered bytes."""
+        return (
+            f"kp1:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
+            f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
+            f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
+            f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
+            f":msr={self.min_solo_ratio:.3f}:rot={self.landscape_rotation}:pad={self.margin_pad}"
+        )
+
+    def with_overrides(self, **kwargs: object) -> EncoderConfig:
+        """Return a new EncoderConfig with selected fields replaced."""
+        return replace(self, **kwargs)

@@ -1,0 +1,208 @@
+"""Command-line interface for komapress."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from PIL import Image
+
+from komapress._native import is_native_available
+from komapress.config import EncoderConfig
+from komapress.devices import get_device_preset, list_device_presets
+from komapress.image_ops import is_valid_archive_image, natural_sort_key
+from komapress.xtc import (
+    build_xtc_volume,
+    decode_page_blob,
+    encode_chapter_source,
+    inspect_xtc,
+)
+
+
+def _discover_inputs(inputs: list[Path]) -> list[tuple[str, Path]]:
+    """Expand CBZ/ZIP archives, single image files, and directories into ordered `(label, path)` entries."""
+    out: list[tuple[str, Path]] = []
+    for p in inputs:
+        if p.is_file():
+            if p.suffix.lower() in (".cbz", ".zip") or is_valid_archive_image(p.name):
+                out.append((p.stem, p))
+            else:
+                raise ValueError(f"Unsupported input file type: {p}")
+        elif p.is_dir():
+            archives = sorted(
+                [x for x in p.iterdir() if x.is_file() and x.suffix.lower() in (".cbz", ".zip")],
+                key=lambda x: natural_sort_key(x.name),
+            )
+            if archives:
+                for a in archives:
+                    out.append((a.stem, a))
+            else:
+                out.append((p.name, p))
+        else:
+            raise FileNotFoundError(f"Input path does not exist: {p}")
+    return out
+
+
+def _cmd_devices(_args: argparse.Namespace) -> int:
+    print(f"Native C11 accelerator: {'active' if is_native_available() else 'pure-NumPy fallback'}\n")
+    print(f"{'Preset':14s} {'Resolution':11s} {'PPI':>4s}  {'Device'}")
+    print("-" * 64)
+    for d in list_device_presets():
+        print(f"{d.slug:14s} {d.width:4d}x{d.height:<6d} {d.ppi:4d}  {d.name} — {d.notes}")
+    return 0
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    meta = inspect_xtc(path)
+    direction = "RTL (manga)" if meta.read_direction == 1 else "LTR (comic)"
+    size_mb = path.stat().st_size / (1024 * 1024)
+    print(f"File:       {path}")
+    print(f"Format:     {meta.magic.decode('ascii', errors='replace').strip()} v{meta.version[0]}.{meta.version[1]} ({meta.bit_depth}-bit)")
+    print(f"Resolution: {meta.width}x{meta.height}")
+    print(f"Direction:  {direction}")
+    print(f"Pages:      {meta.page_count} ({size_mb:.2f} MB)")
+    print(f"Title:      {meta.title or '(none)'}")
+    print(f"Author:     {meta.author or '(none)'}")
+    print(f"Chapters:   {len(meta.chapters)}")
+    for idx, ch in enumerate(meta.chapters, start=1):
+        print(f"  {idx:3d}. {ch.name} (pages {ch.start_page + 1}-{ch.end_page + 1})")
+    return 0
+
+
+def _cmd_convert(args: argparse.Namespace) -> int:
+    if args.device:
+        preset = get_device_preset(args.device)
+        width = args.width if args.width is not None else preset.width
+        height = args.height if args.height is not None else preset.height
+    else:
+        width = args.width if args.width is not None else 552
+        height = args.height if args.height is not None else 768
+
+    cfg = EncoderConfig(
+        width=width,
+        height=height,
+        rtl=not args.ltr,
+        bit_depth=args.bit_depth,
+        layout_mode=args.layout,
+        dither_mode=args.dither,
+        gamma=args.gamma,
+        dither_strength=args.strength,
+        threshold=args.threshold,
+        split_spreads=not args.no_split_spreads,
+        landscape_rotation=args.landscape_rot,
+    )
+
+    sources = _discover_inputs([Path(x) for x in args.inputs])
+    if not sources:
+        print("Error: no input images or CBZ archives found.", file=sys.stderr)
+        return 2
+
+    t0 = time.perf_counter()
+    workers = max(1, min(args.workers, len(sources)))
+    if workers == 1:
+        encoded = [(lbl, encode_chapter_source(p, cfg)) for lbl, p in sources]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [(lbl, pool.submit(encode_chapter_source, p, cfg)) for lbl, p in sources]
+            encoded = [(lbl, fut.result()) for lbl, fut in futs]
+
+    encoded = [(lbl, pgs) for lbl, pgs in encoded if pgs]
+    if not encoded:
+        print("Error: no readable pages were produced from inputs.", file=sys.stderr)
+        return 1
+
+    out_path = Path(args.output)
+    title = args.title or out_path.stem
+    author = args.author or ""
+    page_count, chap_count = build_xtc_volume(out_path, title=title, author=author, chapters=encoded, config=cfg)
+    dt = time.perf_counter() - t0
+    size_mb = out_path.stat().st_size / (1024 * 1024)
+    print(
+        f"Wrote {out_path} ({page_count} screens, {chap_count} chapters, "
+        f"{cfg.width}x{cfg.height} {cfg.bit_depth}-bit {cfg.layout_mode}/{cfg.dither_mode}, "
+        f"{size_mb:.2f} MB) in {dt:.2f}s"
+    )
+
+    if args.preview_dir:
+        prev_dir = Path(args.preview_dir)
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        limit = args.preview_limit
+        idx = 0
+        for _lbl, pgs in encoded:
+            for blob in pgs:
+                if limit > 0 and idx >= limit:
+                    break
+                arr = decode_page_blob(blob)
+                Image.fromarray(arr, mode="L").save(prev_dir / f"page_{idx + 1:04d}.png")
+                idx += 1
+        print(f"Exported {idx} preview PNGs to {prev_dir}")
+
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="komapress",
+        description="Upright smart-panel manga & comic encoder for CrossPoint XTC/XTCH e-ink readers.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_dev = sub.add_parser("devices", help="List built-in e-ink device screen presets.")
+    p_dev.set_defaults(func=_cmd_devices)
+
+    p_ins = sub.add_parser("inspect", help="Inspect and validate a CrossPoint .xtc or .xtch file.")
+    p_ins.add_argument("file", help="Path to .xtc or .xtch file.")
+    p_ins.set_defaults(func=_cmd_inspect)
+
+    p_conv = sub.add_parser("convert", help="Convert CBZ archives or image folders into .xtc/.xtch.")
+    p_conv.add_argument("inputs", nargs="+", help="One or more CBZ/ZIP files or directories.")
+    p_conv.add_argument("-o", "--output", required=True, help="Output .xtc or .xtch file path.")
+    p_conv.add_argument("--device", default="eego-a4", help="Device preset slug (default: eego-a4).")
+    p_conv.add_argument("--width", type=int, default=None, help="Override screen width in pixels.")
+    p_conv.add_argument("--height", type=int, default=None, help="Override screen height in pixels.")
+    p_conv.add_argument("--ltr", action="store_true", help="Left-to-right Western comic reading order.")
+    p_conv.add_argument("--bit-depth", type=int, choices=(1, 2), default=1, help="1=fast XTC, 2=4-tone XTCH.")
+    p_conv.add_argument(
+        "--layout",
+        choices=("smart_panels", "whole", "landscape_halves"),
+        default="smart_panels",
+        help="Layout strategy (default: smart_panels).",
+    )
+    p_conv.add_argument(
+        "--dither",
+        choices=("hybrid", "floyd", "atkinson"),
+        default="hybrid",
+        help="1-bit dithering strategy (default: hybrid).",
+    )
+    p_conv.add_argument("--gamma", type=float, default=1.06, help="Tone gamma curve (default: 1.06).")
+    p_conv.add_argument("--strength", type=float, default=0.94, help="Dither error diffusion strength (default: 0.94).")
+    p_conv.add_argument("--threshold", type=float, default=128.0, help="1-bit quantization threshold (default: 128.0).")
+    p_conv.add_argument("--no-split-spreads", action="store_true", help="Disable automatic double-page spread splitting.")
+    p_conv.add_argument("--landscape-rot", choices=("cw", "ccw"), default="cw", help="Rotation for landscape_halves.")
+    p_conv.add_argument("--title", default="", help="Volume title embedded in XTC metadata.")
+    p_conv.add_argument("--author", default="", help="Author embedded in XTC metadata.")
+    p_conv.add_argument("-j", "--workers", type=int, default=4, help="Parallel worker threads (default: 4).")
+    p_conv.add_argument("--preview-dir", default="", help="Optional directory to export decoded preview PNGs.")
+    p_conv.add_argument("--preview-limit", type=int, default=0, help="Max preview PNGs to export (0=all).")
+    p_conv.set_defaults(func=_cmd_convert)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except (FileNotFoundError, KeyError, ValueError, zipfile.BadZipFile, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

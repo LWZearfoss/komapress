@@ -1,0 +1,38 @@
+# Python & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.dll
+*.pyd
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Never commit comics, manga archives, or rendered books
+*.cbz
+*.cbr
+*.cb7
+*.zip
+*.xtc
+*.xtch
+*.xtg
+*.xth
+*.xtgc
+*.xthc
+*.png
+*.jpg
+*.jpeg
+*.webp
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

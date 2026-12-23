@@ -1,0 +1,130 @@
+"""End-to-end pipeline, archive resilience, concurrency, cache invalidation, and CLI tests."""
+
+from __future__ import annotations
+
+import concurrent.futures
+from pathlib import Path
+
+from komapress.cli import main as cli_main
+from komapress.config import EncoderConfig
+from komapress.xtc import (
+    encode_chapter_source,
+    encode_image_bytes,
+    get_or_encode_chapter_cached,
+    inspect_xtc,
+)
+from tests.conftest import (
+    image_to_bytes,
+    make_double_spread_page,
+    make_grid_page,
+    make_yonkoma_page,
+    write_synthetic_cbz,
+)
+
+
+def test_archive_resilience_ignores_macosx_and_corrupt_entries(tmp_path: Path):
+    p1, _ = make_grid_page(rows=2, cols=2)
+    p2, _, _ = make_yonkoma_page()
+    cbz = write_synthetic_cbz(
+        tmp_path / "ch01.cbz",
+        [
+            ("__MACOSX/._001.png", b"not-an-image"),
+            (".DS_Store", b"junk"),
+            ("ComicInfo.xml", b"<ComicInfo/>"),
+            ("001.png", image_to_bytes(p1, "PNG")),
+            ("002_corrupt.jpg", b"\xff\xd8corrupted-garbage-bytes"),
+            ("003.png", image_to_bytes(p2, "PNG")),
+        ],
+    )
+    cfg = EncoderConfig(width=480, height=800)
+    pages = encode_chapter_source(cbz, cfg)
+    assert len(pages) >= 4
+    assert all(len(p) == cfg.page_size for p in pages)
+
+
+def test_multithreaded_determinism_and_atomic_cache_invalidation(tmp_path: Path):
+    p1, _ = make_grid_page(rows=3, cols=2)
+    raw = image_to_bytes(p1, "PNG")
+    cfg = EncoderConfig(width=552, height=768)
+    ref = encode_image_bytes(raw, cfg)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(encode_image_bytes, raw, cfg) for _ in range(12)]
+        assert all(f.result() == ref for f in futs)
+
+    cbz = write_synthetic_cbz(
+        tmp_path / "ch02.cbz",
+        [("001.png", raw), ("002.png", image_to_bytes(make_double_spread_page(), "PNG"))],
+    )
+    cache_dir = tmp_path / "cache"
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(get_or_encode_chapter_cached, cbz, cache_dir, cfg) for _ in range(6)]
+        results = [f.result() for f in futs]
+        assert all(r == results[0] and len(r) >= 4 for r in results)
+
+    cfg_x4 = cfg.with_overrides(width=480, height=800)
+    res_x4 = get_or_encode_chapter_cached(cbz, cache_dir, cfg_x4)
+    assert len(res_x4[0]) == cfg_x4.page_size
+    assert len(list(cache_dir.glob("*.xtgc"))) == 2
+
+
+def test_cli_devices_convert_inspect_single_image_and_error_handling(tmp_path: Path, capsys):
+    assert cli_main(["devices"]) == 0
+    out_dev = capsys.readouterr().out
+    assert "eego-a4" in out_dev and "xteink-x4" in out_dev and "xteink-x3" in out_dev
+
+    p1, _ = make_grid_page(rows=3, cols=2)
+    p2, _ = make_grid_page(rows=2, cols=2, gutter_tone=0, panel_fill=210)
+    cbz1 = write_synthetic_cbz(tmp_path / "ch1.cbz", [("001.png", image_to_bytes(p1))])
+    cbz2 = write_synthetic_cbz(tmp_path / "ch2.cbz", [("001.png", image_to_bytes(p2))])
+
+    out_xtc = tmp_path / "out.xtc"
+    prev_dir = tmp_path / "previews"
+    rc = cli_main([
+        "convert", str(cbz1), str(cbz2),
+        "-o", str(out_xtc),
+        "--device", "xteink-x4",
+        "--title", "Synthetic Comic Vol 1",
+        "--author", "Test Author",
+        "--preview-dir", str(prev_dir),
+        "--preview-limit", "2",
+        "-j", "2",
+    ])
+    assert rc == 0 and out_xtc.exists()
+    assert len(list(prev_dir.glob("*.png"))) == 2
+
+    assert cli_main(["inspect", str(out_xtc)]) == 0
+    out_ins = capsys.readouterr().out
+    assert "480x800" in out_ins and "Synthetic Comic Vol 1" in out_ins and "RTL" in out_ins
+
+    meta = inspect_xtc(out_xtc)
+    assert meta.width == 480 and meta.height == 800 and len(meta.chapters) == 2
+
+    # Direct single image file input works cleanly!
+    single_png = tmp_path / "page01.png"
+    p1.save(single_png, format="PNG")
+    out_single = tmp_path / "single.xtc"
+    assert cli_main(["convert", str(single_png), "-o", str(out_single)]) == 0
+    assert inspect_xtc(out_single).page_count >= 2
+
+    # Landscape-halves + 2-bit XTCH + LTR CLI combo
+    out_xtch = tmp_path / "out_land.xtch"
+    rc2 = cli_main([
+        "convert", str(cbz1),
+        "-o", str(out_xtch),
+        "--device", "eego-a4",
+        "--bit-depth", "2",
+        "--layout", "landscape_halves",
+        "--ltr",
+    ])
+    assert rc2 == 0 and out_xtch.exists()
+    meta2 = inspect_xtc(out_xtch)
+    assert meta2.bit_depth == 2 and meta2.read_direction == 0 and meta2.width == 552 and meta2.height == 768
+
+    # Clean non-zero exit codes (no uncaught tracebacks!) for bad CLI arguments
+    assert cli_main(["convert", str(cbz1), "-o", str(tmp_path / "bad0.xtc"), "--width", "0"]) == 2
+    assert "width must be" in capsys.readouterr().err
+    assert cli_main(["convert", str(cbz1), "-o", str(tmp_path / "bad_dev.xtc"), "--device", "nonexistent"]) == 2
+    assert "Unknown device preset" in capsys.readouterr().err
+    assert cli_main(["convert", str(tmp_path / "missing.cbz"), "-o", str(tmp_path / "bad_miss.xtc")]) == 2
+    assert "does not exist" in capsys.readouterr().err

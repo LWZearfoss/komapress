@@ -1,0 +1,561 @@
+"""Native C11 accelerator ctypes loader with transparent bit-exact pure-NumPy fallback."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+
+_LIB: ctypes.CDLL | None = None
+_TRIED_LOAD = False
+
+
+def _discover_library_paths() -> list[Path]:
+    pkg_dir = Path(__file__).resolve().parent
+    candidates: list[Path] = []
+    for pattern in ("_eink_fast*.so", "_eink_fast*.dylib", "_eink_fast*.dll", "_eink_fast*.pyd", "libeink_fast.so"):
+        candidates.extend(sorted(pkg_dir.glob(pattern)))
+    return candidates
+
+
+def _load_native() -> ctypes.CDLL | None:
+    global _LIB, _TRIED_LOAD
+    if _TRIED_LOAD:
+        return _LIB
+    _TRIED_LOAD = True
+    if os.environ.get("KOMAPRESS_DISABLE_NATIVE", "0") == "1":
+        _LIB = None
+        return None
+
+    for path in _discover_library_paths():
+        try:
+            lib = ctypes.CDLL(str(path))
+            _bind_signatures(lib)
+            _LIB = lib
+            return lib
+        except OSError:
+            continue
+    _LIB = None
+    return None
+
+
+def _bind_signatures(lib: ctypes.CDLL) -> None:
+    u8p = ctypes.POINTER(ctypes.c_uint8)
+    i32p = ctypes.POINTER(ctypes.c_int)
+
+    lib.floyd_serp_to_xtg.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
+    lib.floyd_serp_to_xtg.restype = ctypes.c_int
+
+    lib.atkinson_serp_to_xtg.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
+    lib.atkinson_serp_to_xtg.restype = ctypes.c_int
+
+    lib.hybrid_bubble_clean_to_xtg.argtypes = [
+        u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float
+    ]
+    lib.hybrid_bubble_clean_to_xtg.restype = ctypes.c_int
+
+    lib.floyd_serp_to_xth.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+    lib.floyd_serp_to_xth.restype = ctypes.c_int
+
+    lib.box_project_u8.argtypes = [
+        u8p, u8p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        i32p, i32p, i32p, i32p, i32p,
+    ]
+    lib.box_project_u8.restype = ctypes.c_int
+
+    lib.cc_find_bboxes.argtypes = [u8p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int]
+    lib.cc_find_bboxes.restype = ctypes.c_int
+
+    lib.cc_find_bboxes_subbox_ds.argtypes = [
+        u8p, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int, ctypes.c_int, i32p, ctypes.c_int,
+    ]
+    lib.cc_find_bboxes_subbox_ds.restype = ctypes.c_int
+
+
+def is_native_available() -> bool:
+    """Return True when the compiled C11 shared library is active."""
+    return _load_native() is not None
+
+
+def get_native_lib() -> ctypes.CDLL | None:
+    """Return the loaded ctypes CDLL or None if running in pure-NumPy fallback mode."""
+    return _load_native()
+
+
+def _reset_native_cache() -> None:
+    """Internal helper for tests switching KOMAPRESS_DISABLE_NATIVE at runtime."""
+    global _LIB, _TRIED_LOAD
+    _LIB = None
+    _TRIED_LOAD = False
+
+
+# ---------------------------------------------------------------------------
+# Pure-NumPy fallback implementations (bit-exact with csrc/eink_fast.c)
+# ---------------------------------------------------------------------------
+
+def _floyd_serp_to_xtg_py(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    h, w = gray.shape
+    rb = (w + 7) // 8
+    cur = np.zeros(w + 2, dtype=np.float32)
+    nxt = np.zeros(w + 2, dtype=np.float32)
+    bits = np.zeros((h, w), dtype=np.uint8)
+    k_err = np.float32(np.float32(strength) * np.float32(1.0 / 16.0))
+    thr_f = np.float32(thr)
+    c7, c3, c5, c255, c0 = (
+        np.float32(7.0), np.float32(3.0), np.float32(5.0), np.float32(255.0), np.float32(0.0)
+    )
+
+    for y in range(h):
+        src_row = gray[y]
+        carry = c0
+        e_cur = c0
+        e_nxt = c0
+        if (y & 1) == 0:
+            for x in range(w):
+                old_p = np.float32(np.float32(src_row[x]) + cur[x + 1] + carry)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * k_err)
+                carry = np.float32(err * c7)
+                nxt[x] = np.float32(e_cur + np.float32(err * c3))
+                e_cur = np.float32(e_nxt + np.float32(err * c5))
+                e_nxt = err
+            nxt[w] = e_cur
+        else:
+            for x in range(w - 1, -1, -1):
+                old_p = np.float32(np.float32(src_row[x]) + cur[x + 1] + carry)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * k_err)
+                carry = np.float32(err * c7)
+                nxt[x + 2] = np.float32(e_cur + np.float32(err * c3))
+                e_cur = np.float32(e_nxt + np.float32(err * c5))
+                e_nxt = err
+            nxt[1] = e_cur
+        cur, nxt = nxt, cur
+
+    out = np.packbits(bits, axis=1)
+    assert out.shape == (h, rb)
+    return out.ravel()
+
+
+def _atkinson_serp_to_xtg_py(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    h, w = gray.shape
+    r0 = np.zeros(w + 4, dtype=np.float32)
+    r1 = np.zeros(w + 4, dtype=np.float32)
+    r2 = np.zeros(w + 4, dtype=np.float32)
+    bits = np.zeros((h, w), dtype=np.uint8)
+    k_err = np.float32(np.float32(strength) * np.float32(1.0 / 8.0))
+    thr_f = np.float32(thr)
+    c255 = np.float32(255.0)
+    c0 = np.float32(0.0)
+
+    for y in range(h):
+        src_row = gray[y]
+        r2.fill(c0)
+        c1 = c0
+        c2 = c0
+        if (y & 1) == 0:
+            for x in range(w):
+                idx = x + 2
+                old_p = np.float32(np.float32(src_row[x]) + r0[idx] + c1)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * k_err)
+                c1 = np.float32(c2 + err)
+                c2 = err
+                r1[idx - 1] = np.float32(r1[idx - 1] + err)
+                r1[idx] = np.float32(r1[idx] + err)
+                r1[idx + 1] = np.float32(r1[idx + 1] + err)
+                r2[idx] = err
+        else:
+            for x in range(w - 1, -1, -1):
+                idx = x + 2
+                old_p = np.float32(np.float32(src_row[x]) + r0[idx] + c1)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * k_err)
+                c1 = np.float32(c2 + err)
+                c2 = err
+                r1[idx + 1] = np.float32(r1[idx + 1] + err)
+                r1[idx] = np.float32(r1[idx] + err)
+                r1[idx - 1] = np.float32(r1[idx - 1] + err)
+                r2[idx] = err
+        r0, r1, r2 = r1, r2, r0
+
+    return np.packbits(bits, axis=1).ravel()
+
+
+def _hybrid_bubble_clean_to_xtg_py(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    h, w = raw_gray.shape
+    rb = (w + 7) // 8
+    base_packed = _floyd_serp_to_xtg_py(gamma_gray, strength, thr)
+    bits = np.unpackbits(base_packed.reshape(h, rb), axis=1)[:, :w].copy()
+
+    # Separable 9x9 max & min with edge-replicate padding
+    p_h = np.pad(raw_gray, ((0, 0), (4, 4)), mode="edge")
+    win_h = sliding_window_view(p_h, 9, axis=1)
+    hmax = win_h.max(axis=2)
+    hmin = win_h.min(axis=2)
+    vmax = sliding_window_view(np.pad(hmax, ((4, 4), (0, 0)), mode="edge"), 9, axis=0).max(axis=2)
+    vmin = sliding_window_view(np.pad(hmin, ((4, 4), (0, 0)), mode="edge"), 9, axis=0).min(axis=2)
+
+    # Integral images for 13x13 white (>= 244) and black (<= 14) counts
+    wii = np.pad((raw_gray >= 244).astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+    bii = np.pad((raw_gray <= 14).astype(np.int32), ((1, 0), (1, 0))).cumsum(axis=0).cumsum(axis=1)
+
+    ys = np.arange(h)
+    xs = np.arange(w)
+    y0 = np.clip(ys - 6, 0, h - 1)[:, None]
+    y1 = np.clip(ys + 6, 0, h - 1)[:, None]
+    x0 = np.clip(xs - 6, 0, w - 1)[None, :]
+    x1 = np.clip(xs + 6, 0, w - 1)[None, :]
+    area = (y1 - y0 + 1) * (x1 - x0 + 1)
+
+    wcnt = wii[y1 + 1, x1 + 1] - wii[y0, x1 + 1] - wii[y1 + 1, x0] + wii[y0, x0]
+    bcnt = bii[y1 + 1, x1 + 1] - bii[y0, x1 + 1] - bii[y1 + 1, x0] + bii[y0, x0]
+
+    white_zone = (vmax >= 248) & (vmin <= 105) & (wcnt * 100 >= 58 * area)
+    black_zone = (~white_zone) & (vmin <= 10) & (vmax >= 165) & (bcnt * 100 >= 54 * area)
+
+    if white_zone.any() or black_zone.any():
+        p3 = np.pad(raw_gray.astype(np.int32), 1, mode="edge")
+        s3 = sliding_window_view(p3, (3, 3)).sum(axis=(2, 3))
+        fi = raw_gray.astype(np.int32)
+        hp20 = 29 * fi - s3
+
+        if white_zone.any():
+            diff9 = s3 - 9 * fi
+            is_black = (((hp20 < 2880) & (fi < 188)) | ((diff9 > 324) & (fi < 158))) & ~(
+                (-diff9 > 180) & (fi > 112)
+            )
+            bits[white_zone] = np.where(is_black[white_zone], 0, 1).astype(np.uint8)
+
+        if black_zone.any():
+            diff9 = 9 * fi - s3
+            is_white = (((hp20 > 2360) & (fi > 62)) | ((diff9 > 306) & (fi > 82))) & ~(
+                (-diff9 > 180) & (fi < 135)
+            )
+            bits[black_zone] = np.where(is_white[black_zone], 1, 0).astype(np.uint8)
+
+    return np.packbits(bits, axis=1).ravel()
+
+
+def _floyd_serp_to_xth_py(gray: np.ndarray, strength: float) -> np.ndarray:
+    h, w = gray.shape
+    cb = (h + 7) // 8
+    cur = np.zeros(w + 2, dtype=np.float32)
+    nxt = np.zeros(w + 2, dtype=np.float32)
+    pv_grid = np.zeros((h, w), dtype=np.uint8)
+    k_err = np.float32(np.float32(strength) * np.float32(1.0 / 16.0))
+    levels = (np.float32(0.0), np.float32(85.0), np.float32(170.0), np.float32(255.0))
+    xth_lut = (3, 1, 2, 0)
+    c7, c3, c5, c0 = np.float32(7.0), np.float32(3.0), np.float32(5.0), np.float32(0.0)
+    t0, t1, t2 = np.float32(42.5), np.float32(127.5), np.float32(212.5)
+
+    for y in range(h):
+        src_row = gray[y]
+        carry = c0
+        e_cur = c0
+        e_nxt = c0
+        if (y & 1) == 0:
+            for x in range(w):
+                old_p = np.float32(np.float32(src_row[x]) + cur[x + 1] + carry)
+                q = 0 if old_p < t0 else (1 if old_p < t1 else (2 if old_p < t2 else 3))
+                pv_grid[y, x] = xth_lut[q]
+                err = np.float32((old_p - levels[q]) * k_err)
+                carry = np.float32(err * c7)
+                nxt[x] = np.float32(e_cur + np.float32(err * c3))
+                e_cur = np.float32(e_nxt + np.float32(err * c5))
+                e_nxt = err
+            nxt[w] = e_cur
+        else:
+            for x in range(w - 1, -1, -1):
+                old_p = np.float32(np.float32(src_row[x]) + cur[x + 1] + carry)
+                q = 0 if old_p < t0 else (1 if old_p < t1 else (2 if old_p < t2 else 3))
+                pv_grid[y, x] = xth_lut[q]
+                err = np.float32((old_p - levels[q]) * k_err)
+                carry = np.float32(err * c7)
+                nxt[x + 2] = np.float32(e_cur + np.float32(err * c3))
+                e_cur = np.float32(e_nxt + np.float32(err * c5))
+                e_nxt = err
+            nxt[1] = e_cur
+        cur, nxt = nxt, cur
+
+    # Pack 2 column-major right-to-left bit planes (col = w - 1 - x)
+    rtl_cols = pv_grid[:, ::-1].T  # shape (w, h)
+    p1 = np.packbits(((rtl_cols >> 1) & 1).astype(np.uint8), axis=1)
+    p2 = np.packbits((rtl_cols & 1).astype(np.uint8), axis=1)
+    assert p1.shape == (w, cb)
+    return np.concatenate([p1.ravel(), p2.ravel()])
+
+
+def _cc_find_bboxes_py(mask: np.ndarray, min_side: int, min_area: int, max_boxes: int) -> list[list[int]]:
+    h, w = mask.shape
+    seen = np.zeros((h, w), dtype=bool)
+    out: list[list[int]] = []
+    for sy in range(h):
+        for sx in range(w):
+            if not mask[sy, sx] or seen[sy, sx]:
+                continue
+            stack = [(sx, sy)]
+            seen[sy, sx] = True
+            mnx = mxx = sx
+            mny = mxy = sy
+            while stack:
+                px, py = stack.pop()
+                if px < mnx:
+                    mnx = px
+                if px > mxx:
+                    mxx = px
+                if py < mny:
+                    mny = py
+                if py > mxy:
+                    mxy = py
+                for ny in range(max(0, py - 1), min(h, py + 2)):
+                    for nx in range(max(0, px - 1), min(w, px + 2)):
+                        if mask[ny, nx] and not seen[ny, nx]:
+                            seen[ny, nx] = True
+                            stack.append((nx, ny))
+            bw = mxx - mnx + 1
+            bh = mxy - mny + 1
+            if min(bw, bh) >= min_side and bw * bh >= min_area:
+                if len(out) < max_boxes:
+                    out.append([mnx, mny, mxx, mxy])
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Unified public dispatchers (C11 fast path -> pure-NumPy fallback)
+# ---------------------------------------------------------------------------
+
+def floyd_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    h, w = gray.shape
+    lib = _load_native()
+    if lib is not None:
+        rb = (w + 7) // 8
+        out = np.empty(rb * h, dtype=np.uint8)
+        rc = lib.floyd_serp_to_xtg(
+            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w, h, float(strength), float(thr),
+        )
+        if rc != 0:
+            raise RuntimeError(f"floyd_serp_to_xtg failed with status {rc}")
+        return out
+    return _floyd_serp_to_xtg_py(gray, strength, thr)
+
+
+def atkinson_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    h, w = gray.shape
+    lib = _load_native()
+    if lib is not None:
+        rb = (w + 7) // 8
+        out = np.empty(rb * h, dtype=np.uint8)
+        rc = lib.atkinson_serp_to_xtg(
+            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w, h, float(strength), float(thr),
+        )
+        if rc != 0:
+            raise RuntimeError(f"atkinson_serp_to_xtg failed with status {rc}")
+        return out
+    return _atkinson_serp_to_xtg_py(gray, strength, thr)
+
+
+def hybrid_bubble_clean_to_xtg(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    raw_gray = np.ascontiguousarray(raw_gray, dtype=np.uint8)
+    gamma_gray = np.ascontiguousarray(gamma_gray, dtype=np.uint8)
+    h, w = raw_gray.shape
+    lib = _load_native()
+    if lib is not None:
+        rb = (w + 7) // 8
+        out = np.empty(rb * h, dtype=np.uint8)
+        rc = lib.hybrid_bubble_clean_to_xtg(
+            raw_gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            gamma_gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w, h, float(strength), float(thr),
+        )
+        if rc != 0:
+            raise RuntimeError(f"hybrid_bubble_clean_to_xtg failed with status {rc}")
+        return out
+    return _hybrid_bubble_clean_to_xtg_py(raw_gray, gamma_gray, strength, thr)
+
+
+def floyd_serp_to_xth(gray: np.ndarray, strength: float) -> np.ndarray:
+    gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    h, w = gray.shape
+    lib = _load_native()
+    if lib is not None:
+        cb = (h + 7) // 8
+        out = np.empty(w * cb * 2, dtype=np.uint8)
+        rc = lib.floyd_serp_to_xth(
+            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w, h, float(strength),
+        )
+        if rc != 0:
+            raise RuntimeError(f"floyd_serp_to_xth failed with status {rc}")
+        return out
+    return _floyd_serp_to_xth_py(gray, strength)
+
+
+def box_project_u8(
+    content_u8: np.ndarray,
+    dark_u8: np.ndarray | None,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> tuple[list[int] | None, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Single-pass row/col projection + tight bounding-box trim over [x0, y0, x1, y1)."""
+    content_u8 = np.ascontiguousarray(content_u8, dtype=np.uint8)
+    if content_u8.ndim != 2:
+        raise ValueError(f"content_u8 must be 2D, got ndim={content_u8.ndim}")
+    img_h, img_w = content_u8.shape
+    if dark_u8 is not None:
+        dark_u8 = np.ascontiguousarray(dark_u8, dtype=np.uint8)
+        if dark_u8.shape != content_u8.shape:
+            raise ValueError(f"dark_u8 shape {dark_u8.shape} != content_u8 shape {content_u8.shape}")
+    if x0 < 0 or y0 < 0 or x1 > img_w or y1 > img_h or x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Invalid subbox [{x0}, {y0}, {x1}, {y1}) for image {img_w}x{img_h}")
+
+    bh, bw = y1 - y0, x1 - x0
+    lib = _load_native()
+    if lib is not None:
+        rs = np.empty(bh, dtype=np.int32)
+        cs = np.empty(bw, dtype=np.int32)
+        trim = np.empty(4, dtype=np.int32)
+        if dark_u8 is not None:
+            drs = np.empty(bh, dtype=np.int32)
+            dcs = np.empty(bw, dtype=np.int32)
+            rc = lib.box_project_u8(
+                content_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                dark_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                img_w, img_h, x0, y0, x1, y1,
+                rs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                cs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                drs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                dcs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                trim.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+            )
+        else:
+            drs = None
+            dcs = None
+            null_u8 = ctypes.POINTER(ctypes.c_uint8)()
+            null_i32 = ctypes.POINTER(ctypes.c_int)()
+            rc = lib.box_project_u8(
+                content_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                null_u8,
+                img_w, img_h, x0, y0, x1, y1,
+                rs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                cs.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+                null_i32,
+                null_i32,
+                trim.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+            )
+        if rc < 0:
+            raise RuntimeError(f"box_project_u8 failed with status {rc}")
+        if rc == 0:
+            return None, rs, cs, drs, dcs
+        return [int(trim[0]), int(trim[1]), int(trim[2]), int(trim[3])], rs, cs, drs, dcs
+
+    # Pure-NumPy fallback
+    sub = content_u8[y0:y1, x0:x1] != 0
+    rs = sub.sum(axis=1, dtype=np.int32)
+    cs = sub.sum(axis=0, dtype=np.int32)
+    drs = None
+    dcs = None
+    if dark_u8 is not None:
+        dsub = dark_u8[y0:y1, x0:x1] != 0
+        drs = dsub.sum(axis=1, dtype=np.int32)
+        dcs = dsub.sum(axis=0, dtype=np.int32)
+    nz_y = np.flatnonzero(rs)
+    if nz_y.size == 0:
+        return None, rs, cs, drs, dcs
+    nz_x = np.flatnonzero(cs)
+    tbox = [x0 + int(nz_x[0]), y0 + int(nz_y[0]), x0 + int(nz_x[-1]) + 1, y0 + int(nz_y[-1]) + 1]
+    return tbox, rs, cs, drs, dcs
+
+
+def cc_find_bboxes_subbox_ds(
+    content_u8: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    step: int,
+    min_side_ds: int,
+    min_area_ds: int,
+    max_boxes: int = 32,
+) -> list[list[int]]:
+    """Block-OR downsample [x0, y0, x1, y1) by `step` and extract 8-CC bboxes in full-page coords."""
+    content_u8 = np.ascontiguousarray(content_u8, dtype=np.uint8)
+    if content_u8.ndim != 2:
+        raise ValueError(f"content_u8 must be 2D, got ndim={content_u8.ndim}")
+    img_h, img_w = content_u8.shape
+    if x0 < 0 or y0 < 0 or x1 > img_w or y1 > img_h or x1 <= x0 or y1 <= y0:
+        raise ValueError(f"Invalid subbox [{x0}, {y0}, {x1}, {y1}) for image {img_w}x{img_h}")
+    if not (1 <= step <= 64):
+        raise ValueError(f"step must be in [1, 64], got {step}")
+    if max_boxes <= 0:
+        raise ValueError(f"max_boxes must be > 0, got {max_boxes}")
+
+    lib = _load_native()
+    if lib is not None:
+        out_buf = np.empty(max_boxes * 4, dtype=np.int32)
+        n = lib.cc_find_bboxes_subbox_ds(
+            content_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            img_w, img_h, x0, y0, x1, y1, step, min_side_ds, min_area_ds,
+            out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+            max_boxes,
+        )
+        if n < 0:
+            raise RuntimeError(f"cc_find_bboxes_subbox_ds failed with status {n}")
+        return [
+            [int(out_buf[k * 4]), int(out_buf[k * 4 + 1]), int(out_buf[k * 4 + 2]), int(out_buf[k * 4 + 3])]
+            for k in range(n)
+        ]
+
+    # Pure-NumPy fallback
+    sub = content_u8[y0:y1, x0:x1] != 0
+    bh, bw = sub.shape
+    sh = (bh + step - 1) // step
+    sw = (bw + step - 1) // step
+    padded = np.pad(sub, ((0, sh * step - bh), (0, sw * step - bw)), mode="constant", constant_values=False)
+    ds = padded.reshape(sh, step, sw, step).any(axis=(1, 3))
+    raw_boxes = _cc_find_bboxes_py(ds, min_side_ds, min_area_ds, max_boxes)
+    return [
+        [
+            x0 + b[0] * step,
+            y0 + b[1] * step,
+            min(x1, x0 + (b[2] + 1) * step),
+            min(y1, y0 + (b[3] + 1) * step),
+        ]
+        for b in raw_boxes
+    ]

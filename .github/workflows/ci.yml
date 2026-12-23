@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  c-sanitizers:
+    name: C11 Strict (-Wconversion) + ASan + UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile strict C11 shared library (-Wall -Wextra -Werror -Wpedantic -Wconversion)
+        run: gcc -O3 -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -fPIC -shared csrc/eink_fast.c -o src/komapress/_eink_fast.so
+      - name: Run C11 AddressSanitizer & UndefinedBehaviorSanitizer tests
+        run: make test-san
+
+  packaging:
+    name: sdist & Wheel Integrity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build sdist and wheel with required native C11 extension
+        env:
+          KOMAPRESS_REQUIRE_NATIVE: "1"
+        run: |
+          python -m pip install --upgrade pip build setuptools wheel
+          python -m build
+          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/eink_fast.h"
+          python -m zipfile -l dist/komapress-*.whl | grep -q "_eink_fast"
+      - name: Verify clean install directly from sdist
+        env:
+          KOMAPRESS_REQUIRE_NATIVE: "1"
+        run: |
+          python -m pip install dist/komapress-*.tar.gz
+          python -c "import komapress; assert komapress.is_native_available()"
+
+  python-tests:
+    name: Python ${{ matrix.python-version }} (Native C11 + Pure-NumPy)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install komapress (non-editable wheel + dev deps, native C11 required)
+        env:
+          KOMAPRESS_REQUIRE_NATIVE: "1"
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ".[dev]"
+      - name: Verify native C11 accelerator loaded
+        run: python -c "import komapress; assert komapress.is_native_available()"
+      - name: Run pytest suite (Native C11)
+        run: pytest -v
+      - name: Run pytest suite (Pure-NumPy fallback)
+        env:
+          KOMAPRESS_DISABLE_NATIVE: "1"
+        run: pytest -v
+      - name: Lint with ruff
+        run: ruff check src tests
+      - name: Smoke-test CLI
+        run: komapress devices

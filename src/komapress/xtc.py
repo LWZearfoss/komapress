@@ -1,0 +1,493 @@
+"""CrossPoint v2.1.0 XTC/XTCH binary container writer, reader, validator, and chapter encoder."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import os
+import struct
+import threading
+import zipfile
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+from komapress.config import EncoderConfig
+from komapress.dither import XTC_PAGE_HEADER_SIZE, render_canvas_to_page
+from komapress.image_ops import (
+    decode_gray_image,
+    is_valid_archive_image,
+    natural_sort_key,
+    normalize_levels,
+    split_spread_smart,
+    trim_margins,
+)
+from komapress.packer import compose_screen, pack_upright_dp, smart_split_landscape_halves
+from komapress.panels import detect_panels, infer_canvas_bg
+
+log = logging.getLogger("komapress")
+
+XTC_MAGIC = b"XTC\x00"
+XTCH_MAGIC = b"XTCH"
+XTG_MAGIC = b"XTG\x00"
+XTH_MAGIC = b"XTH\x00"
+
+XTC_HEADER_FMT = "<4sBBHBBBBIQQQQQ"
+XTC_HEADER_SIZE = 56
+XTC_METADATA_SIZE = 256
+XTC_CHAPTER_SIZE = 96
+XTC_PAGE_ENTRY_SIZE = 16
+XTG_HEADER_FMT = "<4sHHBBIQ"
+
+# CrossPoint XTH 2-bit LUT -> 8-bit grayscale for preview/decoding
+_XTH_TO_GRAY = np.array([255, 85, 170, 0], dtype=np.uint8)
+
+
+@dataclass(frozen=True, slots=True)
+class XtcChapter:
+    name: str
+    start_page: int  # 0-based inclusive (matches CrossPoint XtcParser)
+    end_page: int    # 0-based inclusive
+
+
+@dataclass(frozen=True, slots=True)
+class XtcPageEntry:
+    offset: int
+    size: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
+class XtcMetadata:
+    magic: bytes
+    version: tuple[int, int]
+    bit_depth: int
+    page_count: int
+    read_direction: int  # 1 = RTL, 0 = LTR
+    width: int
+    height: int
+    title: str
+    author: str
+    chapters: tuple[XtcChapter, ...]
+    pages: tuple[XtcPageEntry, ...]
+
+
+def encode_image_to_canvases(img_bytes: bytes, config: EncoderConfig | None = None) -> list[Image.Image]:
+    """Run full decode -> spread split -> trim -> normalize -> panel/layout pipeline to grayscale canvases."""
+    cfg = config or EncoderConfig()
+    gray = decode_gray_image(img_bytes)
+    w, h = gray.size
+    if cfg.split_spreads and w > h * 1.15:
+        base_pages = split_spread_smart(gray, rtl=cfg.rtl)
+    else:
+        base_pages = [gray]
+
+    canvases: list[Image.Image] = []
+    for bp in base_pages:
+        bp = normalize_levels(trim_margins(bp, pad=cfg.margin_pad))
+        if cfg.layout_mode == "smart_panels":
+            boxes, bg_val = detect_panels(bp, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height)
+            screens = pack_upright_dp(
+                bp,
+                boxes,
+                rtl=cfg.rtl,
+                target_w=cfg.width,
+                target_h=cfg.height,
+                target_zoom=cfg.target_zoom,
+                max_zoom=cfg.max_zoom,
+                min_solo_ratio=cfg.min_solo_ratio,
+                gap=cfg.panel_gap,
+            )
+            for grp, scs, layout in screens:
+                canvases.append(
+                    compose_screen(
+                        bp, grp, scs, layout,
+                        rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height,
+                        gap=cfg.panel_gap, bg=bg_val,
+                    )
+                )
+        elif cfg.layout_mode == "landscape_halves":
+            land_w, land_h = cfg.height, cfg.width
+            slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
+            for sl in slices:
+                sw, sh = sl.size
+                bg_val = infer_canvas_bg(np.asarray(sl, dtype=np.uint8))
+                sc = min(land_w / float(max(1, sw)), land_h / float(max(1, sh)))
+                canvases.append(
+                    compose_screen(
+                        sl, [[0, 0, sw, sh]], [sc], "whole",
+                        rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=bg_val,
+                    )
+                )
+        else:  # "whole"
+            gw, gh = bp.size
+            bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
+            sc = min(cfg.width / float(max(1, gw)), cfg.height / float(max(1, gh)))
+            canvases.append(
+                compose_screen(
+                    bp, [[0, 0, gw, gh]], [sc], "whole",
+                    rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
+                )
+            )
+    return canvases
+
+
+def encode_image_bytes(img_bytes: bytes, config: EncoderConfig | None = None) -> list[bytes]:
+    """Convert raw comic/manga image bytes into 1+ CrossPoint XTG (1-bit) or XTH (2-bit) page blobs."""
+    cfg = config or EncoderConfig()
+    return [render_canvas_to_page(c, cfg) for c in encode_image_to_canvases(img_bytes, cfg)]
+
+
+def encode_chapter_source(source_path: Path, config: EncoderConfig | None = None) -> list[bytes]:
+    """Encode a directory of images, a single image file, or a CBZ/ZIP archive into XTG/XTH pages."""
+    cfg = config or EncoderConfig()
+    pages: list[bytes] = []
+    if source_path.is_dir():
+        files = sorted(
+            [
+                p
+                for p in source_path.rglob("*")
+                if p.is_file() and is_valid_archive_image(str(p.relative_to(source_path)))
+            ],
+            key=lambda p: natural_sort_key(str(p.relative_to(source_path))),
+        )
+        for p in files:
+            try:
+                pages.extend(encode_image_bytes(p.read_bytes(), cfg))
+            except Exception as exc:
+                log.warning("Skipping unreadable image %s: %s", p, exc)
+    elif source_path.is_file() and is_valid_archive_image(source_path.name):
+        pages.extend(encode_image_bytes(source_path.read_bytes(), cfg))
+    else:
+        with zipfile.ZipFile(source_path, "r") as zf:
+            names = sorted(
+                [n for n in zf.namelist() if is_valid_archive_image(n)],
+                key=natural_sort_key,
+            )
+            for n in names:
+                try:
+                    pages.extend(encode_image_bytes(zf.read(n), cfg))
+                except Exception as exc:
+                    log.warning("Skipping unreadable archive entry %s in %s: %s", n, source_path.name, exc)
+    return pages
+
+
+def get_or_encode_chapter_cached(
+    source_path: Path, cache_dir: Path, config: EncoderConfig | None = None
+) -> list[bytes]:
+    """Encode a chapter with thread-safe, config-versioned atomic disk caching."""
+    cfg = config or EncoderConfig()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    page_sz = cfg.page_size
+    ext = ".xtgc" if cfg.bit_depth == 1 else ".xthc"
+
+    if source_path.is_dir():
+        stat_sig = "|".join(
+            f"{p.relative_to(source_path)}:{p.stat().st_size}:{p.stat().st_mtime_ns}"
+            for p in sorted(source_path.rglob("*"), key=lambda x: str(x))
+            if p.is_file()
+        )
+    else:
+        st = source_path.stat()
+        stat_sig = f"{source_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+
+    key = hashlib.sha1(f"{stat_sig}:{cfg.cache_signature()}".encode()).hexdigest()
+    cache_file = cache_dir / f"{key}{ext}"
+
+    if cache_file.exists():
+        raw = cache_file.read_bytes()
+        if len(raw) >= 4:
+            count = struct.unpack("<I", raw[:4])[0]
+            if len(raw) == 4 + count * page_sz:
+                return [raw[4 + i * page_sz : 4 + (i + 1) * page_sz] for i in range(count)]
+
+    pages = encode_chapter_source(source_path, cfg)
+    tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with tmp.open("wb") as f:
+        f.write(struct.pack("<I", len(pages)))
+        for p in pages:
+            f.write(p)
+    os.replace(tmp, cache_file)
+    return pages
+
+
+def _padded_utf8(text: str, size: int) -> bytes:
+    """Encode UTF-8 safely without splitting multi-byte codepoints at the `size - 1` boundary."""
+    raw = text.encode("utf-8", errors="ignore")[: size - 1].decode("utf-8", errors="ignore").encode("utf-8")
+    return raw + b"\x00" * (size - len(raw))
+
+
+def build_xtc_volume(
+    output_path: Path,
+    title: str,
+    author: str,
+    chapters: Iterable[tuple[str, list[bytes]]],
+    config: EncoderConfig | None = None,
+    *,
+    bit_depth: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    rtl: bool | None = None,
+) -> tuple[int, int]:
+    """Assemble encoded XTG/XTH page blobs into a CrossPoint v2.1.0 compliant `.xtc`/`.xtch` volume."""
+    cfg = config or EncoderConfig()
+    eff_bd = cfg.bit_depth if bit_depth is None else bit_depth
+    eff_w = cfg.width if width is None else width
+    eff_h = cfg.height if height is None else height
+    eff_rtl = cfg.rtl if rtl is None else rtl
+
+    if eff_bd not in (1, 2):
+        raise ValueError(f"bit_depth must be 1 or 2, got {eff_bd}")
+
+    expected_magic = XTG_MAGIC if eff_bd == 1 else XTH_MAGIC
+    expected_data_sz = (
+        ((eff_w + 7) // 8) * eff_h if eff_bd == 1 else eff_w * ((eff_h + 7) // 8) * 2
+    )
+    expected_page_sz = XTC_PAGE_HEADER_SIZE + expected_data_sz
+
+    all_pages: list[bytes] = []
+    chap_records: list[tuple[str, int, int]] = []
+
+    for chap_name, chap_pages in chapters:
+        if not chap_pages:
+            continue
+        start_1 = len(all_pages) + 1
+        for p in chap_pages:
+            if len(p) != expected_page_sz:
+                raise ValueError(
+                    f"Page blob size mismatch: expected {expected_page_sz} bytes, got {len(p)} bytes"
+                )
+            p_magic, pw, ph, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, p[:XTC_PAGE_HEADER_SIZE])
+            if p_magic != expected_magic or pw != eff_w or ph != eff_h or dsz != expected_data_sz:
+                raise ValueError(
+                    f"Page blob header mismatch: expected {expected_magic!r} {eff_w}x{eff_h} "
+                    f"({expected_data_sz}B), got {p_magic!r} {pw}x{ph} ({dsz}B)"
+                )
+            all_pages.append(p)
+        end_1 = len(all_pages)
+        chap_records.append((chap_name, start_1, end_1))
+
+    if not all_pages:
+        raise ValueError("Cannot build empty XTC volume")
+    if len(all_pages) > 65535:
+        raise ValueError(f"XTC max pageCount is 65535, got {len(all_pages)}")
+
+    metadata_offset = XTC_HEADER_SIZE
+    chapter_offset = metadata_offset + XTC_METADATA_SIZE
+    chapters_size = len(chap_records) * XTC_CHAPTER_SIZE
+    page_table_offset = chapter_offset + chapters_size
+    page_table_size = len(all_pages) * XTC_PAGE_ENTRY_SIZE
+    data_offset = page_table_offset + page_table_size
+
+    file_magic = XTC_MAGIC if eff_bd == 1 else XTCH_MAGIC
+    read_dir = 1 if eff_rtl else 0
+
+    header = struct.pack(
+        XTC_HEADER_FMT,
+        file_magic,
+        1,  # versionMajor
+        0,  # versionMinor
+        len(all_pages),
+        read_dir,
+        1,  # hasMetadata
+        0,  # hasThumbnails
+        1 if chap_records else 0,  # hasChapters
+        0,  # currentPage
+        metadata_offset,
+        page_table_offset,
+        data_offset,
+        0,  # thumbOffset
+        chapter_offset if chap_records else 0,
+    )
+    metadata = _padded_utf8(title, 128) + _padded_utf8(author, 64) + (b"\x00" * 64)
+    chapter_bytes = bytearray()
+    for name, start_1, end_1 in chap_records:
+        chapter_bytes += _padded_utf8(name, 80)
+        chapter_bytes += struct.pack("<HH", start_1, end_1)
+        chapter_bytes += b"\x00" * 12
+
+    page_table = bytearray()
+    cur_off = data_offset
+    for page_data in all_pages:
+        page_table += struct.pack("<QIHH", cur_off, len(page_data), eff_w, eff_h)
+        cur_off += len(page_data)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output_path.with_name(f"{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    with tmp.open("wb") as f:
+        f.write(header)
+        f.write(metadata)
+        f.write(chapter_bytes)
+        f.write(page_table)
+        for page_data in all_pages:
+            f.write(page_data)
+    os.replace(tmp, output_path)
+    return len(all_pages), len(chap_records)
+
+
+# ---- Strict CrossPoint XTC/XTCH Spec Reader & Pixel Decoders ----
+
+def decode_xtg_page(page_bytes: bytes) -> np.ndarray:
+    """Decode an XTG (1-bit) page blob into an `(H, W)` uint8 array (0=Black, 255=White)."""
+    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
+        raise ValueError("Truncated XTG page header")
+    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
+    if magic != XTG_MAGIC:
+        raise ValueError(f"Expected XTG magic, got {magic!r}")
+    rb = (w + 7) // 8
+    expected = rb * h
+    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
+        raise ValueError(f"XTG payload size mismatch: declared={dsz}, expected={expected}")
+    bits = np.unpackbits(
+        np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8).reshape(h, rb), axis=1
+    )[:, :w]
+    return (bits * 255).astype(np.uint8)
+
+
+def decode_xth_page(page_bytes: bytes) -> np.ndarray:
+    """Decode an XTH (2-bit) page blob into an `(H, W)` uint8 4-tone array matching CrossPoint's LUT."""
+    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
+        raise ValueError("Truncated XTH page header")
+    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
+    if magic != XTH_MAGIC:
+        raise ValueError(f"Expected XTH magic, got {magic!r}")
+    cb = (h + 7) // 8
+    plane_sz = w * cb
+    expected = plane_sz * 2
+    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
+        raise ValueError(f"XTH payload size mismatch: declared={dsz}, expected={expected}")
+    payload = np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8)
+    p1 = np.unpackbits(payload[:plane_sz].reshape(w, cb), axis=1)[:, :h]
+    p2 = np.unpackbits(payload[plane_sz:].reshape(w, cb), axis=1)[:, :h]
+    pv_rtl = ((p1 << 1) | p2).T  # shape (h, w), columns stored right-to-left
+    pv = pv_rtl[:, ::-1]
+    return _XTH_TO_GRAY[pv]
+
+
+def decode_page_blob(page_bytes: bytes) -> np.ndarray:
+    """Decode either an XTG (1-bit) or XTH (2-bit) page blob into an `(H, W)` uint8 array."""
+    if len(page_bytes) < 4:
+        raise ValueError("Empty page blob")
+    if page_bytes[:4] == XTG_MAGIC:
+        return decode_xtg_page(page_bytes)
+    if page_bytes[:4] == XTH_MAGIC:
+        return decode_xth_page(page_bytes)
+    raise ValueError(f"Unknown page magic: {page_bytes[:4]!r}")
+
+
+def inspect_xtc(path: Path) -> XtcMetadata:
+    """Parse and strictly validate a CrossPoint `.xtc`/`.xtch` container (mirrors XtcParser.cpp)."""
+    data = path.read_bytes()
+    file_size = len(data)
+    if file_size < XTC_HEADER_SIZE:
+        raise ValueError(f"File too small for XTC header ({file_size} bytes)")
+
+    (
+        magic,
+        ver_maj,
+        ver_min,
+        page_count,
+        read_dir,
+        has_meta,
+        _has_thumbs,
+        has_chapters,
+        _cur_page,
+        meta_off,
+        pt_off,
+        data_off,
+        _thumb_off,
+        chap_off,
+    ) = struct.unpack(XTC_HEADER_FMT, data[:XTC_HEADER_SIZE])
+
+    if magic not in (XTC_MAGIC, XTCH_MAGIC):
+        raise ValueError(f"Invalid XTC magic: {magic!r}")
+    if (ver_maj, ver_min) not in ((1, 0), (0, 1)):
+        raise ValueError(f"Unsupported XTC version: {ver_maj}.{ver_min}")
+    if page_count == 0:
+        raise ValueError("XTC pageCount is 0")
+
+    bit_depth = 2 if magic == XTCH_MAGIC else 1
+
+    title = ""
+    author = ""
+    if has_meta:
+        if meta_off + XTC_METADATA_SIZE > file_size:
+            raise ValueError("Metadata block exceeds file bounds")
+        title = data[meta_off : meta_off + 128].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+        author = data[meta_off + 128 : meta_off + 192].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+
+    pt_size = page_count * XTC_PAGE_ENTRY_SIZE
+    if pt_off < 48 or pt_off + pt_size > file_size:
+        raise ValueError("Page table exceeds file bounds")
+
+    expected_page_magic = XTG_MAGIC if bit_depth == 1 else XTH_MAGIC
+    pages: list[XtcPageEntry] = []
+    for i in range(page_count):
+        off = pt_off + i * XTC_PAGE_ENTRY_SIZE
+        p_off, p_sz, p_w, p_h = struct.unpack("<QIHH", data[off : off + XTC_PAGE_ENTRY_SIZE])
+        if p_sz < XTC_PAGE_HEADER_SIZE or p_off + p_sz > file_size:
+            raise ValueError(f"Page {i} payload [{p_off}:{p_off + p_sz}] exceeds file size {file_size}")
+        p_magic, hdr_w, hdr_h, _cm, _comp, dsz, _csum = struct.unpack(
+            XTG_HEADER_FMT, data[p_off : p_off + XTC_PAGE_HEADER_SIZE]
+        )
+        expected_dsz = ((hdr_w + 7) // 8) * hdr_h if bit_depth == 1 else hdr_w * ((hdr_h + 7) // 8) * 2
+        if (
+            p_magic != expected_page_magic
+            or hdr_w != p_w
+            or hdr_h != p_h
+            or dsz != expected_dsz
+            or p_sz != XTC_PAGE_HEADER_SIZE + expected_dsz
+        ):
+            raise ValueError(
+                f"Page {i} header corrupt: magic={p_magic!r} (expected {expected_page_magic!r}), "
+                f"dims={hdr_w}x{hdr_h} vs table {p_w}x{p_h}, dsz={dsz} vs expected {expected_dsz}"
+            )
+        pages.append(XtcPageEntry(offset=p_off, size=p_sz, width=p_w, height=p_h))
+
+    chapters: list[XtcChapter] = []
+    if has_chapters == 1 and pt_off >= XTC_HEADER_SIZE and chap_off != 0:
+        if chap_off < XTC_HEADER_SIZE or chap_off >= file_size:
+            raise ValueError(f"Chapter table offset {chap_off} out of bounds for file size {file_size}")
+        max_off = pt_off if pt_off > chap_off else (data_off if data_off > chap_off else file_size)
+        chap_count = max(0, (max_off - chap_off) // XTC_CHAPTER_SIZE)
+        for i in range(chap_count):
+            off = chap_off + i * XTC_CHAPTER_SIZE
+            raw_ch = data[off : off + XTC_CHAPTER_SIZE]
+            name = raw_ch[:80].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+            start_1, end_1 = struct.unpack("<HH", raw_ch[0x50:0x54])
+            if not name and start_1 == 0 and end_1 == 0:
+                break
+            start_0 = max(0, start_1 - 1)
+            end_0 = min(page_count - 1, max(0, end_1 - 1))
+            if start_0 <= end_0 < page_count:
+                chapters.append(XtcChapter(name=name, start_page=start_0, end_page=end_0))
+
+    return XtcMetadata(
+        magic=magic,
+        version=(ver_maj, ver_min),
+        bit_depth=bit_depth,
+        page_count=page_count,
+        read_direction=read_dir,
+        width=pages[0].width,
+        height=pages[0].height,
+        title=title,
+        author=author,
+        chapters=tuple(chapters),
+        pages=tuple(pages),
+    )
+
+
+def read_xtc_page(path: Path, page_index: int) -> np.ndarray:
+    """Read and decode a single page (0-based index) from an `.xtc` or `.xtch` file."""
+    meta = inspect_xtc(path)
+    if not (0 <= page_index < meta.page_count):
+        raise IndexError(f"Page index {page_index} out of range (0..{meta.page_count - 1})")
+    entry = meta.pages[page_index]
+    with path.open("rb") as f:
+        f.seek(entry.offset)
+        blob = f.read(entry.size)
+    return decode_page_blob(blob)
