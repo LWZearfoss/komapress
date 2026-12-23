@@ -9,7 +9,7 @@ const _gammaCache = new Map();
 
 export async function initWasm(wasmUrl) {
   if (_wasmExports) return _wasmExports;
-  const url = wasmUrl || new URL("../wasm/eink_fast.wasm", import.meta.url);
+  const url = wasmUrl || new URL("../wasm/eink_fast.wasm?v=2.0.0", import.meta.url);
   let instance;
   if (typeof WebAssembly.instantiateStreaming === "function") {
     try {
@@ -40,9 +40,8 @@ export function gammaLut(gamma) {
   const key = Math.round(gamma * 1000);
   if (_gammaCache.has(key)) return _gammaCache.get(key);
   const lut = new Uint8Array(256);
-  const inv = 1.0 / gamma;
   for (let i = 0; i < 256; i++) {
-    lut[i] = Math.max(0, Math.min(255, Math.round(Math.pow(i / 255, inv) * 255)));
+    lut[i] = Math.max(0, Math.min(255, Math.round(Math.pow(i / 255, gamma) * 255)));
   }
   _gammaCache.set(key, lut);
   return lut;
@@ -116,7 +115,7 @@ export function renderCanvasToPageWasm(rawGray, w, h, config) {
     } else if (mode === "ostromoukhov") {
       rc = ex.ostromoukhov_serp_to_xtg(pGam, pOut, w, h, strength, thr);
     } else if (mode === "atkinson") {
-      rc = ex.atkinson_serp_to_xtg(pGam, pOut, w, h, Math.fround(Math.min(strength, 0.9)), thr);
+      rc = ex.atkinson_serp_to_xtg(pGam, pOut, w, h, strength, thr);
     } else {
       rc = ex.floyd_serp_to_xtg(pGam, pOut, w, h, strength, thr);
     }
@@ -149,6 +148,17 @@ export function boxProjectU8Wasm(contentMask, darkMask, imgW, imgH, x0, y0, x1, 
   const pDRow = darkMask ? ex.wasm_alloc(bh * 4) : 0;
   const pDCol = darkMask ? ex.wasm_alloc(bw * 4) : 0;
   const pTrim = ex.wasm_alloc(16);
+
+  if (!pCm || !pRow || !pCol || !pTrim || (darkMask && (!pDm || !pDRow || !pDCol))) {
+    if (pCm) ex.wasm_free(pCm);
+    if (pDm) ex.wasm_free(pDm);
+    if (pRow) ex.wasm_free(pRow);
+    if (pCol) ex.wasm_free(pCol);
+    if (pDRow) ex.wasm_free(pDRow);
+    if (pDCol) ex.wasm_free(pDCol);
+    if (pTrim) ex.wasm_free(pTrim);
+    throw new Error("WASM out of memory in boxProjectU8Wasm");
+  }
 
   try {
     new Uint8Array(ex.memory.buffer, pCm, contentMask.length).set(contentMask);
@@ -184,6 +194,11 @@ export function ccFindBboxesSubboxDsWasm(
   const ex = _wasmExports;
   const pMask = ex.wasm_alloc(mask.length);
   const pOut = ex.wasm_alloc(maxBoxes * 16);
+  if (!pMask || !pOut) {
+    if (pMask) ex.wasm_free(pMask);
+    if (pOut) ex.wasm_free(pOut);
+    throw new Error("WASM out of memory in ccFindBboxesSubboxDsWasm");
+  }
   try {
     new Uint8Array(ex.memory.buffer, pMask, mask.length).set(mask);
     const n = ex.cc_find_bboxes_subbox_ds(
@@ -198,6 +213,73 @@ export function ccFindBboxesSubboxDsWasm(
     return boxes;
   } finally {
     ex.wasm_free(pMask);
+    ex.wasm_free(pOut);
+  }
+}
+
+/**
+ * Full-resolution C11-WASM 8-connected component labeling with per-component [x0, y0, x1, y1, area].
+ */
+export function ccLabelU8Wasm(mask, w, h, maxBboxes = 16384) {
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  const ex = _wasmExports;
+  const n = w * h;
+  if (n <= 0 || maxBboxes < 0) {
+    return { labels: new Int32Array(Math.max(0, n)), bboxes: new Int32Array(0), count: 0, total: 0 };
+  }
+  const pMask = ex.wasm_alloc(n);
+  const pLabels = ex.wasm_alloc(n * 4);
+  const pBboxes = maxBboxes > 0 ? ex.wasm_alloc(maxBboxes * 20) : 0;
+  if (!pMask || !pLabels || (maxBboxes > 0 && !pBboxes)) {
+    if (pMask) ex.wasm_free(pMask);
+    if (pLabels) ex.wasm_free(pLabels);
+    if (pBboxes) ex.wasm_free(pBboxes);
+    throw new Error("WASM out of memory in ccLabelU8Wasm");
+  }
+  try {
+    new Uint8Array(ex.memory.buffer, pMask, n).set(mask.subarray(0, n));
+    const total = ex.cc_label_u8(pMask, w, h, pLabels, pBboxes, maxBboxes);
+    if (total < 0) throw new Error(`cc_label_u8 failed (rc=${total})`);
+    const count = Math.min(total, maxBboxes);
+    const labels = new Int32Array(new Int32Array(ex.memory.buffer, pLabels, n));
+    const bboxes = count > 0
+      ? new Int32Array(new Int32Array(ex.memory.buffer, pBboxes, count * 5))
+      : new Int32Array(0);
+    return { labels, bboxes, count, total };
+  } finally {
+    ex.wasm_free(pMask);
+    ex.wasm_free(pLabels);
+    if (pBboxes) ex.wasm_free(pBboxes);
+  }
+}
+
+/**
+ * Exact C11-WASM 4-connected exterior flood-fill (discrete Jordan-curve interior/hole fill).
+ * Pass `seeds = null` to seed all 4 outer image borders.
+ */
+export function floodFillExteriorU8Wasm(barrier, seeds, w, h) {
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  const ex = _wasmExports;
+  const n = w * h;
+  if (n <= 0) return new Uint8Array(0);
+  const pBar = ex.wasm_alloc(n);
+  const pSeeds = seeds ? ex.wasm_alloc(n) : 0;
+  const pOut = ex.wasm_alloc(n);
+  if (!pBar || !pOut || (seeds && !pSeeds)) {
+    if (pBar) ex.wasm_free(pBar);
+    if (pSeeds) ex.wasm_free(pSeeds);
+    if (pOut) ex.wasm_free(pOut);
+    throw new Error("WASM out of memory in floodFillExteriorU8Wasm");
+  }
+  try {
+    new Uint8Array(ex.memory.buffer, pBar, n).set(barrier.subarray(0, n));
+    if (seeds) new Uint8Array(ex.memory.buffer, pSeeds, n).set(seeds.subarray(0, n));
+    const rc = ex.flood_fill_exterior_u8(pBar, pSeeds, pOut, w, h);
+    if (rc !== 0) throw new Error(`flood_fill_exterior_u8 failed (rc=${rc})`);
+    return new Uint8Array(new Uint8Array(ex.memory.buffer, pOut, n));
+  } finally {
+    ex.wasm_free(pBar);
+    if (pSeeds) ex.wasm_free(pSeeds);
     ex.wasm_free(pOut);
   }
 }

@@ -3,7 +3,7 @@ CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fPIC
 SAN_FLAGS := -O1 -g -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 LIB_OUT := src/komapress/_eink_fast.so
 
-.PHONY: all build wasm test test-san test-fallback lint clean
+.PHONY: all build wasm test test-san test-fallback lint arch bench clean
 
 all: build
 
@@ -26,6 +26,8 @@ wasm: csrc/eink_fast.c csrc/eink_fast.h csrc/wasm_runtime.c
 		-Wl,--export=box_project_u8 \
 		-Wl,--export=cc_find_bboxes \
 		-Wl,--export=cc_find_bboxes_subbox_ds \
+		-Wl,--export=cc_label_u8 \
+		-Wl,--export=flood_fill_exterior_u8 \
 		csrc/wasm_runtime.c csrc/eink_fast.c \
 		-o web/wasm/eink_fast.wasm
 
@@ -41,7 +43,13 @@ test-fallback:
 	KOMAPRESS_DISABLE_NATIVE=1 PYTHONPATH=src pytest
 
 lint:
-	ruff check src tests
+	ruff check src tests benchmarks scripts
+
+arch:
+	python3 scripts/check_architecture.py
+
+bench: build
+	PYTHONPATH=src python benchmarks/bench_ci.py --check
 
 clean:
 	rm -f $(LIB_OUT) /tmp/komapress_test_c_san

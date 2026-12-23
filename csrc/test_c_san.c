@@ -50,6 +50,18 @@ static void test_overflow_and_null_guards(void) {
     assert(cc_find_bboxes_subbox_ds(NULL, 4, 4, 0, 0, 4, 4, 2, 1, 1, ibuf, 4) == -1);
     assert(cc_find_bboxes_subbox_ds(dummy, 4, 4, 0, 0, 4, 4, 0, 1, 1, ibuf, 4) == -1);
     assert(cc_find_bboxes_subbox_ds(dummy, 4, 4, 0, 0, 5, 4, 2, 1, 1, ibuf, 4) == -1);
+
+    int32_t lbuf[16] = {0};
+    assert(cc_label_u8(NULL, 4, 4, lbuf, ibuf, 2) == -1);
+    assert(cc_label_u8(dummy, 4, 4, NULL, ibuf, 2) == -1);
+    assert(cc_label_u8(dummy, 4, 4, lbuf, NULL, 2) == -1);
+    assert(cc_label_u8(dummy, 4, 4, lbuf, ibuf, -1) == -1);
+    assert(cc_label_u8(dummy, 40000, 4, lbuf, ibuf, 2) == -1);
+
+    assert(flood_fill_exterior_u8(NULL, NULL, dummy, 4, 4) == -1);
+    assert(flood_fill_exterior_u8(dummy, NULL, NULL, 4, 4) == -1);
+    assert(flood_fill_exterior_u8(dummy, NULL, dummy, 0, 4) == -1);
+    assert(flood_fill_exterior_u8(dummy, NULL, dummy, 40000, 4) == -1);
 }
 
 static void test_non_div8_canaries_and_xth(void) {
@@ -143,6 +155,50 @@ static void test_project_and_cc(void) {
     int n = cc_find_bboxes_subbox_ds(cm, W, H, 0, 0, W, H, 2, 4, 20, boxes, 4);
     assert(n == 2);
 
+    /* Test cc_label_u8 exact labels + [x0, y0, x1, y1, count] */
+    int32_t *labels = (int32_t *)malloc((size_t)W * (size_t)H * sizeof(int32_t));
+    int lbboxes[20] = {0};
+    assert(labels != NULL);
+    int nlbl = cc_label_u8(cm, W, H, labels, lbboxes, 4);
+    assert(nlbl == 2);
+    assert(lbboxes[0] == 5 && lbboxes[1] == 6 && lbboxes[2] == 18 && lbboxes[3] == 20 && lbboxes[4] == 13 * 14);
+    assert(lbboxes[5] == 30 && lbboxes[6] == 25 && lbboxes[7] == 48 && lbboxes[8] == 42 && lbboxes[9] == 18 * 17);
+    assert(labels[10 * W + 10] == 1 && labels[30 * W + 35] == 2 && labels[0] == 0);
+
+    /* Test flood_fill_exterior_u8 on a hollow square (fills interior hole, clears exterior) + seeded full-bleed */
+    uint8_t *ring = (uint8_t *)calloc((size_t)W * (size_t)H, 1);
+    uint8_t *filled = (uint8_t *)malloc((size_t)W * (size_t)H + 16u);
+    assert(ring && filled);
+    memset(filled, 0xEE, (size_t)W * (size_t)H + 16u);
+    for (int x = 10; x <= 20; x++) {
+        ring[10 * W + x] = 1;
+        ring[20 * W + x] = 1;
+    }
+    for (int y = 10; y <= 20; y++) {
+        ring[y * W + 10] = 1;
+        ring[y * W + 20] = 1;
+    }
+    assert(flood_fill_exterior_u8(ring, NULL, filled, W, H) == 0);
+    assert(filled[15 * W + 15] == 1); /* enclosed hole is filled */
+    assert(filled[5 * W + 5] == 0);   /* exterior is cleared */
+    for (size_t k = 0; k < 16u; k++) assert(filled[(size_t)W * (size_t)H + k] == 0xEE);
+
+    /* Seeded fill against full-bleed barrier touching right/bottom edge (x=30, y>=20 and y=20, x>=30) */
+    uint8_t *fb = (uint8_t *)calloc((size_t)W * (size_t)H, 1);
+    uint8_t *seeds = (uint8_t *)calloc((size_t)W * (size_t)H, 1);
+    assert(fb && seeds);
+    for (int y = 20; y < H; y++) fb[y * W + 30] = 1;
+    for (int x = 30; x < W; x++) fb[20 * W + x] = 1;
+    seeds[5 * W + 5] = 1;
+    assert(flood_fill_exterior_u8(fb, seeds, filled, W, H) == 0);
+    assert(filled[5 * W + 5] == 0);
+    assert(filled[40 * W + 45] == 1); /* full-bleed corner stays 1 because seeds didn't cross barrier! */
+
+    free(fb);
+    free(seeds);
+    free(ring);
+    free(filled);
+    free(labels);
     free(cm);
     free(dm);
 }

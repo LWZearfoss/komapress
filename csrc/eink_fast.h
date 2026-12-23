@@ -129,6 +129,31 @@ int cc_find_bboxes_subbox_ds(
     int max_boxes
 );
 
+/* Full-resolution 8-connected component labeling.
+ * Writes 1-based labels into out_labels[w*h] (0 for background).
+ * For each component id in [1..min(count, max_bboxes)], writes 5 ints into out_bboxes:
+ * {x0, y0, x1_excl, y1_excl, pixel_count}. Returns total CC count or -1 on error. */
+int cc_label_u8(
+    const uint8_t *mask,
+    int w,
+    int h,
+    int32_t *out_labels,
+    int *out_bboxes,
+    int max_bboxes
+);
+
+/* Exact 4-connected exterior flood-fill (discrete Jordan-curve interior/hole fill).
+ * Seeds from (seeds != 0 && barrier == 0), or all 4 outer image borders when seeds == NULL.
+ * Writes out_interior[i] = 1 for barrier and enclosed interior pixels, 0 for reachable exterior.
+ * Returns 0 on success or -1 on invalid args / OOM. */
+int flood_fill_exterior_u8(
+    const uint8_t *barrier,
+    const uint8_t *seeds,
+    uint8_t *out_interior,
+    int w,
+    int h
+);
+
 #ifdef __cplusplus
 }
 #endif

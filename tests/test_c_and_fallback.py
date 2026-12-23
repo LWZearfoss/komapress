@@ -322,3 +322,46 @@ def test_native_shape_and_dimension_guards():
         )
     with pytest.raises(ValueError, match="2D"):
         nat.ostromoukhov_serp_to_xtg(np.zeros((20,), dtype=np.uint8), 0.94, 128.0)
+
+
+def test_cc_label_and_flood_fill_native_fallback_bit_exact(monkeypatch: pytest.MonkeyPatch):
+    """cc_label_u8 and flood_fill_exterior_u8 are bit-exact between C11 and pure-NumPy fallback."""
+    mask = np.zeros((48, 64), dtype=np.uint8)
+    # Hollow square ring [6..18, 8..22] + disconnected L-shape [30..44, 24..56] + 1px isolated dot
+    mask[6:19, 8] = 1
+    mask[6:19, 22] = 1
+    mask[6, 8:23] = 1
+    mask[18, 8:23] = 1
+    mask[24:44, 30:35] = 1
+    mask[39:44, 30:56] = 1
+    mask[2, 60] = 1
+
+    # Seeded full-bleed barrier touching right/bottom edge
+    barrier = np.zeros((48, 64), dtype=np.uint8)
+    barrier[20:, 32] = 1
+    barrier[20, 32:] = 1
+    seeds = np.zeros((48, 64), dtype=np.uint8)
+    seeds[5, 5] = 1
+
+    l_c, b_c, n_c = nat.cc_label_u8(mask, max_bboxes=16)
+    f0_c = nat.flood_fill_exterior_u8(mask, None)
+    fs_c = nat.flood_fill_exterior_u8(barrier, seeds)
+    assert n_c == 3 and b_c.shape == (3, 5)
+    assert f0_c[12, 15] == 1 and f0_c[0, 0] == 0
+    assert fs_c[5, 5] == 0 and fs_c[35, 50] == 1
+
+    monkeypatch.setenv("KOMAPRESS_DISABLE_NATIVE", "1")
+    nat._reset_native_cache()
+    try:
+        l_py, b_py, n_py = nat.cc_label_u8(mask, max_bboxes=16)
+        f0_py = nat.flood_fill_exterior_u8(mask, None)
+        fs_py = nat.flood_fill_exterior_u8(barrier, seeds)
+    finally:
+        monkeypatch.delenv("KOMAPRESS_DISABLE_NATIVE", raising=False)
+        nat._reset_native_cache()
+
+    assert n_c == n_py
+    assert np.array_equal(l_c, l_py)
+    assert np.array_equal(b_c, b_py)
+    assert np.array_equal(f0_c, f0_py)
+    assert np.array_equal(fs_c, fs_py)

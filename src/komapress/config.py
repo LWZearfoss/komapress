@@ -13,6 +13,7 @@ BitDepth = Literal[1, 2]
 
 DEFAULT_WIDTH = 552
 DEFAULT_HEIGHT = 768
+WEBTOON_ASPECT_RATIO = 2.65
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +130,7 @@ class EncoderConfig:
     def cache_signature(self) -> str:
         """Deterministic string capturing every parameter that affects rendered bytes."""
         sig = (
-            f"kp1:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
+            f"kp3:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
             f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"

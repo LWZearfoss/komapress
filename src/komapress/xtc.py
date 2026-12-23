@@ -194,8 +194,10 @@ def encode_image_to_canvases(
             for grp, scs, layout in screens:
                 if whole_fallback or pos + len(grp) > len(regions):
                     grp_polys = None
+                    grp_masks = None
                 else:
                     grp_polys = [regions[pos + m].polygon for m in range(len(grp))]
+                    grp_masks = [regions[pos + m].mask for m in range(len(grp))]
                     pos += len(grp)
                 canvases.append(
                     compose_screen(
@@ -209,6 +211,7 @@ def encode_image_to_canvases(
                         gap=cfg.panel_gap,
                         bg=bg_val,
                         polygons=grp_polys,
+                        masks=grp_masks,
                     )
                 )
         elif cfg.layout_mode == "landscape_halves":

@@ -9,8 +9,10 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import numpy as np
 from PIL import Image
 
+from komapress._masking import apply_overlap_exclusion_masks
+from komapress._ordering import order_panel_boxes
 from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH
-from komapress.panels import PanelRegion, _order_boxes, detect_panel_regions, infer_canvas_bg
+from komapress.panels import PanelRegion, detect_panel_regions, infer_canvas_bg
 
 
 @runtime_checkable
@@ -88,7 +90,109 @@ def _nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_threshold: float) -> li
     return keep
 
 
-OnnxOutputFormat = Literal["auto", "yolov8", "yolov5", "xyxy"]
+OnnxOutputFormat = Literal["auto", "yolov8", "yolov5", "xyxy", "detr"]
+
+
+def _split_detr_logits_and_boxes(
+    t0: np.ndarray,
+    t1: np.ndarray,
+    output_names: list[str] | tuple[str, ...] | None,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Resolve `(logits, raw_boxes)` from two 2D DETR/Magi output tensors, or `None` if neither has width 4."""
+    if t1.shape[1] == 4 and t0.shape[1] != 4:
+        return t0, t1
+    if t0.shape[1] == 4 and t1.shape[1] != 4:
+        return t1, t0
+    if t0.shape[1] != 4 or t1.shape[1] != 4:
+        return None
+    # Both width 4 (e.g. 4-class Magi): inspect ONNX output names first, then numeric range,
+    # falling back to canonical HuggingFace/Magi order `(logits, pred_boxes)`.
+    n0 = output_names[0].lower() if output_names and len(output_names) >= 2 else ""
+    n1 = output_names[1].lower() if output_names and len(output_names) >= 2 else ""
+    if ("box" in n0) != ("box" in n1):
+        return (t1, t0) if "box" in n0 else (t0, t1)
+    score_keys = ("logit", "score", "prob", "class")
+    s0, s1 = any(k in n0 for k in score_keys), any(k in n1 for k in score_keys)
+    if s0 != s1:
+        return (t0, t1) if s0 else (t1, t0)
+    if float(t1.min()) >= -1e-3 and float(t0.min()) < -1e-3:
+        return t0, t1
+    if float(t0.min()) >= -1e-3 and float(t1.min()) < -1e-3:
+        return t1, t0
+    if float(t0.max()) > 20.0 and float(t1.min()) >= -1e-3 and float(t1.max()) <= 1.0 + 1e-3:
+        return t1, t0
+    return t0, t1
+
+
+def _decode_detr_outputs(
+    outputs: list[Any],
+    *,
+    in_w: int,
+    in_h: int,
+    score_threshold: float,
+    panel_class_id: int | None,
+    output_names: list[str] | tuple[str, ...] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Decode DETR / RT-DETR / Magi-style multi-output ONNX `(logits, pred_boxes)` tensors."""
+    empty_b = np.empty((0, 4), dtype=np.float32)
+    empty_s = np.empty((0,), dtype=np.float32)
+    if len(outputs) < 2:
+        return empty_b, empty_s
+
+    t0 = np.asarray(outputs[0], dtype=np.float32)
+    t1 = np.asarray(outputs[1], dtype=np.float32)
+    if t0.ndim == 3 and t0.shape[0] == 1:
+        t0 = t0[0]
+    if t1.ndim == 3 and t1.shape[0] == 1:
+        t1 = t1[0]
+    if t0.ndim != 2 or t1.ndim != 2 or t0.shape[0] != t1.shape[0] or t0.shape[0] == 0:
+        return empty_b, empty_s
+
+    split = _split_detr_logits_and_boxes(t0, t1, output_names)
+    if split is None:
+        return empty_b, empty_s
+    logits, raw_b = split
+
+    finite = np.isfinite(raw_b).all(axis=1) & np.isfinite(logits).all(axis=1)
+    if not finite.any():
+        return empty_b, empty_s
+    raw_b = raw_b[finite]
+    logits = logits[finite]
+
+    # Convert raw logits -> probabilities via sigmoid if outside [0, 1]
+    if float(logits.min()) < -1e-3 or float(logits.max()) > 1.0 + 1e-3:
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+    else:
+        probs = logits
+
+    if panel_class_id is not None:
+        if not (0 <= panel_class_id < probs.shape[1]):
+            return empty_b, empty_s
+        scores = probs[:, panel_class_id]
+    else:
+        scores = probs.max(axis=1)
+
+    keep = scores >= score_threshold
+    if not keep.any():
+        return empty_b, empty_s
+    sel_b = raw_b[keep]
+    sel_s = scores[keep]
+
+    # Normalized [0..1] boxes -> scale into model input pixel coordinates
+    if float(sel_b.max()) <= 1.5:
+        cx = sel_b[:, 0] * float(in_w)
+        cy = sel_b[:, 1] * float(in_h)
+        bw = sel_b[:, 2] * float(in_w)
+        bh = sel_b[:, 3] * float(in_h)
+        boxes = np.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], axis=1)
+    else:
+        # Pixel-space: distinguish xyxy (x1 > x0 and y1 > y0) vs cxcywh
+        if bool((sel_b[:, 2] > sel_b[:, 0]).all() and (sel_b[:, 3] > sel_b[:, 1]).all()):
+            boxes = sel_b
+        else:
+            cx, cy, bw, bh = sel_b[:, 0], sel_b[:, 1], sel_b[:, 2], sel_b[:, 3]
+            boxes = np.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], axis=1)
+    return boxes.astype(np.float32), sel_s.astype(np.float32)
 
 
 def _decode_onnx_boxes(
@@ -227,6 +331,7 @@ class OnnxPanelDetector:
         input_size: int | tuple[int, int] = 640,
         panel_class_id: int | None = None,
         output_format: OnnxOutputFormat = "auto",
+        overlap_masking: bool = True,
         session: Any | None = None,
     ) -> None:
         self.model_path = Path(model_path) if model_path else None
@@ -243,6 +348,7 @@ class OnnxPanelDetector:
         self.input_size = max(ih, iw)
         self.panel_class_id = panel_class_id
         self.output_format: OnnxOutputFormat = output_format
+        self.overlap_masking = bool(overlap_masking)
 
         if session is not None:
             self._session = session
@@ -261,6 +367,10 @@ class OnnxPanelDetector:
 
         inp = self._session.get_inputs()[0]
         self._input_name: str = inp.name
+        get_outputs = getattr(self._session, "get_outputs", None)
+        self._output_names: tuple[str, ...] = (
+            tuple(str(getattr(o, "name", "") or "") for o in get_outputs()) if callable(get_outputs) else ()
+        )
         shape = getattr(inp, "shape", None)
         if shape and len(shape) == 4:
             if isinstance(shape[2], int) and shape[2] > 0:
@@ -306,18 +416,35 @@ class OnnxPanelDetector:
         if not outputs:
             return [PanelRegion((0, 0, W, H))], bg_val
 
-        raw_boxes, raw_scores = _decode_onnx_boxes(
-            outputs[0],
-            score_threshold=self.score_threshold,
-            panel_class_id=self.panel_class_id,
-            output_format=self.output_format,
-        )
+        if self.output_format == "detr" or (self.output_format == "auto" and len(outputs) >= 2):
+            raw_boxes, raw_scores = _decode_detr_outputs(
+                outputs,
+                in_w=self.input_w,
+                in_h=self.input_h,
+                score_threshold=self.score_threshold,
+                panel_class_id=self.panel_class_id,
+                output_names=self._output_names,
+            )
+            if raw_boxes.shape[0] == 0 and self.output_format == "auto":
+                raw_boxes, raw_scores = _decode_onnx_boxes(
+                    outputs[0],
+                    score_threshold=self.score_threshold,
+                    panel_class_id=self.panel_class_id,
+                    output_format=self.output_format,
+                )
+        else:
+            raw_boxes, raw_scores = _decode_onnx_boxes(
+                outputs[0],
+                score_threshold=self.score_threshold,
+                panel_class_id=self.panel_class_id,
+                output_format=self.output_format,
+            )
         if raw_boxes.shape[0] == 0:
             return [PanelRegion((0, 0, W, H))], bg_val
 
         keep = _nms_xyxy(raw_boxes, raw_scores, self.iou_threshold)
         page_area = float(W * H)
-        min_side = max(32, int(round(min(W, H) * 0.05)))
+        min_side = max(16, int(round(min(W, H) * 0.05)))
         boxes: list[list[int]] = []
         for idx in keep:
             bx0 = max(0, min(W, int(round((float(raw_boxes[idx, 0]) - pad_x) / scale))))
@@ -332,8 +459,11 @@ class OnnxPanelDetector:
             return [PanelRegion((0, 0, W, H))], bg_val
 
         tol = max(6, int(round(0.012 * max(W, H))))
-        ordered = _order_boxes(boxes, rtl=rtl, tol=tol)
-        return [PanelRegion((b[0], b[1], b[2], b[3])) for b in ordered], bg_val
+        ordered = order_panel_boxes(boxes, rtl=rtl, tol=tol)
+        regions = [PanelRegion((b[0], b[1], b[2], b[3])) for b in ordered]
+        if self.overlap_masking:
+            regions = apply_overlap_exclusion_masks(g, regions, bg_val)
+        return regions, bg_val
 
 
 DetectorFactory = Callable[..., PanelDetector]

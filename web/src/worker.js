@@ -106,6 +106,7 @@ async function handleRender(config) {
   const tStart = performance.now();
   let wasmTotalMs = 0;
   let processedPages = 0;
+  let blanksPruned = 0;
 
   const chaptersOut = [];
   const allScreensMeta = []; // { chapterName, blob, screen, debugPage }
@@ -129,7 +130,8 @@ async function handleRender(config) {
         text: `Smart-Panel + C11 WASM (${processedPages}/${totalSourcePages})...`,
       });
 
-      const { screens, debugPages } = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+      const { screens, debugPages, blanksPruned: bp } = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+      blanksPruned += bp || 0;
       for (const scr of screens) {
         const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
         wasmTotalMs += elapsedMs;
@@ -193,6 +195,7 @@ async function handleRender(config) {
     type: "rendered",
     totalScreens,
     totalSourcePages,
+    blanksPruned,
     avgZoom,
     totalMs,
     wasmTotalMs,
@@ -230,7 +233,7 @@ function sendPreview(index) {
       srcW: dp.w,
       srcH: dp.h,
       srcRgba: srcRgba.buffer,
-      regions: dp.regions,
+      regions: dp.regions.map((r) => ({ box: r.box, polygon: r.polygon, hasMask: !!r.mask })),
       zoom: meta.screen.zoom,
       panelCount: meta.screen.panelCount,
       chapterName: meta.chapterName,
@@ -289,8 +292,12 @@ self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
     if (msg.type === "init") {
-      await initWasm();
-      self.postMessage({ type: "ready" });
+      try {
+        await initWasm();
+        self.postMessage({ type: "ready" });
+      } catch (initErr) {
+        self.postMessage({ type: "init_error", message: initErr?.message || String(initErr) });
+      }
     } else if (msg.type === "load") {
       await handleLoadFiles(msg.files);
     } else if (msg.type === "render") {

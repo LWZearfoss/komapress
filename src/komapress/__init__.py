@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from komapress._native import is_native_available
+from komapress._ordering import order_panel_boxes
 from komapress.config import EncoderConfig
 from komapress.detectors import (
     ClassicalPanelDetector,
@@ -57,7 +58,7 @@ from komapress.xtc import (
     read_xtc_thumbnail,
 )
 
-__version__ = "1.4.0"
+__version__ = "2.0.0"
 
 __all__ = [
     "__version__",
@@ -105,6 +106,7 @@ __all__ = [
     "merge_comic_metadata",
     "natural_sort_key",
     "normalize_levels",
+    "order_panel_boxes",
     "pack_upright_dp",
     "parse_comic_info_xml",
     "parse_epub_opf_metadata",

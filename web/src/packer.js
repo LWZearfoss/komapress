@@ -6,7 +6,9 @@
 
 import {
   cropGray,
+  inferCanvasBg,
   isBlankPage,
+  maskGrayWithBinaryMask,
   maskGrayWithPolygon,
   normalizeLevels,
   prunePageNumbers,
@@ -73,7 +75,7 @@ export function packUprightDp(regions, pageW, pageH, config) {
     if (zoom < targetZoom) cost += 3.2 * (targetZoom - zoom) * (targetZoom - zoom);
     if (fill < 0.46) cost += 4.5 * (0.46 - fill) * (0.46 - fill);
     else cost -= 0.45 * fill;
-    if (k === 1 && fill < 0.32) cost += 1.4;
+    if (k === 1 && fill < 0.25) cost += 1.4;
     return cost;
   };
 
@@ -146,7 +148,8 @@ export function composeScreen(gray, sw, sh, screen, targetW, targetH, bg, gap, r
 
   const rendered = screen.regions.map((r, idx) => {
     const crop = cropGray(gray, sw, sh, r.box);
-    const masked = r.polygon ? maskGrayWithPolygon(crop.gray, crop.w, crop.h, r.box, r.polygon, bg) : crop.gray;
+    let masked = r.polygon ? maskGrayWithPolygon(crop.gray, crop.w, crop.h, r.box, r.polygon, bg) : crop.gray;
+    if (r.mask) masked = maskGrayWithBinaryMask(masked, r.mask, bg);
     const s = screen.scales[idx];
     const dw = Math.max(1, Math.min(targetW, Math.round(crop.w * s)));
     const dh = Math.max(1, Math.min(targetH, Math.round(crop.h * s)));
@@ -195,14 +198,20 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
   const halves = config.splitSpreads ? splitSpreadSmart(rawGray, rawW, rawH, config.rtl) : [{ gray: rawGray, w: rawW, h: rawH }];
   const screensOut = [];
   const debugPages = [];
+  let blanksPruned = 0;
 
   for (const half of halves) {
     if (config.skipBlankPages && isBlankPage(half.gray, half.w, half.h)) {
+      blanksPruned++;
       continue;
     }
     const pruned = config.prunePageNumbers ? prunePageNumbers(half.gray, half.w, half.h) : half.gray;
-    const trimmed = trimMargins(pruned, half.w, half.h, config.marginPad ?? 6);
+    const trimmed = trimMargins(pruned, half.w, half.h, config.marginPad ?? 2);
     const norm = normalizeLevels(trimmed.gray, trimmed.w, trimmed.h);
+    if (config.skipBlankPages && isBlankPage(norm, trimmed.w, trimmed.h)) {
+      blanksPruned++;
+      continue;
+    }
 
     const targetW = config.width;
     const targetH = config.height;
@@ -216,7 +225,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
         scales: [scale],
         zoom: 1.0,
       };
-      const bg = norm[0] < 80 ? 0 : 255;
+      const bg = inferCanvasBg(norm, trimmed.w, trimmed.h);
       const canvas = composeScreen(norm, trimmed.w, trimmed.h, screen, targetW, targetH, bg, 0, config.rtl);
       debugPages.push({ gray: norm, w: trimmed.w, h: trimmed.h, regions: screen.regions, bg });
       screensOut.push({ gray: canvas, w: targetW, h: targetH, zoom: 1.0, panelCount: 1, debugPageIdx: debugPages.length - 1 });
@@ -227,7 +236,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
       // Split upright page into top & bottom visual landscape halves (targetH x targetW), then rotate to physical (targetW x targetH)
       const landW = targetH;
       const landH = targetW;
-      const bg = norm[0] < 80 ? 0 : 255;
+      const bg = inferCanvasBg(norm, trimmed.w, trimmed.h);
       const overlap = Math.round(trimmed.h * 0.06);
       const midY = trimmed.h >> 1;
       const halvesBoxes = [
@@ -287,5 +296,5 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
     }
   }
 
-  return { screens: screensOut, debugPages };
+  return { screens: screensOut, debugPages, blanksPruned };
 }

@@ -5,9 +5,25 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { buildXtcVolume } from "../web/src/formats.js";
-import { detectPanelRegions } from "../web/src/panels.js";
-import { initWasm, renderCanvasToPageWasm } from "../web/src/wasm.js";
+import { buildXtcVolume, decodePageBlobToGray } from "../web/src/formats.js";
+import { stampOverlayOnBlob } from "../web/src/overlay.js";
+import {
+  inferCanvasBg,
+  isBlankPage,
+  normalizeLevels,
+  prunePageNumbers,
+  stripScannerEdgeLines,
+  trimMargins,
+} from "../web/src/image_ops.js";
+import { processSourceImageToCanvases } from "../web/src/packer.js";
+import { detectPanelRegions, orderRegions } from "../web/src/panels.js";
+import {
+  ccLabelU8Wasm,
+  floodFillExteriorU8Wasm,
+  gammaLut,
+  initWasm,
+  renderCanvasToPageWasm,
+} from "../web/src/wasm.js";
 import { buildZip, openZip } from "../web/src/zip.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -62,4 +78,409 @@ const zr = openZip(z.buffer);
 assert.equal(new TextDecoder().decode(await zr.get("mimetype").readBytes()), "application/epub+zip");
 assert.ok(new TextDecoder().decode(await zr.get("note.txt").readBytes()).startsWith("komapress-wasm-ok "));
 
-console.log("[PASS] komapress WebAssembly & web modules verified!");
+// 4. Verify v1.4.1 blank-page (scanned flyleaf vs embossed cover) and detached scanner edge trim
+const bw = 400, bh = 600;
+const flyleaf = new Uint8Array(bw * bh);
+for (let i = 0; i < flyleaf.length; i++) flyleaf[i] = 249 + ((i * 13) % 5);
+for (let y = 0; y < bh; y++) flyleaf[y * bw + (bw - 1)] = 20; // dark scanner edge shadow
+assert.equal(isBlankPage(flyleaf, bw, bh), true, "Scanned blank flyleaf with spine shadow should be skipped");
+
+// Pale embossed mark (~1.5% area -> std < 4.5, genuinely exercises p005 < p50 - 20!)
+const embossed = new Uint8Array(bw * bh).fill(255);
+for (let y = 260; y < 320; y++) embossed.fill(226, y * bw + 170, y * bw + 230);
+assert.equal(isBlankPage(embossed, bw, bh), false, "Pale embossed cover logo (std<4.5) must NOT be skipped");
+
+// Faint starry dark sky (p995 > p50 + 20) must NOT be skipped
+const starry = new Uint8Array(bw * bh).fill(4);
+for (let y = 120; y < 160; y++) starry.fill(38, y * bw + 150, y * bw + 250);
+assert.equal(isBlankPage(starry, bw, bh), false, "Starry dark sky must NOT be skipped");
+
+const spW = 600, spH = 800;
+const sp = new Uint8Array(spW * spH).fill(255);
+for (let y = 40; y < 760; y++) sp.fill(140, y * spW + 50, y * spW + 460);
+for (let y = 100; y < 400; y++) sp[y * spW + (spW - 1)] = 20; // detached 1px spine line
+const trimmed = trimMargins(sp, spW, spH, 4);
+assert.ok(trimmed.w <= 430, `Detached scanner edge line should be stripped by trimMargins, got w=${trimmed.w}`);
+
+// 5. Verify trimMargins idempotency with pad=2 & exact cropped dimensions + thin-black-frame guard
+const idW = 700, idH = 1000;
+const idImg = new Uint8Array(idW * idH).fill(255);
+for (let y = 50; y < 950; y++) {
+  for (let x = 60; x < 640; x++) {
+    if (y < 54 || y >= 946 || x < 64 || x >= 636) idImg[y * idW + x] = 15;
+    else idImg[y * idW + x] = 180;
+  }
+}
+const tr1 = trimMargins(idImg, idW, idH, 2);
+assert.equal(tr1.w, 584, `JS trimMargins(pad=2) expected cropped w=584, got ${tr1.w}`);
+assert.equal(tr1.h, 904, `JS trimMargins(pad=2) expected cropped h=904, got ${tr1.h}`);
+const tr2 = trimMargins(tr1.gray, tr1.w, tr1.h, 2);
+assert.equal(tr2.w, tr1.w, `JS trimMargins(pad=2) width not idempotent: ${tr1.w} -> ${tr2.w}`);
+assert.equal(tr2.h, tr1.h, `JS trimMargins(pad=2) height not idempotent: ${tr1.h} -> ${tr2.h}`);
+// Pre-cropped pad=0 thin-black-frame page must stay untouched and infer bg=255 (while black-gutter stays bg=0!)
+const tr0 = trimMargins(idImg, idW, idH, 0);
+const tr0b = trimMargins(tr0.gray, tr0.w, tr0.h, 0);
+assert.equal(tr0b.w, tr0.w, "JS thin-black-frame guard failed on pad=0");
+assert.equal(tr0b.h, tr0.h, "JS thin-black-frame guard failed on pad=0");
+const blkG = new Uint8Array(400 * 600).fill(0);
+for (let y = 20; y < 280; y++) blkG.fill(180, y * 400 + 20, y * 400 + 380);
+for (let y = 320; y < 580; y++) blkG.fill(170, y * 400 + 20, y * 400 + 380);
+assert.equal(inferCanvasBg(blkG, 400, 600), 0, "JS inferCanvasBg must keep bg=0 on trimmed black-gutter page");
+
+// 6. Verify trimMargins genuinely exercises significantSpan side-note band (< h/200) & trims noisy margin
+const snW = 800, snH = 1200;
+const snImg = new Uint8Array(snW * snH).fill(255);
+for (let y = 60; y < 1140; y++) snImg.fill(160, y * snW + 140, y * snW + 740);
+// Draw thin side note at x=80..100 with ONLY 4px ink/col (strictly < snH/200 = 6!) and tot=84 >= 24
+for (const y of [400, 401, 405, 406]) snImg.fill(20, y * snW + 80, y * snW + 101);
+// Add 1px stray dust far left at x=12
+snImg[700 * snW + 12] = 20;
+const snTrim = trimMargins(snImg, snW, snH, 2);
+assert.ok(snTrim.w >= 660 && snTrim.w <= 670, `JS trimMargins failed thin side-note / dust trim: w=${snTrim.w}`);
+
+// 7. Verify prunePageNumbers 3-zone mixed full-bleed + dust-beside-folio + spaced-credit preservation
+const fpW = 700, fpH = 1000;
+const fpImg = new Uint8Array(fpW * fpH).fill(255);
+for (let y = 40; y < 980; y++) fpImg.fill(130, y * fpW + 30, y * fpW + 320);
+for (let y = 40; y < 910; y++) {
+  for (let x = 350; x < 660; x++) {
+    fpImg[y * fpW + x] = (y < 45 || y >= 905 || x < 355 || x >= 655) ? 15 : 175;
+  }
+}
+for (let y = 932; y < 952; y++) {
+  fpImg.fill(20, y * fpW + 610, y * fpW + 618);
+  fpImg.fill(20, y * fpW + 622, y * fpW + 630);
+}
+// Stray 1px dust speck 35px left of folio in same row band
+fpImg[940 * fpW + 575] = 20;
+const fpPruned = prunePageNumbers(fpImg, fpW, fpH);
+let remInk = 0;
+for (let y = 930; y < 955; y++) {
+  for (let x = 608; x < 632; x++) if (fpPruned[y * fpW + x] < 200) remInk++;
+}
+assert.equal(remInk, 0, `JS prunePageNumbers missed mixed full-bleed corner folio (remInk=${remInk})`);
+
+// Negative control: widely spaced cover credit ("I   S   H") MUST NOT be pruned!
+const crImg = new Uint8Array(fpW * fpH).fill(255);
+for (let y = 40; y < 910; y++) {
+  for (let x = 40; x < 660; x++) {
+    crImg[y * fpW + x] = (y < 45 || y >= 905 || x < 45 || x >= 655) ? 15 : 175;
+  }
+}
+for (const lx of [560, 590, 620]) {
+  for (let y = 932; y < 950; y++) crImg.fill(20, y * fpW + lx, y * fpW + lx + 8);
+}
+const crPruned = prunePageNumbers(crImg, fpW, fpH);
+assert.equal(crPruned, crImg, "JS prunePageNumbers falsely erased widely spaced cover credit!");
+
+// 8. Verify web/src/packer.js whole mode inferCanvasBg wiring (exact trimmed dims skip browser canvas resize)
+const blkTrimmed = trimMargins(blkG, 400, 600, 2);
+const pResWhole = processSourceImageToCanvases(blkG, 400, 600, {
+  width: blkTrimmed.w, height: blkTrimmed.h, rtl: true, layoutMode: "whole", splitSpreads: false,
+  prunePageNumbers: false, skipBlankPages: false, marginPad: 2,
+});
+assert.equal(pResWhole.debugPages[0].bg, 0, "JS packer whole mode must infer bg=0 for black-gutter page");
+assert.equal(pResWhole.screens.length, 1);
+
+// 9. Verify v2.0.0 C11-WASM ccLabelU8Wasm & floodFillExteriorU8Wasm kernels
+{
+  const m = new Uint8Array(64 * 48);
+  for (let y = 5; y < 18; y++) m.fill(1, y * 64 + 6, y * 64 + 20);
+  for (let y = 24; y < 40; y++) m.fill(1, y * 64 + 34, y * 64 + 54);
+  const res = ccLabelU8Wasm(m, 64, 48, 32);
+  assert.equal(res.total, 2, `Expected 2 CCs, got ${res.total}`);
+  assert.equal(res.count, 2);
+  assert.equal(res.bboxes[4], 13 * 14);
+  assert.equal(res.bboxes[9], 16 * 20);
+
+  // Hollow closed ring -> interior must be filled (=1), outside must be 0
+  const ring = new Uint8Array(30 * 30);
+  for (let x = 6; x < 24; x++) { ring[6 * 30 + x] = 1; ring[23 * 30 + x] = 1; }
+  for (let y = 6; y < 24; y++) { ring[y * 30 + 6] = 1; ring[y * 30 + 23] = 1; }
+  const filled = floodFillExteriorU8Wasm(ring, null, 30, 30);
+  assert.equal(filled[15 * 30 + 15], 1, "Interior of closed ring must be filled=1");
+  assert.equal(filled[0], 0, "Exterior pixel must be 0");
+}
+
+// 10. Verify v2.0.0 normalizeLevels (vintage stretch + lifted-black shadow-floor taper)
+{
+  const vw = 200, vh = 200;
+  const vintage = new Uint8Array(vw * vh).fill(210);
+  for (let y = 20; y < 80; y++) vintage.fill(38, y * vw + 20, y * vw + 180);
+  const normV = normalizeLevels(vintage, vw, vh);
+  assert.ok(normV[0] >= 252, `Vintage paper white should stretch to ~255, got ${normV[0]}`);
+  assert.ok(normV[30 * vw + 30] <= 5, `Vintage ink black should stretch to ~0, got ${normV[30 * vw + 30]}`);
+
+  const night = new Uint8Array(vw * vh).fill(26);
+  for (let y = 20; y < 40; y++) night.fill(250, y * vw + 20, y * vw + 50);
+  const normN = normalizeLevels(night, vw, vh);
+  assert.ok(normN[100 * vw + 100] <= 10, `Lifted-black sky should taper toward pure black, got ${normN[100 * vw + 100]}`);
+  assert.equal(normN[25 * vw + 25], 250, "Bright moon/title must stay untouched by lifted-black taper");
+}
+
+// 11. Verify v2.0.0 orderRegions (3x2 standard manga = row-first, 4x2 yonkoma = column-first)
+{
+  const makeBox = (x0, y0, x1, y1) => ({ box: [x0, y0, x1, y1], polygon: null, mask: null });
+  const grid3x2 = [
+    makeBox(30, 30, 360, 360), makeBox(440, 30, 770, 360),
+    makeBox(30, 390, 360, 720), makeBox(440, 390, 770, 720),
+    makeBox(30, 750, 360, 1080), makeBox(440, 750, 770, 1080),
+  ];
+  const ord3x2 = orderRegions(grid3x2, true);
+  assert.equal(ord3x2[0].box[0], 440);
+  assert.equal(ord3x2[1].box[0], 30, "3x2 standard manga must read row-first RTL, NOT column-first!");
+
+  const grid4x2 = [
+    makeBox(30, 30, 340, 260), makeBox(460, 30, 770, 260),
+    makeBox(30, 290, 340, 520), makeBox(460, 290, 770, 520),
+    makeBox(30, 550, 340, 780), makeBox(460, 550, 770, 780),
+    makeBox(30, 810, 340, 1040), makeBox(460, 810, 770, 1040),
+  ];
+  const ord4x2 = orderRegions(grid4x2, true);
+  assert.deepEqual(ord4x2.slice(0, 4).map((r) => r.box[0]), [460, 460, 460, 460], "4x2 yonkoma must read right column first");
+
+  // Magi-inspired tucked bottom-middle panel (Manga109 633_L geometry) + coincident zero-hang guard!
+  const tucked = [
+    makeBox(112, 113, 769, 255), makeBox(165, 253, 779, 365), makeBox(114, 369, 765, 642),
+    makeBox(108, 660, 509, 816), makeBox(618, 662, 760, 1085), makeBox(110, 844, 503, 1091),
+    makeBox(519, 924, 608, 1092),
+  ];
+  const ordT = orderRegions(tucked, true);
+  assert.deepEqual(ordT.map((r) => tucked.indexOf(r)), [0, 1, 2, 4, 3, 6, 5], "JS orderRegions must handle tucked sub-panel");
+  const coin = [makeBox(100, 100, 500, 500), makeBox(100, 100, 500, 500), makeBox(150, 150, 450, 450)];
+  assert.equal(orderRegions(coin, true).length, 3, "JS orderRegions must terminate on coincident boxes");
+}
+
+// 12. Verify v2.0.0 stripScannerEdgeLines (3px gap + k=2 isolated speck) & trimMargins opposite-polarity white bar + 2D dust locality
+{
+  const sw = 500, sh = 700;
+  const ink = new Uint8Array(sw * sh);
+  // 3px gap inside top edge scanner line + isolated k=2 right-edge speck
+  for (let x = 20; x < 180; x++) if (x < 90 || x >= 93) ink[x] = 1;
+  ink[350 * sw + (sw - 3)] = 1;
+  ink[351 * sw + (sw - 3)] = 1;
+  stripScannerEdgeLines(ink, sw, sh, 5);
+  assert.equal(ink[50], 0, "3px-gap scanner line should be cleared");
+  assert.equal(ink[350 * sw + (sw - 3)], 0, "Isolated k=2 edge dust speck should be cleared");
+
+  // Dark bleed page with clean 60px white flatbed bar on right -> opposite-polarity trim removes it
+  const dbW = 600, dbH = 800;
+  const db = new Uint8Array(dbW * dbH).fill(8);
+  for (let y = 60; y < 740; y++) db.fill(165, y * dbW + 60, y * dbW + 480);
+  for (let y = 0; y < dbH; y++) db.fill(255, y * dbW + 540, y * dbW + dbW);
+  const dbTr = trimMargins(db, dbW, dbH, 2);
+  assert.ok(dbTr.w <= 545, `Opposite-polarity white right bar should be trimmed, got w=${dbTr.w}`);
+
+  // Scattered 2x2px bottom margin speckles across wide page must be rejected by 2D locality
+  const dsW = 800, dsH = 1000;
+  const ds = new Uint8Array(dsW * dsH).fill(255);
+  for (let y = 40; y < 860; y++) ds.fill(140, y * dsW + 40, y * dsW + 760);
+  for (let x = 60; x < 740; x += 90) {
+    ds[950 * dsW + x] = 30; ds[950 * dsW + x + 1] = 30;
+    ds[951 * dsW + x] = 30; ds[951 * dsW + x + 1] = 30;
+  }
+  const dsTr = trimMargins(ds, dsW, dsH, 2);
+  assert.ok(dsTr.h <= 840, `Scattered bottom margin dust should be trimmed, got h=${dsTr.h}`);
+}
+
+// 13. Verify v2.0.0 2D CC folio isolation beside protruding speech bubble
+{
+  const w = 700, h = 1000;
+  const img = new Uint8Array(w * h).fill(255);
+  // Framed bottom panel with continuous bottom border y=896..900
+  for (let y = 60; y < 900; y++) {
+    for (let x = 40; x < 660; x++) {
+      img[y * w + x] = (y < 64 || y >= 896 || x < 44 || x >= 656) ? 15 : 185;
+    }
+  }
+  // Protruding speech bubble poking down into bottom margin at x=120..220, y=890..955 (same left zone!)
+  for (let y = 890; y < 955; y++) {
+    for (let x = 120; x < 220; x++) {
+      const border = y >= 952 || x < 123 || x >= 217;
+      img[y * w + x] = border ? 15 : 255;
+    }
+  }
+  // Corner folio "13" at x=54..72, y=926..944 (well outside the protruding bubble)
+  for (let y = 926; y < 944; y++) {
+    img.fill(20, y * w + 54, y * w + 60);
+    img.fill(20, y * w + 64, y * w + 72);
+  }
+  const pr = prunePageNumbers(img, w, h);
+  let folioInk = 0;
+  for (let y = 924; y < 946; y++) {
+    for (let x = 52; x < 74; x++) if (pr[y * w + x] < 200) folioInk++;
+  }
+  assert.equal(folioInk, 0, `2D CC folio pruning missed corner folio beside protruding bubble (ink=${folioInk})`);
+  // Protruding bubble MUST stay 100% intact!
+  assert.equal(pr[953 * w + 170], 15, "Protruding speech bubble beside folio must remain intact");
+}
+
+// 14. Verify v2.0.0 exact Jordan-curve overlap exclusion masking on interlocking pinwheel panels
+{
+  const w = 700, h = 900;
+  const img = new Uint8Array(w * h).fill(255);
+  // Draw two non-XY-separable overlapping L/stepped panel frames (caught by 8-CC pinwheel splitter)
+  // Top-right tall panel + protruding bubble overlapping top-left / bottom-left panels
+  const drawRect = (x0, y0, x1, y1, fill) => {
+    for (let y = y0; y < y1; y++) img.fill(15, y * w + x0, y * w + x1);
+    for (let y = y0 + 5; y < y1 - 5; y++) img.fill(fill, y * w + x0 + 5, y * w + x1 - 5);
+  };
+  // 4-panel pinwheel (no full-width H cut and no full-height V cut!) + protruding right-panel bubble into left bbox
+  drawRect(30, 30, 420, 390, 180);   // top-left wide
+  drawRect(450, 30, 670, 560, 165);  // right tall
+  drawRect(30, 420, 260, 870, 150);  // bottom-left tall
+  drawRect(290, 590, 670, 870, 170); // bottom-right wide
+  // Attach a closed speech bubble protruding left from the right-tall panel into x=340..455, y=420..520
+  for (let y = 420; y < 520; y++) {
+    for (let x = 340; x < 456; x++) {
+      const edge = y < 424 || y >= 516 || x < 344 || x >= 452;
+      img[y * w + x] = edge ? 15 : 255;
+    }
+  }
+  const { regions: pinRegs } = detectPanelRegions(img, w, h, { rtl: true, diagonalPanels: false });
+  assert.equal(pinRegs.length, 4, `Pinwheel layout should detect 4 panels, got ${pinRegs.length}`);
+  assert.ok(pinRegs.some((r) => r.mask !== null), "Overlapping pinwheel + protruding bubble must attach exact 2D CC exclusion mask!");
+}
+
+// 15. Verify v2.0.0 Pass-1 unbroken perpendicular frame wall veto (wide >800px panel with interior beams)
+{
+  const w = 900, h = 1000;
+  const img = new Uint8Array(w * h).fill(255);
+  // Single tall bordered panel with 4px unbroken left & right frame walls + horizontal white gap inside
+  for (let y = 30; y < 970; y++) {
+    img.fill(15, y * w + 30, y * w + 34);
+    img.fill(15, y * w + 866, y * w + 870);
+  }
+  for (let y = 30; y < 34; y++) img.fill(15, y * w + 30, y * w + 870);
+  for (let y = 966; y < 970; y++) img.fill(15, y * w + 30, y * w + 870);
+  for (let y = 34; y < 220; y++) img.fill(165, y * w + 34, y * w + 866);
+  // 14px pure-white horizontal strip inside panel (only 8px/840px < 1% dark -> would pass Pass 1!)
+  for (let y = 234; y < 966; y++) img.fill(170, y * w + 34, y * w + 866);
+  const { regions: beamRegs } = detectPanelRegions(img, w, h, { rtl: true, diagonalPanels: false });
+  assert.equal(beamRegs.length, 1, `Unbroken perpendicular frame wall sliced in Pass 1: got ${beamRegs.length}`);
+}
+
+// 16. WASM performance regression check (552x768 hybrid_ostro <= 120 ms/screen)
+{
+  const bw = 552, bh = 768;
+  const img = new Uint8Array(bw * bh);
+  for (let i = 0; i < img.length; i++) img[i] = (i * 17) & 255;
+  const cfg = { width: bw, height: bh, bitDepth: 1, ditherMode: "hybrid_ostro", gamma: 1.06 };
+  renderCanvasToPageWasm(img, bw, bh, cfg); // warmup
+  const times = [];
+  for (let r = 0; r < 5; r++) times.push(renderCanvasToPageWasm(img, bw, bh, cfg).elapsedMs);
+  times.sort((a, b) => a - b);
+  const medMs = times[2];
+  assert.ok(medMs <= 120.0, `WASM hybrid_ostro 552x768 too slow: ${medMs.toFixed(2)} ms (budget <= 120 ms)`);
+  console.log(`[BENCH] WASM hybrid_ostro 552x768 median: ${medMs.toFixed(2)} ms (budget <= 120 ms)`);
+}
+
+// 17. Verify v2.0.0 Python<->JS reading-order parity on overlapping cycles & 5-panel vertical stacks
+{
+  // Overlapping 4-panel cyclic cluster with tied 0-distance cycle edges: deterministic (w, u, v) tie-break
+  const cycBoxes = [
+    { box: [400, 50, 900, 450], polygon: null, mask: null },
+    { box: [50, 100, 500, 600], polygon: null, mask: null },
+    { box: [420, 400, 920, 950], polygon: null, mask: null },
+    { box: [80, 520, 550, 960], polygon: null, mask: null },
+  ];
+  const ordRtl = orderRegions(cycBoxes, true, 6);
+  const ordLtr = orderRegions(
+    cycBoxes.map((r) => ({ box: [1000 - r.box[2], r.box[1], 1000 - r.box[0], r.box[3]], polygon: null, mask: null })),
+    false,
+    6
+  );
+  assert.equal(ordRtl.length, 4);
+  assert.equal(ordLtr.length, 4);
+  // Mirror symmetry: RTL order indices must exactly match mirrored LTR order indices
+  const idxRtl = ordRtl.map((r) => cycBoxes.indexOf(r));
+  const mirOrig = cycBoxes.map((r) => [1000 - r.box[2], r.box[1], 1000 - r.box[0], r.box[3]]);
+  const idxLtr = ordLtr.map((r) => mirOrig.findIndex((b) => b.every((v, k) => v === r.box[k])));
+  assert.deepEqual(idxLtr, idxRtl, `JS orderRegions broke RTL<->LTR mirror symmetry: RTL=${idxRtl} LTR=${idxLtr}`);
+
+  // 5-panel dual-column stack (4 inter-panel gaps -> tests exact even-length median!)
+  const fiveCol = [
+    { box: [500, 40, 900, 200], polygon: null, mask: null },
+    { box: [500, 220, 900, 380], polygon: null, mask: null },
+    { box: [500, 400, 900, 560], polygon: null, mask: null },
+    { box: [500, 580, 900, 740], polygon: null, mask: null },
+    { box: [500, 760, 900, 920], polygon: null, mask: null },
+    { box: [40, 40, 440, 200], polygon: null, mask: null },
+    { box: [40, 220, 440, 380], polygon: null, mask: null },
+    { box: [40, 400, 440, 560], polygon: null, mask: null },
+    { box: [40, 580, 440, 740], polygon: null, mask: null },
+    { box: [40, 760, 440, 920], polygon: null, mask: null },
+  ];
+  const ordFive = orderRegions(fiveCol, true, 12);
+  // RTL completes right 5-panel column first, then left 5-panel column
+  assert.ok(ordFive.slice(0, 5).every((r) => r.box[0] === 500), "5-panel dual-column stack broke RTL column grouping!");
+}
+
+// 18. Verify 2.5x high-DPI folio pruning scale invariance with scaled 2x2 dust speck in outer side pad
+{
+  const w = 1500, h = 2175;
+  const img = new Uint8Array(w * h).fill(255);
+  for (let y = 75; y < 2010; y++) {
+    img.fill(175, y * w + 90, y * w + 1410);
+    img.fill(10, y * w + 90, y * w + 96);
+    img.fill(10, y * w + 1404, y * w + 1410);
+  }
+  for (let y = 75; y < 81; y++) img.fill(10, y * w + 90, y * w + 1410);
+  for (let y = 2004; y < 2010; y++) img.fill(10, y * w + 90, y * w + 1410);
+  // Two-digit folio scaled 1.5x -> height 30px
+  for (let y = 2055; y < 2085; y++) {
+    img.fill(15, y * w + 1320, y * w + 1334);
+    img.fill(15, y * w + 1342, y * w + 1356);
+  }
+  // 2x2 (= 4px!) dust speck in outer side pad (previously failed fixed `> 3` threshold!)
+  for (let y = 2068; y < 2070; y++) img.fill(15, y * w + 1278, y * w + 1280);
+  const pruned = prunePageNumbers(img, w, h);
+  let rem = 0;
+  for (let y = 2055; y < 2085; y++) {
+    for (let x = 1320; x < 1356; x++) if (pruned[y * w + x] < 200) rem++;
+  }
+  assert.equal(rem, 0, `High-DPI JS folio pruning missed folio with 2x2 outer dust (rem=${rem})`);
+}
+
+// 19. Verify 2-bit XTH 4-tone LUT parity ([255, 85, 170, 0]) in decode + overlay + gamma direction + WASM cache-bust
+{
+  // (a) Gamma direction matches Python dither.py: gamma=1.06 darkens 128 -> 123 (never 133!)
+  assert.equal(gammaLut(1.06)[128], 123, `Gamma curve inverted: got ${gammaLut(1.06)[128]} instead of 123`);
+  assert.equal(gammaLut(1.0)[128], 128);
+
+  // (b) 2-bit XTH exact 4-tone roundtrip [0, 85, 170, 255]
+  const tw = 16, th = 16;
+  const tones = new Uint8Array(tw * th);
+  const palette = [0, 85, 170, 255];
+  for (let y = 0; y < th; y++) {
+    for (let x = 0; x < tw; x++) tones[y * tw + x] = palette[x & 3];
+  }
+  const { blob: xthBlob } = renderCanvasToPageWasm(tones, tw, th, {
+    bitDepth: 2,
+    ditherMode: "floyd",
+    gamma: 1.0,
+    ditherStrength: 0.0,
+  });
+  const dec = decodePageBlobToGray(xthBlob);
+  assert.deepEqual(Array.from(dec.gray.subarray(0, 4)), [0, 85, 170, 255], "2-bit XTH midtone LUT swapped!");
+
+  // (c) 2-bit XTH overlay stamps unfilled progress track as LightGrey (170), NOT DarkGrey (85)!
+  const white = new Uint8Array(120 * 160).fill(255);
+  const { blob: whiteXth } = renderCanvasToPageWasm(white, 120, 160, {
+    bitDepth: 2, ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0,
+  });
+  const stamped = stampOverlayOnBlob(whiteXth, 1, 10, [0], {
+    showProgressBar: true, showPageNumbers: false, barHeight: 4, skipCover: true,
+  });
+  const decOv = decodePageBlobToGray(stamped);
+  // Right half of progress bar (unfilled track on page 2/10) must decode to LightGrey (170), left side to Black (0)
+  const barY = 160 - 2;
+  assert.equal(decOv.gray[barY * 120 + 6], 0, "Filled progress bar pixel should be Black (0)");
+  assert.equal(decOv.gray[barY * 120 + 100], 170, "Unfilled 2-bit progress bar pixel should be LightGrey (170)!");
+
+  // (d) Cache-bust query string on eink_fast.wasm prevents returning-visitor immutable cache crash
+  const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
+  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.0.0"), "web/src/wasm.js missing ?v=2.0.0 cache-busting!");
+}
+
+console.log("[PASS] komapress v2.0.0 WebAssembly & web modules verified!");

@@ -85,6 +85,14 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.cc_find_bboxes_subbox_ds.restype = ctypes.c_int
 
+    lib.cc_label_u8.argtypes = [
+        u8p, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), i32p, ctypes.c_int
+    ]
+    lib.cc_label_u8.restype = ctypes.c_int
+
+    lib.flood_fill_exterior_u8.argtypes = [u8p, u8p, u8p, ctypes.c_int, ctypes.c_int]
+    lib.flood_fill_exterior_u8.restype = ctypes.c_int
+
 
 def is_native_available() -> bool:
     """Return True when the compiled C11 shared library is active."""
@@ -461,6 +469,86 @@ def _cc_find_bboxes_py(mask: np.ndarray, min_side: int, min_area: int, max_boxes
     return out
 
 
+def _cc_label_u8_py(mask: np.ndarray, max_bboxes: int) -> tuple[np.ndarray, np.ndarray, int]:
+    h, w = mask.shape
+    labels = np.zeros((h, w), dtype=np.int32)
+    bboxes_list: list[tuple[int, int, int, int, int]] = []
+    cur_label = 0
+    for sy in range(h):
+        for sx in range(w):
+            if not mask[sy, sx] or labels[sy, sx] != 0:
+                continue
+            cur_label += 1
+            stack = [(sx, sy)]
+            labels[sy, sx] = cur_label
+            mnx = mxx = sx
+            mny = mxy = sy
+            cnt = 0
+            while stack:
+                px, py = stack.pop()
+                cnt += 1
+                if px < mnx:
+                    mnx = px
+                if px > mxx:
+                    mxx = px
+                if py < mny:
+                    mny = py
+                if py > mxy:
+                    mxy = py
+                for ny in range(max(0, py - 1), min(h, py + 2)):
+                    for nx in range(max(0, px - 1), min(w, px + 2)):
+                        if mask[ny, nx] and labels[ny, nx] == 0:
+                            labels[ny, nx] = cur_label
+                            stack.append((nx, ny))
+            if cur_label <= max_bboxes:
+                bboxes_list.append((mnx, mny, mxx + 1, mxy + 1, cnt))
+    bboxes = np.array(bboxes_list, dtype=np.int32).reshape(-1, 5) if bboxes_list else np.empty((0, 5), dtype=np.int32)
+    return labels, bboxes, cur_label
+
+
+def _flood_fill_exterior_u8_py(barrier: np.ndarray, seeds: np.ndarray | None) -> np.ndarray:
+    from collections import deque
+
+    h, w = barrier.shape
+    out = np.ones((h, w), dtype=np.uint8)
+    q: deque[tuple[int, int]] = deque()
+    if seeds is not None:
+        ys, xs = np.nonzero((seeds != 0) & (barrier == 0))
+        out[ys, xs] = 0
+        for x, y in zip(xs.tolist(), ys.tolist(), strict=True):
+            q.append((x, y))
+    else:
+        for x in range(w):
+            if barrier[0, x] == 0 and out[0, x]:
+                out[0, x] = 0
+                q.append((x, 0))
+            if barrier[h - 1, x] == 0 and out[h - 1, x]:
+                out[h - 1, x] = 0
+                q.append((x, h - 1))
+        for y in range(1, h - 1):
+            if barrier[y, 0] == 0 and out[y, 0]:
+                out[y, 0] = 0
+                q.append((0, y))
+            if barrier[y, w - 1] == 0 and out[y, w - 1]:
+                out[y, w - 1] = 0
+                q.append((w - 1, y))
+    while q:
+        px, py = q.popleft()
+        if px > 0 and barrier[py, px - 1] == 0 and out[py, px - 1]:
+            out[py, px - 1] = 0
+            q.append((px - 1, py))
+        if px + 1 < w and barrier[py, px + 1] == 0 and out[py, px + 1]:
+            out[py, px + 1] = 0
+            q.append((px + 1, py))
+        if py > 0 and barrier[py - 1, px] == 0 and out[py - 1, px]:
+            out[py - 1, px] = 0
+            q.append((px, py - 1))
+        if py + 1 < h and barrier[py + 1, px] == 0 and out[py + 1, px]:
+            out[py + 1, px] = 0
+            q.append((px, py + 1))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Unified public dispatchers (C11 fast path -> pure-NumPy fallback)
 # ---------------------------------------------------------------------------
@@ -712,3 +800,67 @@ def cc_find_bboxes_subbox_ds(
         ]
         for b in raw_boxes
     ]
+
+
+def cc_label_u8(mask: np.ndarray, max_bboxes: int = 65536) -> tuple[np.ndarray, np.ndarray, int]:
+    """Full-resolution 8-connected component labeling.
+
+    Returns `(labels_i32_2d, bboxes_i32_Nx5, total_count)` where each bbox row is
+    `[x0, y0, x1_excl, y1_excl, pixel_count]` for 1-based labels `1..min(total_count, max_bboxes)`.
+    """
+    mask_u8 = _validate_gray_2d(mask, "mask")
+    if max_bboxes < 0:
+        raise ValueError(f"max_bboxes must be >= 0, got {max_bboxes}")
+    h, w = mask_u8.shape
+    lib = _load_native()
+    if lib is not None:
+        labels = np.empty((h, w), dtype=np.int32)
+        if max_bboxes > 0:
+            bbox_buf = np.empty((max_bboxes, 5), dtype=np.int32)
+            bbox_ptr = bbox_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_int))
+        else:
+            bbox_buf = np.empty((0, 5), dtype=np.int32)
+            bbox_ptr = ctypes.POINTER(ctypes.c_int)()
+        n = lib.cc_label_u8(
+            mask_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w,
+            h,
+            labels.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            bbox_ptr,
+            max_bboxes,
+        )
+        if n < 0:
+            raise RuntimeError(f"cc_label_u8 failed with status {n}")
+        stored = min(n, max_bboxes)
+        return labels, bbox_buf[:stored].copy(), int(n)
+    return _cc_label_u8_py(mask_u8 != 0, max_bboxes)
+
+
+def flood_fill_exterior_u8(barrier: np.ndarray, seeds: np.ndarray | None = None) -> np.ndarray:
+    """Exact 4-connected exterior flood-fill (returns 1 for barrier + enclosed interior, 0 for exterior)."""
+    bar_u8 = _validate_gray_2d(barrier, "barrier")
+    h, w = bar_u8.shape
+    seeds_u8: np.ndarray | None = None
+    if seeds is not None:
+        seeds_u8 = _validate_gray_2d(seeds, "seeds")
+        if seeds_u8.shape != (h, w):
+            raise ValueError(f"seeds shape {seeds_u8.shape} != barrier shape {(h, w)}")
+    lib = _load_native()
+    if lib is not None:
+        out = np.empty((h, w), dtype=np.uint8)
+        seeds_ptr = (
+            seeds_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if seeds_u8 is not None
+            else ctypes.POINTER(ctypes.c_uint8)()
+        )
+        rc = lib.flood_fill_exterior_u8(
+            bar_u8.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            seeds_ptr,
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w,
+            h,
+        )
+        if rc != 0:
+            raise RuntimeError(f"flood_fill_exterior_u8 failed with status {rc}")
+        return out
+    return _flood_fill_exterior_u8_py(bar_u8, seeds_u8)

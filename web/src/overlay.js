@@ -137,12 +137,13 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
       if (val >= 128) out[idx] |= bit;
       else out[idx] &= ~bit;
     } else {
-      // XTH 2-bit column-major RTL: 0->(1,1), 85->(1,0), 170->(0,1), 255->(0,0)
+      // XTH 2-bit column-major RTL (matches src/komapress/overlay.py & csrc/eink_fast.c):
+      // pv=(b1<<1)|b2: 0(00)->255 White, 1(01)->85 DarkGrey, 2(10)->170 LightGrey, 3(11)->0 Black
       const colIdx = w - 1 - px;
       const byteOff = colIdx * colBytes + (py >> 3);
       const bit = 0x80 >> (py & 7);
-      const b1 = val < 128 ? 1 : 0;
-      const b2 = (val < 64 || (val >= 128 && val < 212)) ? 1 : 0;
+      const b1 = (val < 43 || (val >= 128 && val < 213)) ? 1 : 0;
+      const b2 = val < 128 ? 1 : 0;
       const p1 = XTG_HEADER_SIZE + byteOff;
       const p2 = XTG_HEADER_SIZE + planeSize + byteOff;
       if (b1) out[p1] |= bit; else out[p1] &= ~bit;

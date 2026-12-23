@@ -1,53 +1,104 @@
-/** Main UI controller for komapress v1.4.0 static WebAssembly studio. */
+/** Main UI controller for komapress v2.0.0 static WebAssembly studio. */
 
-import { DEFAULT_CONFIG, DEVICE_PRESETS, getPreset } from "./presets.js";
+import {
+  DEFAULT_CONFIG,
+  DEVICE_PRESETS,
+  FORMAT_LABELS,
+  getPreset,
+  getPresetDefaults,
+} from "./presets.js";
 
 const els = {
+  dropOverlay: document.getElementById("dropOverlay"),
   wasmBadge: document.getElementById("wasmBadge"),
-  dropZone: document.getElementById("dropZone"),
+  themeToggle: document.getElementById("themeToggle"),
+
   fileInput: document.getElementById("fileInput"),
+  dropZone: document.getElementById("dropZone"),
   browseBtn: document.getElementById("browseBtn"),
-  demoBtn: document.getElementById("demoBtn"),
-  emptyDemoBtn: document.getElementById("emptyDemoBtn"),
-  fileSummary: document.getElementById("fileSummary"),
+  loadedSourceBar: document.getElementById("loadedSourceBar"),
+  fileSummaryTitle: document.getElementById("fileSummaryTitle"),
+  fileSummaryMeta: document.getElementById("fileSummaryMeta"),
+  replaceFilesBtn: document.getElementById("replaceFilesBtn"),
+
   presetSelect: document.getElementById("presetSelect"),
+  deviceSpecText: document.getElementById("deviceSpecText"),
+  editSizeBtn: document.getElementById("editSizeBtn"),
+  customSizeRow: document.getElementById("customSizeRow"),
   widthInput: document.getElementById("widthInput"),
   heightInput: document.getElementById("heightInput"),
   formatSelect: document.getElementById("formatSelect"),
   layoutSelect: document.getElementById("layoutSelect"),
-  ditherSelect: document.getElementById("ditherSelect"),
-  dirSelect: document.getElementById("dirSelect"),
-  optSplitSpreads: document.getElementById("optSplitSpreads"),
-  optPruneFolios: document.getElementById("optPruneFolios"),
-  optDiagonal: document.getElementById("optDiagonal"),
-  optSplitWide: document.getElementById("optSplitWide"),
+  landscapeRotField: document.getElementById("landscapeRotField"),
+  landscapeRotSelect: document.getElementById("landscapeRotSelect"),
+  dirRtlBtn: document.getElementById("dirRtlBtn"),
+  dirLtrBtn: document.getElementById("dirLtrBtn"),
+
   optSkipBlank: document.getElementById("optSkipBlank"),
+  optPruneFolios: document.getElementById("optPruneFolios"),
+  optSplitSpreads: document.getElementById("optSplitSpreads"),
+  optDiagonalRow: document.getElementById("optDiagonalRow"),
+  optDiagonal: document.getElementById("optDiagonal"),
   optProgressBar: document.getElementById("optProgressBar"),
   optPageNumbers: document.getElementById("optPageNumbers"),
-  optThumbnail: document.getElementById("optThumbnail"),
+
+  metaBadge: document.getElementById("metaBadge"),
   metaTitle: document.getElementById("metaTitle"),
   metaAuthor: document.getElementById("metaAuthor"),
+  metaPublisher: document.getElementById("metaPublisher"),
   metaLang: document.getElementById("metaLang"),
+
+  ditherSelect: document.getElementById("ditherSelect"),
+  ditherNote: document.getElementById("ditherNote"),
   gammaInput: document.getElementById("gammaInput"),
   gammaVal: document.getElementById("gammaVal"),
   strengthInput: document.getElementById("strengthInput"),
   strengthVal: document.getElementById("strengthVal"),
-  renderBtn: document.getElementById("renderBtn"),
+  thresholdInput: document.getElementById("thresholdInput"),
+  thresholdVal: document.getElementById("thresholdVal"),
+  smartPackingControls: document.getElementById("smartPackingControls"),
+  targetZoomInput: document.getElementById("targetZoomInput"),
+  targetZoomVal: document.getElementById("targetZoomVal"),
+  maxZoomInput: document.getElementById("maxZoomInput"),
+  maxZoomVal: document.getElementById("maxZoomVal"),
+  panelGapInput: document.getElementById("panelGapInput"),
+  panelGapVal: document.getElementById("panelGapVal"),
+  marginPadInput: document.getElementById("marginPadInput"),
+  marginPadVal: document.getElementById("marginPadVal"),
+  optSplitWideRow: document.getElementById("optSplitWideRow"),
+  optSplitWide: document.getElementById("optSplitWide"),
+  optThumbnailRow: document.getElementById("optThumbnailRow"),
+  optThumbnail: document.getElementById("optThumbnail"),
+  resetPresetBtn: document.getElementById("resetPresetBtn"),
+
   exportBtn: document.getElementById("exportBtn"),
+
   tabs: Array.from(document.querySelectorAll(".tab")),
   pixelZoomToggle: document.getElementById("pixelZoomToggle"),
   prevBtn: document.getElementById("prevBtn"),
   nextBtn: document.getElementById("nextBtn"),
   pageCounter: document.getElementById("pageCounter"),
+
   progressBarWrap: document.getElementById("progressBarWrap"),
   progressFill: document.getElementById("progressFill"),
   progressText: document.getElementById("progressText"),
+  statusBanner: document.getElementById("statusBanner"),
+  statusBannerText: document.getElementById("statusBannerText"),
+  statusBannerClose: document.getElementById("statusBannerClose"),
+
   statsBar: document.getElementById("statsBar"),
   statScreens: document.getElementById("statScreens"),
+  statPanels: document.getElementById("statPanels"),
+  statBlanksItem: document.getElementById("statBlanksItem"),
+  statBlanks: document.getElementById("statBlanks"),
   statZoom: document.getElementById("statZoom"),
   statWasm: document.getElementById("statWasm"),
   statSize: document.getElementById("statSize"),
+
   emptyState: document.getElementById("emptyState"),
+  emptyDeviceSpec: document.getElementById("emptyDeviceSpec"),
+  emptyDemoBtn: document.getElementById("emptyDemoBtn"),
+
   previewContainer: document.getElementById("previewContainer"),
   srcFigure: document.getElementById("srcFigure"),
   srcCaption: document.getElementById("srcCaption"),
@@ -61,28 +112,184 @@ const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "modu
 
 let hasLoadedInput = false;
 let isBusy = false;
+let pendingRerender = false;
+let pendingExport = false;
+let loadedDefaultTitle = "Loaded Manga";
 let currentView = "output"; // "output" | "compare" | "panels"
+let readingRtl = DEFAULT_CONFIG.rtl;
 let totalScreens = 0;
 let currentIdx = 0;
+let desiredIdx = 0;
+let lastEstBytes = 0;
 let rerenderTimer = null;
+let dragDepth = 0;
 
 function formatBytes(n) {
+  if (!n || n <= 0) return "0 KB";
   if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
   return `${Math.max(1, Math.round(n / 1024))} KB`;
 }
 
+function clampInt(val, min, max, fallback) {
+  const n = Math.round(Number(val));
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function clampFloat(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function showBanner(text, kind = "error") {
+  els.statusBannerText.textContent = text;
+  els.statusBanner.className = `status-banner ${kind === "ok" ? "is-ok" : "is-error"}`;
+}
+
+function clearBanner() {
+  els.statusBanner.classList.add("hidden");
+}
+
+function setReadingDirection(rtl) {
+  readingRtl = !!rtl;
+  els.dirRtlBtn.classList.toggle("active", readingRtl);
+  els.dirRtlBtn.setAttribute("aria-pressed", String(readingRtl));
+  els.dirLtrBtn.classList.toggle("active", !readingRtl);
+  els.dirLtrBtn.setAttribute("aria-pressed", String(!readingRtl));
+}
+
+function syncRangeReadouts() {
+  els.gammaVal.textContent = Number(els.gammaInput.value).toFixed(2);
+  els.strengthVal.textContent = Number(els.strengthInput.value).toFixed(2);
+  els.thresholdVal.textContent = String(Math.round(Number(els.thresholdInput.value)));
+  els.targetZoomVal.textContent = `${Number(els.targetZoomInput.value).toFixed(2)}×`;
+  els.maxZoomVal.textContent = `${Number(els.maxZoomInput.value).toFixed(2)}×`;
+  els.panelGapVal.textContent = `${Math.round(Number(els.panelGapInput.value))} px`;
+  els.marginPadVal.textContent = `${Math.round(Number(els.marginPadInput.value))} px`;
+}
+
+function updateMetaBadge() {
+  const title = els.metaTitle.value.trim();
+  els.metaBadge.textContent = title ? title : "Auto";
+}
+
+function updateDeviceAndControlStates() {
+  const preset = getPreset(els.presetSelect.value);
+  const isCustom = preset.id === "custom";
+  const w = clampInt(els.widthInput.value, 64, 4096, preset.width);
+  const h = clampInt(els.heightInput.value, 64, 4096, preset.height);
+  const fmt = els.formatSelect.value;
+  const fmtLabel = FORMAT_LABELS[fmt] || fmt.toUpperCase();
+
+  // Reveal Width x Height ONLY when Custom Size is active
+  els.customSizeRow.classList.toggle("hidden", !isCustom);
+  els.editSizeBtn.classList.toggle("hidden", isCustom);
+
+  // Live compact spec strip
+  const parts = [`${w} × ${h}`];
+  if (!isCustom && preset.ppi) parts.push(`${preset.ppi} PPI`);
+  parts.push(fmtLabel);
+  els.deviceSpecText.textContent = parts.join(" · ");
+
+  // Empty-state bezel header tracks selected device live
+  const labelName = isCustom ? "Custom E-Ink" : preset.name;
+  els.emptyDeviceSpec.textContent = `${labelName} · ${w} × ${h}`;
+
+  // Layout-dependent controls
+  const layout = els.layoutSelect.value;
+  const isSmart = layout === "smart_panels";
+  const isLandscape = layout === "landscape_halves";
+  els.landscapeRotField.classList.toggle("hidden", !isLandscape);
+  els.optDiagonal.disabled = !isSmart;
+  els.optDiagonalRow.classList.toggle("is-disabled", !isSmart);
+  els.optSplitWide.disabled = !isSmart;
+  els.optSplitWideRow.classList.toggle("is-disabled", !isSmart);
+  els.smartPackingControls.classList.toggle("is-disabled", !isSmart);
+  els.targetZoomInput.disabled = !isSmart;
+  els.maxZoomInput.disabled = !isSmart;
+  els.panelGapInput.disabled = !isSmart;
+
+  // Format-dependent controls
+  const isXtcContainer = fmt === "xtc" || fmt === "xtch";
+  els.optThumbnail.disabled = !isXtcContainer;
+  els.optThumbnailRow.classList.toggle("is-disabled", !isXtcContainer);
+
+  els.ditherSelect.disabled = fmt === "xtch";
+  els.thresholdInput.disabled = fmt === "xtch";
+  if (fmt === "xtch") {
+    els.ditherNote.textContent = "2-bit XTCH always uses C11 serpentine Floyd-Steinberg.";
+    els.ditherNote.classList.remove("hidden");
+  } else if (fmt === "epub" || fmt === "cbz") {
+    els.ditherNote.textContent = "EPUB/CBZ exports full grayscale PNGs; dithering shapes the e-ink preview.";
+    els.ditherNote.classList.remove("hidden");
+  } else {
+    els.ditherNote.classList.add("hidden");
+  }
+
+  // Export CTA label
+  const extMap = { xtc: ".XTC", xtch: ".XTCH", epub: ".EPUB", cbz: ".CBZ" };
+  const ext = extMap[fmt] || ".XTC";
+  const sizeSuffix = totalScreens > 0 && lastEstBytes > 0
+    ? ` · ${isXtcContainer ? "" : "~"}${formatBytes(lastEstBytes)}`
+    : "";
+  els.exportBtn.textContent = `Download ${ext}${sizeSuffix}`;
+}
+
+function applyControlsFromConfig(cfg) {
+  els.widthInput.value = String(cfg.width);
+  els.heightInput.value = String(cfg.height);
+  els.formatSelect.value = cfg.format;
+  els.layoutSelect.value = cfg.layoutMode;
+  els.landscapeRotSelect.value = cfg.landscapeRotation || "cw";
+  els.ditherSelect.value = cfg.ditherMode;
+
+  els.optSkipBlank.checked = !!cfg.skipBlankPages;
+  els.optPruneFolios.checked = !!cfg.prunePageNumbers;
+  els.optSplitSpreads.checked = !!cfg.splitSpreads;
+  els.optDiagonal.checked = !!cfg.diagonalPanels;
+  els.optProgressBar.checked = !!cfg.progressBar;
+  els.optPageNumbers.checked = !!cfg.pageNumbers;
+  els.optSplitWide.checked = !!cfg.splitWidePanels;
+  els.optThumbnail.checked = !!cfg.embedThumbnail;
+
+  els.gammaInput.value = String(cfg.gamma);
+  els.strengthInput.value = String(cfg.ditherStrength);
+  els.thresholdInput.value = String(cfg.ditherThreshold);
+  els.targetZoomInput.value = String(cfg.targetZoom);
+  els.maxZoomInput.value = String(cfg.maxZoom);
+  els.panelGapInput.value = String(cfg.panelGap);
+  els.marginPadInput.value = String(cfg.marginPad);
+
+  syncRangeReadouts();
+  updateDeviceAndControlStates();
+}
+
+function applyPreset(presetId) {
+  const defaults = getPresetDefaults(presetId);
+  if (defaults) {
+    applyControlsFromConfig(defaults);
+  } else {
+    updateDeviceAndControlStates();
+  }
+}
+
 function readConfig() {
   const fmt = els.formatSelect.value;
+  const targetZoom = clampFloat(els.targetZoomInput.value, 1.05, 2.0, DEFAULT_CONFIG.targetZoom);
+  const maxZoom = Math.max(targetZoom, clampFloat(els.maxZoomInput.value, 1.5, 3.5, DEFAULT_CONFIG.maxZoom));
+
   return {
     ...DEFAULT_CONFIG,
     device: els.presetSelect.value,
-    width: Math.max(64, Math.min(4096, Number(els.widthInput.value) || 552)),
-    height: Math.max(64, Math.min(4096, Number(els.heightInput.value) || 768)),
+    width: clampInt(els.widthInput.value, 64, 4096, DEFAULT_CONFIG.width),
+    height: clampInt(els.heightInput.value, 64, 4096, DEFAULT_CONFIG.height),
     format: fmt,
     bitDepth: fmt === "xtch" ? 2 : 1,
     layoutMode: els.layoutSelect.value,
+    landscapeRotation: els.landscapeRotSelect.value || "cw",
     ditherMode: els.ditherSelect.value,
-    rtl: els.dirSelect.value === "rtl",
+    rtl: readingRtl,
     splitSpreads: els.optSplitSpreads.checked,
     prunePageNumbers: els.optPruneFolios.checked,
     diagonalPanels: els.optDiagonal.checked,
@@ -90,24 +297,23 @@ function readConfig() {
     skipBlankPages: els.optSkipBlank.checked,
     progressBar: els.optProgressBar.checked,
     pageNumbers: els.optPageNumbers.checked,
-    embedThumbnail: els.optThumbnail.checked,
-    gamma: Number(els.gammaInput.value) || 1.06,
-    ditherStrength: Number(els.strengthInput.value) || 0.94,
+    embedThumbnail: (fmt === "xtc" || fmt === "xtch") && els.optThumbnail.checked,
+    gamma: clampFloat(els.gammaInput.value, 0.7, 1.6, DEFAULT_CONFIG.gamma),
+    ditherStrength: clampFloat(els.strengthInput.value, 0.5, 1.0, DEFAULT_CONFIG.ditherStrength),
+    ditherThreshold: clampFloat(els.thresholdInput.value, 96, 160, DEFAULT_CONFIG.ditherThreshold),
+    panelGap: clampInt(els.panelGapInput.value, 0, 24, DEFAULT_CONFIG.panelGap),
+    marginPad: clampInt(els.marginPadInput.value, 0, 16, DEFAULT_CONFIG.marginPad),
+    targetZoom,
+    maxZoom,
     title: els.metaTitle.value.trim(),
     author: els.metaAuthor.value.trim(),
+    publisher: els.metaPublisher.value.trim(),
     language: els.metaLang.value.trim() || "en",
   };
 }
 
-function updateExportButtonLabel() {
-  const extMap = { xtc: ".XTC", xtch: ".XTCH", epub: ".EPUB", cbz: ".CBZ" };
-  els.exportBtn.textContent = `Download ${extMap[els.formatSelect.value] || ".XTC"}`;
-  els.ditherSelect.disabled = els.formatSelect.value === "xtch";
-}
-
 function setBusy(busy, label = "") {
   isBusy = busy;
-  els.renderBtn.disabled = busy || !hasLoadedInput;
   els.exportBtn.disabled = busy || totalScreens === 0;
   if (busy) {
     els.progressBarWrap.classList.remove("hidden");
@@ -115,6 +321,16 @@ function setBusy(busy, label = "") {
   } else {
     els.progressBarWrap.classList.add("hidden");
   }
+}
+
+function setView(view) {
+  currentView = view;
+  els.tabs.forEach((tab) => {
+    const active = tab.dataset.view === view;
+    tab.classList.toggle("active", active);
+    tab.setAttribute("aria-selected", String(active));
+  });
+  updateViewVisibility();
 }
 
 function updateViewVisibility() {
@@ -133,24 +349,48 @@ function updatePager() {
 }
 
 function triggerRender() {
-  if (!hasLoadedInput || isBusy) return;
-  setBusy(true, "Rendering with C11 WASM...");
+  if (!hasLoadedInput) return;
+  if (rerenderTimer) {
+    clearTimeout(rerenderTimer);
+    rerenderTimer = null;
+  }
+  if (isBusy) {
+    pendingRerender = true;
+    return;
+  }
+  pendingRerender = false;
+  clearBanner();
+  setBusy(true, "Rendering with C11 WASM…");
   els.progressFill.style.width = "10%";
   worker.postMessage({ type: "render", config: readConfig() });
 }
 
-function scheduleRerender() {
-  updateExportButtonLabel();
+function scheduleRerender(delayMs = 150) {
+  updateDeviceAndControlStates();
   if (!hasLoadedInput) return;
   clearTimeout(rerenderTimer);
-  rerenderTimer = setTimeout(() => triggerRender(), 140);
+  rerenderTimer = setTimeout(() => {
+    rerenderTimer = null;
+    triggerRender();
+  }, delayMs);
+}
+
+function resetMetadataInputs() {
+  els.metaTitle.value = "";
+  els.metaAuthor.value = "";
+  els.metaPublisher.value = "";
+  els.metaLang.value = "en";
+  updateMetaBadge();
 }
 
 async function ingestFileObjects(fileList) {
   const arr = Array.from(fileList || []);
   if (!arr.length) return;
-  setBusy(true, `Reading ${arr.length} file(s)...`);
-  els.progressFill.style.width = "5%";
+  clearBanner();
+  resetMetadataInputs();
+  desiredIdx = 0;
+  setBusy(true, `Reading ${arr.length} file${arr.length > 1 ? "s" : ""}…`);
+  els.progressFill.style.width = "6%";
 
   const payloads = [];
   const transfers = [];
@@ -159,11 +399,15 @@ async function ingestFileObjects(fileList) {
     payloads.push({ name: f.name, type: f.type, buffer: buf });
     transfers.push(buf);
   }
+  els.fileInput.value = "";
   worker.postMessage({ type: "load", files: payloads }, transfers);
 }
 
 async function loadDemoPage() {
-  setBusy(true, "Fetching official demo page...");
+  clearBanner();
+  resetMetadataInputs();
+  desiredIdx = 0;
+  setBusy(true, "Loading official demo page…");
   els.progressFill.style.width = "15%";
   try {
     const resp = await fetch("/demo/black_jack_p17.jpg");
@@ -171,14 +415,18 @@ async function loadDemoPage() {
     const buf = await resp.arrayBuffer();
     els.metaTitle.value = "Give My Regards to Black Jack (Demo)";
     els.metaAuthor.value = "SHUHO SATO";
+    updateMetaBadge();
+    setReadingDirection(true);
     worker.postMessage(
-      { type: "load", files: [{ name: "Give My Regards to Black Jack p17.jpg", type: "image/jpeg", buffer: buf }] },
+      {
+        type: "load",
+        files: [{ name: "Give My Regards to Black Jack p17.jpg", type: "image/jpeg", buffer: buf }],
+      },
       [buf]
     );
   } catch (err) {
     setBusy(false);
-    els.wasmBadge.textContent = `Demo load failed: ${err.message}`;
-    els.wasmBadge.className = "pill pill-err";
+    showBanner(`Could not load demo page: ${err.message}`, "error");
   }
 }
 
@@ -188,19 +436,24 @@ function drawPreview(msg) {
   els.outCanvas.height = msg.outH;
   const octx = els.outCanvas.getContext("2d");
   octx.putImageData(new ImageData(new Uint8ClampedArray(msg.outRgba), msg.outW, msg.outH), 0, 0);
-  const fmtLbl = els.formatSelect.value === "xtch" ? "2-bit XTH" : "1-bit XTG";
-  els.outCaption.textContent =
-    `Screen ${msg.index + 1}/${totalScreens} · ${msg.outW}×${msg.outH} ${fmtLbl} · ${msg.zoom.toFixed(2)}× zoom (${msg.panelCount} panel${msg.panelCount > 1 ? "s" : ""})`;
 
-  // Draw Source Page + Detected Panel Overlays (with polygon outlines & reading order numbers)
+  const fmt = els.formatSelect.value;
+  const fmtCaption =
+    fmt === "xtch" ? "2-bit XTCH" :
+    fmt === "xtc" ? "1-bit XTC" :
+    `${fmt.toUpperCase()} (1-bit preview)`;
+  els.outCaption.textContent =
+    `Screen ${msg.index + 1}/${totalScreens} · ${msg.outW}×${msg.outH} · ${fmtCaption} · ${msg.zoom.toFixed(2)}× · ${msg.panelCount} panel${msg.panelCount === 1 ? "" : "s"}`;
+
+  // Draw Source Page + Detected Panel Overlays (with polygon outlines & reading order badges)
   els.srcCanvas.width = msg.srcW;
   els.srcCanvas.height = msg.srcH;
   const sctx = els.srcCanvas.getContext("2d");
   sctx.putImageData(new ImageData(new Uint8ClampedArray(msg.srcRgba), msg.srcW, msg.srcH), 0, 0);
 
-  const colors = ["#b08a47", "#1e6bd6", "#1d8a55", "#c23b3b", "#8a42c2", "#d97706"];
+  const palette = ["#b88228", "#2563ab", "#1f7a53", "#c03e38", "#7e44a8", "#c96420"];
   msg.regions.forEach((r, idx) => {
-    const color = colors[idx % colors.length];
+    const color = palette[idx % palette.length];
     sctx.save();
     sctx.lineWidth = Math.max(3, Math.round(msg.srcW / 240));
     sctx.strokeStyle = color;
@@ -217,15 +470,16 @@ function drawPreview(msg) {
       sctx.fillRect(x0, y0, x1 - x0, y1 - y0);
       sctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
     }
-    // Order badge
+
+    // Reading-order badge
     const [bx0, by0] = r.box;
-    const rad = Math.max(16, Math.round(msg.srcW / 44));
+    const rad = Math.max(15, Math.round(msg.srcW / 46));
     sctx.fillStyle = color;
     sctx.beginPath();
     sctx.arc(bx0 + rad + 6, by0 + rad + 6, rad, 0, Math.PI * 2);
     sctx.fill();
     sctx.fillStyle = "#ffffff";
-    sctx.font = `bold ${Math.round(rad * 1.15)}px -apple-system, sans-serif`;
+    sctx.font = `700 ${Math.round(rad * 1.15)}px -apple-system, BlinkMacSystemFont, sans-serif`;
     sctx.textAlign = "center";
     sctx.textBaseline = "middle";
     sctx.fillText(String(idx + 1), bx0 + rad + 6, by0 + rad + 7);
@@ -233,18 +487,34 @@ function drawPreview(msg) {
   });
 
   const diagCount = msg.regions.filter((r) => !!r.polygon).length;
+  const maskCount = msg.regions.filter((r) => !!r.hasMask).length;
+  const notes = [];
+  if (diagCount) notes.push(`${diagCount} polygon-masked`);
+  if (maskCount) notes.push(`${maskCount} overlap-masked`);
   els.srcCaption.textContent =
-    `Source (${msg.srcW}×${msg.srcH}) · ${msg.regions.length} panels detected` +
-    (diagCount ? ` (${diagCount} polygon-masked)` : "");
+    `Source ${msg.srcW}×${msg.srcH} · ${msg.regions.length} panel${msg.regions.length === 1 ? "" : "s"}` +
+    (notes.length ? ` (${notes.join(", ")})` : "");
 
   updateViewVisibility();
+}
+
+function goToScreen(index) {
+  if (totalScreens <= 0) return;
+  const clamped = Math.max(0, Math.min(totalScreens - 1, index));
+  if (clamped === currentIdx) return;
+  desiredIdx = clamped;
+  worker.postMessage({ type: "preview", index: clamped });
 }
 
 worker.onmessage = (ev) => {
   const msg = ev.data;
   if (msg.type === "ready") {
-    els.wasmBadge.textContent = "C11 WASM Active (12.6 KB)";
-    els.wasmBadge.className = "pill pill-ok";
+    els.wasmBadge.textContent = "C11 WASM · 14.2 KB";
+    els.wasmBadge.className = "status-chip status-ok";
+  } else if (msg.type === "init_error") {
+    els.wasmBadge.textContent = "WASM unavailable";
+    els.wasmBadge.className = "status-chip status-err";
+    showBanner(`C11 WebAssembly failed to initialize: ${msg.message || "unknown error"}`, "error");
   } else if (msg.type === "status") {
     els.progressText.textContent = msg.text;
   } else if (msg.type === "progress") {
@@ -253,28 +523,60 @@ worker.onmessage = (ev) => {
     els.progressText.textContent = msg.text;
   } else if (msg.type === "loaded") {
     hasLoadedInput = true;
-    els.fileSummary.classList.remove("hidden");
-    els.fileSummary.textContent =
-      `Loaded ${msg.chapterCount} chapter(s), ${msg.pageCount} page(s)` +
-      (msg.meta.title ? ` — ${msg.meta.title}` : "");
-    if (msg.meta.title && !els.metaTitle.value) els.metaTitle.value = msg.meta.title;
-    if (msg.meta.author && !els.metaAuthor.value) els.metaAuthor.value = msg.meta.author;
+    els.dropZone.classList.add("hidden");
+    els.loadedSourceBar.classList.remove("hidden");
+    const displayTitle = els.metaTitle.value.trim() || msg.meta.title || "Loaded Manga";
+    loadedDefaultTitle = msg.meta.title || "Loaded Manga";
+    els.fileSummaryTitle.textContent = displayTitle;
+    els.fileSummaryMeta.textContent =
+      `${msg.chapterCount} ch · ${msg.pageCount} source page${msg.pageCount === 1 ? "" : "s"}`;
+
+    if (msg.meta.title && !els.metaTitle.value.trim()) els.metaTitle.value = msg.meta.title;
+    if (msg.meta.author && !els.metaAuthor.value.trim()) els.metaAuthor.value = msg.meta.author;
+    if (msg.meta.publisher && !els.metaPublisher.value.trim()) els.metaPublisher.value = msg.meta.publisher;
     if (msg.meta.language) els.metaLang.value = msg.meta.language;
-    if (msg.meta.rtlHint !== null) els.dirSelect.value = msg.meta.rtlHint ? "rtl" : "ltr";
+    if (msg.meta.rtlHint !== null) setReadingDirection(msg.meta.rtlHint);
+    updateMetaBadge();
+
     setBusy(false);
     triggerRender();
   } else if (msg.type === "rendered") {
     totalScreens = msg.totalScreens;
+    lastEstBytes = msg.estBytes;
     currentIdx = 0;
+
+    const totalPanels = (msg.summaries || []).reduce((acc, s) => acc + (s.panelCount || 0), 0);
+    const prunedBlanks = msg.blanksPruned || 0;
+
     els.statsBar.classList.remove("hidden");
     els.statScreens.textContent = String(msg.totalScreens);
+    els.statPanels.textContent = String(totalPanels);
+    els.statBlanks.textContent = String(prunedBlanks);
+    els.statBlanksItem.classList.toggle("hidden", prunedBlanks === 0);
     els.statZoom.textContent = `${msg.avgZoom.toFixed(2)}×`;
-    els.statWasm.textContent = `${msg.wasmPerScreenMs.toFixed(2)} ms`;
+    els.statWasm.textContent = `${msg.wasmPerScreenMs.toFixed(1)} ms`;
     els.statSize.textContent = formatBytes(msg.estBytes);
+
+    updateDeviceAndControlStates();
     updatePager();
     setBusy(false);
+
+    if (desiredIdx > 0 && desiredIdx < totalScreens) {
+      worker.postMessage({ type: "preview", index: desiredIdx });
+    } else {
+      desiredIdx = 0;
+    }
+
+    if (pendingRerender) {
+      pendingRerender = false;
+      triggerRender();
+    } else if (pendingExport) {
+      pendingExport = false;
+      startExportNow();
+    }
   } else if (msg.type === "preview") {
     currentIdx = msg.index;
+    desiredIdx = msg.index;
     updatePager();
     drawPreview(msg);
   } else if (msg.type === "exported") {
@@ -288,102 +590,253 @@ worker.onmessage = (ev) => {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showBanner(`Saved ${msg.filename} (${formatBytes(msg.byteLength)})`, "ok");
   } else if (msg.type === "error") {
+    pendingExport = false;
     setBusy(false);
-    els.wasmBadge.textContent = `Error: ${msg.message}`;
-    els.wasmBadge.className = "pill pill-err";
+    showBanner(msg.message || "Unexpected processing error.", "error");
+    if (pendingRerender) {
+      pendingRerender = false;
+      triggerRender();
+    }
   }
 };
 
-// Populate device presets
+// Theme toggle (honors OS preference by default, persists explicit choice)
+function initTheme() {
+  try {
+    const saved = localStorage.getItem("komapress-theme");
+    if (saved === "light" || saved === "dark") {
+      document.documentElement.setAttribute("data-theme", saved);
+    }
+  } catch {
+    // Storage unavailable in private/sandboxed mode
+  }
+}
+
+els.themeToggle.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme");
+  const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const effectiveDark = cur ? cur === "dark" : prefersDark;
+  const next = effectiveDark ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem("komapress-theme", next);
+  } catch {
+    // Ignore storage failures
+  }
+});
+
+// Populate device presets cleanly (no duplicated dimensions in option labels)
 for (const p of DEVICE_PRESETS) {
   const opt = document.createElement("option");
   opt.value = p.id;
-  opt.textContent = p.id === "custom" ? p.name : `${p.name} (${p.width}×${p.height})`;
+  opt.textContent = p.name;
   els.presetSelect.appendChild(opt);
 }
 els.presetSelect.value = DEFAULT_CONFIG.device;
+applyPreset(DEFAULT_CONFIG.device);
+setReadingDirection(DEFAULT_CONFIG.rtl);
 
+// Device preset change -> apply optimal per-device defaults automatically
 els.presetSelect.addEventListener("change", () => {
-  const p = getPreset(els.presetSelect.value);
-  if (p.id !== "custom") {
-    els.widthInput.value = String(p.width);
-    els.heightInput.value = String(p.height);
+  applyPreset(els.presetSelect.value);
+  if (els.presetSelect.value === "custom") {
+    els.widthInput.focus();
+    els.widthInput.select();
   }
-  scheduleRerender();
+  scheduleRerender(80);
+});
+
+els.editSizeBtn.addEventListener("click", () => {
+  els.presetSelect.value = "custom";
+  updateDeviceAndControlStates();
+  els.widthInput.focus();
+  els.widthInput.select();
 });
 
 for (const input of [els.widthInput, els.heightInput]) {
+  input.addEventListener("input", () => {
+    const n = Math.round(Number(input.value));
+    if (Number.isFinite(n) && n >= 64 && n <= 4096) {
+      updateDeviceAndControlStates();
+    }
+  });
   input.addEventListener("change", () => {
-    els.presetSelect.value = "custom";
+    const clamped = clampInt(
+      input.value,
+      64,
+      4096,
+      input === els.widthInput ? DEFAULT_CONFIG.width : DEFAULT_CONFIG.height
+    );
+    input.value = String(clamped);
+    if (els.presetSelect.value !== "custom") {
+      els.presetSelect.value = "custom";
+    }
     scheduleRerender();
   });
 }
 
+// Reset button inside Advanced Tuning
+els.resetPresetBtn.addEventListener("click", () => {
+  const targetId = els.presetSelect.value === "custom" ? DEFAULT_CONFIG.device : els.presetSelect.value;
+  els.presetSelect.value = targetId;
+  applyPreset(targetId);
+  scheduleRerender(60);
+});
+
+// Reading order segmented buttons
+els.dirRtlBtn.addEventListener("click", () => {
+  if (readingRtl) return;
+  setReadingDirection(true);
+  scheduleRerender(80);
+});
+els.dirLtrBtn.addEventListener("click", () => {
+  if (!readingRtl) return;
+  setReadingDirection(false);
+  scheduleRerender(80);
+});
+
+// Select & toggle auto-rerender bindings
 for (const el of [
-  els.formatSelect, els.layoutSelect, els.ditherSelect, els.dirSelect,
-  els.optSplitSpreads, els.optPruneFolios, els.optDiagonal, els.optSplitWide,
-  els.optSkipBlank, els.optProgressBar, els.optPageNumbers, els.optThumbnail,
+  els.formatSelect,
+  els.layoutSelect,
+  els.landscapeRotSelect,
+  els.ditherSelect,
+  els.optSkipBlank,
+  els.optPruneFolios,
+  els.optSplitSpreads,
+  els.optDiagonal,
+  els.optProgressBar,
+  els.optPageNumbers,
+  els.optSplitWide,
+  els.optThumbnail,
 ]) {
-  el.addEventListener("change", scheduleRerender);
+  el.addEventListener("change", () => scheduleRerender());
 }
 
-els.gammaInput.addEventListener("input", () => {
-  els.gammaVal.textContent = Number(els.gammaInput.value).toFixed(2);
-  scheduleRerender();
-});
-els.strengthInput.addEventListener("input", () => {
-  els.strengthVal.textContent = Number(els.strengthInput.value).toFixed(2);
-  scheduleRerender();
-});
-
-// Drag & drop + file picker
-els.browseBtn.addEventListener("click", (e) => { e.stopPropagation(); els.fileInput.click(); });
-els.dropZone.addEventListener("click", () => els.fileInput.click());
-els.fileInput.addEventListener("change", () => ingestFileObjects(els.fileInput.files));
-els.dropZone.addEventListener("dragover", (e) => { e.preventDefault(); els.dropZone.classList.add("dragover"); });
-els.dropZone.addEventListener("dragleave", () => els.dropZone.classList.remove("dragover"));
-els.dropZone.addEventListener("drop", (e) => {
-  e.preventDefault();
-  els.dropZone.classList.remove("dragover");
-  ingestFileObjects(e.dataTransfer?.files);
-});
-
-els.demoBtn.addEventListener("click", (e) => { e.stopPropagation(); loadDemoPage(); });
-els.emptyDemoBtn.addEventListener("click", loadDemoPage);
-els.renderBtn.addEventListener("click", triggerRender);
-els.exportBtn.addEventListener("click", () => {
-  setBusy(true, "Packaging volume...");
-  els.progressFill.style.width = "75%";
-  worker.postMessage({ type: "export", overrides: readConfig() });
-});
-
-els.tabs.forEach((tab) => {
-  tab.addEventListener("click", () => {
-    els.tabs.forEach((t) => t.classList.remove("active"));
-    tab.classList.add("active");
-    currentView = tab.dataset.view;
-    updateViewVisibility();
+// Range sliders with live readout & zoom-bound coupling
+for (const slider of [
+  els.gammaInput,
+  els.strengthInput,
+  els.thresholdInput,
+  els.targetZoomInput,
+  els.maxZoomInput,
+  els.panelGapInput,
+  els.marginPadInput,
+]) {
+  slider.addEventListener("input", () => {
+    if (slider === els.targetZoomInput && Number(els.targetZoomInput.value) > Number(els.maxZoomInput.value)) {
+      els.maxZoomInput.value = els.targetZoomInput.value;
+    } else if (slider === els.maxZoomInput && Number(els.maxZoomInput.value) < Number(els.targetZoomInput.value)) {
+      els.targetZoomInput.value = els.maxZoomInput.value;
+    }
+    syncRangeReadouts();
+    scheduleRerender(160);
   });
-});
+}
 
-els.pixelZoomToggle.addEventListener("change", updateViewVisibility);
-
-els.prevBtn.addEventListener("click", () => {
-  if (currentIdx > 0) worker.postMessage({ type: "preview", index: currentIdx - 1 });
-});
-els.nextBtn.addEventListener("click", () => {
-  if (currentIdx < totalScreens - 1) worker.postMessage({ type: "preview", index: currentIdx + 1 });
-});
-
-document.addEventListener("keydown", (e) => {
-  if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
-  if (e.key === "ArrowLeft" && currentIdx > 0) {
-    worker.postMessage({ type: "preview", index: currentIdx - 1 });
-  } else if (e.key === "ArrowRight" && currentIdx < totalScreens - 1) {
-    worker.postMessage({ type: "preview", index: currentIdx + 1 });
+els.metaTitle.addEventListener("input", () => {
+  updateMetaBadge();
+  if (hasLoadedInput) {
+    els.fileSummaryTitle.textContent = els.metaTitle.value.trim() || loadedDefaultTitle;
   }
 });
 
-updateExportButtonLabel();
+// File picker & drop zone
+const openFilePicker = (e) => {
+  if (e) e.stopPropagation();
+  els.fileInput.click();
+};
+
+els.browseBtn.addEventListener("click", openFilePicker);
+els.replaceFilesBtn.addEventListener("click", openFilePicker);
+els.dropZone.addEventListener("click", () => els.fileInput.click());
+els.dropZone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    els.fileInput.click();
+  }
+});
+els.fileInput.addEventListener("change", () => ingestFileObjects(els.fileInput.files));
+
+// Global window drag-and-drop so files can be dropped anywhere
+window.addEventListener("dragenter", (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
+  e.preventDefault();
+  dragDepth++;
+  els.dropOverlay.classList.remove("hidden");
+});
+window.addEventListener("dragover", (e) => {
+  if (!e.dataTransfer || !Array.from(e.dataTransfer.types).includes("Files")) return;
+  e.preventDefault();
+});
+window.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) els.dropOverlay.classList.add("hidden");
+});
+window.addEventListener("drop", (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  els.dropOverlay.classList.add("hidden");
+  if (e.dataTransfer?.files?.length) {
+    ingestFileObjects(e.dataTransfer.files);
+  }
+});
+
+els.emptyDemoBtn.addEventListener("click", loadDemoPage);
+els.statusBannerClose.addEventListener("click", clearBanner);
+
+function startExportNow() {
+  clearBanner();
+  setBusy(true, `Packaging ${els.formatSelect.value.toUpperCase()}…`);
+  els.progressFill.style.width = "78%";
+  worker.postMessage({ type: "export", overrides: readConfig() });
+}
+
+els.exportBtn.addEventListener("click", () => {
+  if (!hasLoadedInput) return;
+  // Never export stale blobs if a debounced setting edit or in-flight render is pending!
+  if (rerenderTimer !== null || pendingRerender || isBusy) {
+    pendingExport = true;
+    triggerRender();
+    return;
+  }
+  startExportNow();
+});
+
+// Stage view tabs, pixel zoom, and pager
+els.tabs.forEach((tab) => {
+  tab.addEventListener("click", () => setView(tab.dataset.view));
+});
+els.pixelZoomToggle.addEventListener("change", updateViewVisibility);
+
+els.prevBtn.addEventListener("click", () => goToScreen(currentIdx - 1));
+els.nextBtn.addEventListener("click", () => goToScreen(currentIdx + 1));
+
+document.addEventListener("keydown", (e) => {
+  const tag = e.target?.tagName;
+  if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+  if (e.key === "Escape") {
+    clearBanner();
+  } else if (e.key === "ArrowLeft") {
+    goToScreen(currentIdx - 1);
+  } else if (e.key === "ArrowRight") {
+    goToScreen(currentIdx + 1);
+  } else if (e.key === "Home") {
+    goToScreen(0);
+  } else if (e.key === "End") {
+    goToScreen(totalScreens - 1);
+  } else if (e.key === "1") {
+    setView("output");
+  } else if (e.key === "2") {
+    setView("compare");
+  } else if (e.key === "3") {
+    setView("panels");
+  }
+});
+
+initTheme();
 worker.postMessage({ type: "init" });

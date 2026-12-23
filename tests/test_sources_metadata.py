@@ -9,7 +9,7 @@ import tracemalloc
 import zipfile
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from komapress.cli import main as cli_main
 from komapress.config import EncoderConfig
@@ -334,3 +334,39 @@ def test_archive_and_xml_security_encodings_svg_utf16_and_macos_dotfiles(tmp_pat
     m2 = parse_comic_info_xml(b"<ComicInfo><Series>Saga</Series><Title>Ep 2</Title><Volume>2</Volume></ComicInfo>")
     assert merge_comic_metadata([m1, parse_comic_info_xml(b"")]).display_title() == "Saga Vol. 1"
     assert merge_comic_metadata([m1, m2]).display_title() == "Saga"
+
+
+def test_kcc_mined_nested_cbz_macosx_lowercase_comicinfo_natural_sort_and_webtoon(tmp_path: Path):
+    """KCC/Kavita-mined archive invariants:
+    - Nested subdirectory images sorted in natural order (`page2` before `page10`),
+    - `__MACOSX/` and `._*` AppleDouble entries completely ignored,
+    - Case-insensitive `comicinfo.xml` with `YesAndRightToLeft` parsed cleanly,
+    - Extreme tall webtoon strip (`400x4800`, aspect > WEBTOON_ASPECT_RATIO) slices without OOM or crash."""
+    im_a = Image.new("L", (320, 480), 40)
+    im_b = Image.new("L", (320, 480), 140)
+    im_c = Image.new("L", (320, 480), 230)
+    cbz = write_synthetic_cbz(
+        tmp_path / "nested_natural.cbz",
+        [
+            ("__MACOSX/folder/._page1.png", b"appledouble-junk"),
+            ("folder/._page2.png", b"appledouble-junk"),
+            ("folder/comicinfo.xml", b"<ComicInfo><Series>Sky</Series><Manga>YesAndRightToLeft</Manga></ComicInfo>"),
+            ("folder/page10.png", image_to_bytes(im_c)),
+            ("folder/page2.png", image_to_bytes(im_b)),
+            ("folder/page1.png", image_to_bytes(im_a)),
+        ],
+    )
+    meta = extract_comic_metadata(cbz)
+    assert meta.series == "Sky" and meta.rtl_hint is True
+    names = [Path(n).name for n, _ in iter_source_images(cbz)]
+    assert names == ["page1.png", "page2.png", "page10.png"], f"Broken natural sort or __MACOSX leak: {names}"
+
+    # Tall webtoon strip (aspect ratio 12.0 >> WEBTOON_ASPECT_RATIO)
+    strip = Image.new("L", (400, 4800), 255)
+    dr = ImageDraw.Draw(strip)
+    for k in range(6):
+        y0 = 60 + k * 780
+        dr.rectangle([20, y0, 380, y0 + 680], fill=165, outline=15, width=4)
+    wt_cbz = write_synthetic_cbz(tmp_path / "webtoon.cbz", [("001.png", image_to_bytes(strip))])
+    wt_pages = encode_chapter_source(wt_cbz, EncoderConfig(width=200, height=300, layout_mode="smart_panels"))
+    assert len(wt_pages) >= 4, f"Tall webtoon strip collapsed into {len(wt_pages)} screen(s)!"

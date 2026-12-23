@@ -950,3 +950,179 @@ int cc_find_bboxes_subbox_ds(
     }
     return n_found;
 }
+
+/*
+ * Full-resolution 8-connected component labeling with per-component [x0, y0, x1, y1, pixel_count].
+ */
+int cc_label_u8(
+    const uint8_t *mask,
+    int w,
+    int h,
+    int32_t *out_labels,
+    int *out_bboxes,
+    int max_bboxes
+) {
+    if (!mask || !out_labels || !valid_dims(w, h) || max_bboxes < 0) return -1;
+    if (max_bboxes > 0 && !out_bboxes) return -1;
+
+    size_t sw = (size_t)w;
+    size_t sh = (size_t)h;
+    size_t n = sw * sh;
+    if (n > SIZE_MAX / sizeof(int) || n > SIZE_MAX / sizeof(int32_t)) return -1;
+
+    int *stack = (int *)malloc(n * sizeof(int));
+    if (!stack) return -1;
+
+    memset(out_labels, 0, n * sizeof(int32_t));
+
+    int32_t label = 0;
+    for (int sy = 0; sy < h; sy++) {
+        size_t row = (size_t)sy * sw;
+        for (int sx = 0; sx < w; sx++) {
+            size_t start = row + (size_t)sx;
+            if (!mask[start] || out_labels[start] != 0) continue;
+
+            label++;
+            int top = 0;
+            stack[top++] = (int)start;
+            out_labels[start] = label;
+            int mnx = sx, mxx = sx, mny = sy, mxy = sy;
+            int cnt = 0;
+
+            while (top > 0) {
+                int p = stack[--top];
+                cnt++;
+                int py = p / w;
+                int px = p - py * w;
+                if (px < mnx) mnx = px;
+                if (px > mxx) mxx = px;
+                if (py < mny) mny = py;
+                if (py > mxy) mxy = py;
+
+                int y0 = (py > 0) ? py - 1 : 0;
+                int y1 = (py + 1 < h) ? py + 1 : h - 1;
+                int x0 = (px > 0) ? px - 1 : 0;
+                int x1 = (px + 1 < w) ? px + 1 : w - 1;
+                for (int ny = y0; ny <= y1; ny++) {
+                    size_t nrow = (size_t)ny * sw;
+                    for (int nx = x0; nx <= x1; nx++) {
+                        size_t q = nrow + (size_t)nx;
+                        if (mask[q] && out_labels[q] == 0) {
+                            out_labels[q] = label;
+                            stack[top++] = (int)q;
+                        }
+                    }
+                }
+            }
+
+            if (label <= max_bboxes) {
+                size_t bi = (size_t)(label - 1) * 5u;
+                out_bboxes[bi + 0u] = mnx;
+                out_bboxes[bi + 1u] = mny;
+                out_bboxes[bi + 2u] = mxx + 1;
+                out_bboxes[bi + 3u] = mxy + 1;
+                out_bboxes[bi + 4u] = cnt;
+            }
+        }
+    }
+
+    free(stack);
+    return (int)label;
+}
+
+/*
+ * Exact 4-connected exterior flood-fill (discrete Jordan-curve interior/hole fill).
+ * Writes out_interior[i] = 1 for barrier pixels and enclosed interior, 0 for reachable exterior.
+ */
+int flood_fill_exterior_u8(
+    const uint8_t *barrier,
+    const uint8_t *seeds,
+    uint8_t *out_interior,
+    int w,
+    int h
+) {
+    if (!barrier || !out_interior || !valid_dims(w, h)) return -1;
+
+    size_t sw = (size_t)w;
+    size_t sh = (size_t)h;
+    size_t n = sw * sh;
+    if (n > SIZE_MAX / sizeof(int)) return -1;
+
+    int *queue = (int *)malloc(n * sizeof(int));
+    if (!queue) return -1;
+
+    memset(out_interior, 1, n);
+    int head = 0;
+    int tail = 0;
+
+    if (seeds != NULL) {
+        for (size_t i = 0; i < n; i++) {
+            if (seeds[i] && !barrier[i]) {
+                out_interior[i] = 0;
+                queue[tail++] = (int)i;
+            }
+        }
+    } else {
+        for (int x = 0; x < w; x++) {
+            size_t top_i = (size_t)x;
+            if (!barrier[top_i] && out_interior[top_i]) {
+                out_interior[top_i] = 0;
+                queue[tail++] = (int)top_i;
+            }
+            size_t bot_i = (size_t)(h - 1) * sw + (size_t)x;
+            if (!barrier[bot_i] && out_interior[bot_i]) {
+                out_interior[bot_i] = 0;
+                queue[tail++] = (int)bot_i;
+            }
+        }
+        for (int y = 1; y < h - 1; y++) {
+            size_t l_i = (size_t)y * sw;
+            if (!barrier[l_i] && out_interior[l_i]) {
+                out_interior[l_i] = 0;
+                queue[tail++] = (int)l_i;
+            }
+            size_t r_i = (size_t)y * sw + (size_t)(w - 1);
+            if (!barrier[r_i] && out_interior[r_i]) {
+                out_interior[r_i] = 0;
+                queue[tail++] = (int)r_i;
+            }
+        }
+    }
+
+    while (head < tail) {
+        int p = queue[head++];
+        int py = p / w;
+        int px = p - py * w;
+        if (px > 0) {
+            int q = p - 1;
+            if (!barrier[q] && out_interior[q]) {
+                out_interior[q] = 0;
+                queue[tail++] = q;
+            }
+        }
+        if (px + 1 < w) {
+            int q = p + 1;
+            if (!barrier[q] && out_interior[q]) {
+                out_interior[q] = 0;
+                queue[tail++] = q;
+            }
+        }
+        if (py > 0) {
+            int q = p - w;
+            if (!barrier[q] && out_interior[q]) {
+                out_interior[q] = 0;
+                queue[tail++] = q;
+            }
+        }
+        if (py + 1 < h) {
+            int q = p + w;
+            if (!barrier[q] && out_interior[q]) {
+                out_interior[q] = 0;
+                queue[tail++] = q;
+            }
+        }
+    }
+
+    free(queue);
+    return 0;
+}

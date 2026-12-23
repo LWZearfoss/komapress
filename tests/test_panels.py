@@ -407,3 +407,588 @@ def test_wide_panoramic_split_clears_1line_and_2line_bubbles_completely(n_lines:
         x0, _, x1, _ = r.box
         assert not (430 < x0 < 570), f"Left edge {x0} chopped inside {n_lines}-line bubble [430..570]!"
         assert not (430 < x1 < 570), f"Right edge {x1} chopped inside {n_lines}-line bubble [430..570]!"
+
+
+def test_dust_specks_inside_bordered_gutters_do_not_veto_split():
+    """Stray 1-2px dust specks inside double-bordered horizontal or vertical gutters MUST NOT trigger
+    speech-bubble Mode 1b/Mode 2 veto (even when near a vertical-gutter corner!)."""
+    im, _ = make_grid_page(rows=3, cols=2, width=1020, height=1680, h_gap=22, v_gap=16, add_text=True)
+    dr = ImageDraw.Draw(im)
+    # Inject stray 2px dust specks inside BOTH horizontal gutters and inside a vertical gutter
+    for dx, dy in [(280, 560), (658, 562), (510, 1110), (740, 1112), (508, 290), (511, 830)]:
+        dr.rectangle([dx, dy, dx + 1, dy + 1], fill=20)
+    boxes, _ = detect_panels(im, rtl=True)
+    assert len(boxes) == 6, f"Dust specks inside bordered gutters vetoed split (got {len(boxes)}): {boxes}"
+
+
+def test_gutter_footnote_absorbed_onto_upper_panel_and_narrow_footnote_gutter():
+    """Single-line gutter footnotes below an upper panel stay attached to the UPPER panel (never
+    glued onto the lower panel or chopped by a lower-row vertical split!), including narrow gutters."""
+    # Case A: 3px gap above footnote + 2px empty gap below footnote before lower row's 2-column split
+    W, H = 1020, 1620
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([20, 20, 1000, 700], fill=190, outline=10, width=5)
+    # Compact 14px single-line footnote '*POLICE STATION' at y=704..717 right above lower vertical gutter!
+    for x in range(420, 620, 10):
+        dr.rectangle([x, 704, x + 5, 717], fill=15)
+    # Lower row split into 2 columns right at x=500..520 starting at y=721 (3px clean gap below footnote)
+    dr.rectangle([20, 721, 500, 1590], fill=175, outline=10, width=5)
+    dr.rectangle([520, 721, 1000, 1590], fill=165, outline=10, width=5)
+
+    boxes, _ = detect_panels(im, rtl=True)
+    assert len(boxes) == 3, f"Expected 3 panels, got {boxes}"
+    top_box = min(boxes, key=lambda b: b[1])
+    lower_boxes = [b for b in boxes if b is not top_box]
+    assert top_box[3] >= 718, f"Footnote NOT absorbed onto upper panel (top y1={top_box[3]}): {boxes}"
+    assert all(lb[1] >= 719 for lb in lower_boxes), f"Lower panel stole footnote: {boxes}"
+
+    # Case B: Narrow double-bordered footnote gutter where BOTH top & bottom gaps are only 2px (< gh=4!)
+    im_n = Image.new("L", (W, 1736), 255)
+    drn = ImageDraw.Draw(im_n)
+    drn.rectangle([20, 20, 1000, 610], fill=190, outline=10, width=5)
+    for x in range(620, 960, 10):
+        drn.rectangle([x, 613, x + 5, 627], fill=15)  # 2px top gap, 2px bottom gap!
+    drn.rectangle([20, 630, 1000, 1700], fill=170, outline=10, width=5)
+    boxes_n, _ = detect_panels(im_n, rtl=True)
+    assert len(boxes_n) == 2, f"Narrow 2px-gap double-bordered footnote gutter failed to split: {boxes_n}"
+    assert boxes_n[0][3] >= 628 and boxes_n[1][1] >= 629
+
+    # Case C (negative control): Lower-panel SFX bridging UP into the gutter right beside a note -> stays on lower!
+    im_sfx = Image.new("L", (W, H), 255)
+    drs = ImageDraw.Draw(im_sfx)
+    drs.rectangle([20, 20, 1000, 700], fill=190, outline=10, width=5)
+    drs.rectangle([20, 724, 1000, 1590], fill=170, outline=10, width=5)
+    # Note + giant SFX rising straight from lower panel across y=706..730 (NO clean gap below!)
+    for x in range(700, 860, 10):
+        drs.rectangle([x, 706, x + 5, 720], fill=15)
+    drs.rectangle([140, 705, 280, 760], fill=40)
+    boxes_s, _ = detect_panels(im_sfx, rtl=True)
+    assert len(boxes_s) == 2
+    assert boxes_s[1][1] <= 706, f"Lower-panel SFX/note falsely chopped onto upper panel: {boxes_s}"
+
+
+def test_vertical_side_margin_note_never_sliced_by_horizontal_pass3_cut():
+    """A 2-line vertical translator note running in the outer left margin across a horizontal
+    gutter MUST veto horizontal cuts (even on Pass 3 with anti-aliased border fringe!)."""
+    W, H = 1060, 1700
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([60, 20, 1040, 820], fill=185, outline=10, width=5)
+    dr.rectangle([60, 844, 1040, 1680], fill=175, outline=10, width=5)
+    # 2-line vertical side-margin text with crisp letter-stroke transitions spanning y=500..1200
+    # in x=6..46 right across the y=820..844 horizontal gutter!
+    for y in range(500, 1200, 8):
+        for col_x in (8, 28):
+            dr.rectangle([col_x, y, col_x + 2, y + 6], fill=15)
+            dr.rectangle([col_x + 5, y, col_x + 7, y + 6], fill=15)
+            dr.rectangle([col_x + 10, y, col_x + 12, y + 6], fill=15)
+            dr.rectangle([col_x, y + 2, col_x + 12, y + 4], fill=15)
+    # Add realistic anti-aliased fringe along panel border at y=821
+    arr = np.asarray(im, dtype=np.uint8).copy()
+    arr[821, 60:1040:7] = 160
+    boxes, _ = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    # Must NOT slice horizontally through y=820..844 across the vertical side note!
+    for b in boxes:
+        assert not (800 <= b[1] <= 860), f"Vertical side-margin note sliced at y={b[1]}: {boxes}"
+
+
+def test_black_gutter_mixed_margin_hair_sliver_sfx_and_white_title_guard():
+    """Black-gutter pages with white outer margins or narrow SFX split cleanly, never slice solid-black
+    hair slivers, and NEVER chop white chapter titles straddling a narrow vertical black gutter."""
+    # 1) Black-gutter 3-panel page with white outer margins (perim < 36 ~ 32%)
+    W, H = 1000, 1600
+    arr = np.full((H, W), 255, dtype=np.uint8)
+    arr[40:1560, 60:940] = 0
+    arr[60:520, 80:920] = 205
+    arr[550:1020, 80:920] = 195
+    arr[1050:1520, 80:920] = 185
+    boxes, bg = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    assert bg == 0 and len(boxes) == 3, f"White-margin black-gutter page failed: bg={bg}, boxes={boxes}"
+
+    # 2) Black-gutter 2-column page where right panel has solid-black hair at top -> 2 panels, NO hair sliver!
+    arr2 = np.zeros((1360, 960), dtype=np.uint8)
+    arr2[20:1340, 20:450] = 210
+    arr2[20:200, 480:940] = 0       # solid black top hair
+    arr2[20:170, 560:640] = 220     # tiny highlight inside hair
+    arr2[204:1340, 480:940] = 160   # rest of right panel
+    boxes2, bg2 = detect_panels(Image.fromarray(arr2, "L"), rtl=True)
+    assert bg2 == 0 and len(boxes2) == 2, f"Black hair sliver falsely split: {boxes2}"
+
+    # 3) Black-gutter page with white chapter title ('Chapter | One') straddling narrow 8px vertical gutter
+    arr3 = np.zeros((1600, 1080), dtype=np.uint8)
+    arr3[20:820, 40:1040] = 200
+    arr3[850:1480, 40:530] = 190
+    arr3[850:1480, 538:1040] = 185
+    # Bold white title spanning x=450..620 at y=1510..1532 with an 8px inter-word space right at x=530..538!
+    for x in list(range(452, 528, 8)) + list(range(539, 616, 8)):
+        arr3[1510:1532, x : x + 4] = 250
+        arr3[1518:1522, x : x + 6] = 250
+    boxes3, bg3 = detect_panels(Image.fromarray(arr3, "L"), rtl=True)
+    assert bg3 == 0
+    # Top row splits cleanly from bottom row, while bottom row does NOT slice between x=530 and x=538!
+    assert len(boxes3) == 2, f"White-on-black title straddling 8px black gutter was sliced: {boxes3}"
+
+
+def test_halftone_gray_cover_and_tall_2_1_cover_never_false_split():
+    """A 1200x2520 (2.1:1) halftone-dot gray cover with white title MUST stay 1 intact screen."""
+    W, H = 1200, 2520
+    yy, xx = np.ogrid[:H, :W]
+    # Realistic coarse halftone dot pattern oscillating between dark gray (65) and mid-light gray (190)
+    dots = ((xx % 8 < 4) ^ (yy % 8 < 4))
+    arr = np.where(dots, 145, 75).astype(np.uint8)
+    # White title letters across middle
+    for x in range(240, 960, 75):
+        arr[1180:1320, x : x + 42] = 252
+    boxes, _ = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    assert len(boxes) == 1, f"Tall 2.1:1 halftone cover falsely split into {len(boxes)} boxes: {boxes}"
+
+
+def test_floating_narration_orphan_and_cc_floating_dialogue_never_dropped():
+    """Small floating narration boxes (< 1.8% area) are absorbed cleanly instead of deleted, and
+    _cc_split_box refuses to drop large unbordered floating dialogue on heavily shaded pages."""
+    # 1) Floating narration block between two panels (area ~1.3% < 1.8%) -> absorbed, ZERO dropped ink!
+    W, H = 960, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([20, 20, 680, 320], fill=180, outline=10, width=5)
+    dr.rectangle([710, 20, 940, 760], fill=165, outline=10, width=5)
+    # Floating narration in white gap y=360..450 (160x90 = 1.07% of page area, ~3200 dark px!)
+    for ly in (370, 396, 422):
+        for lx in range(260, 420, 10):
+            dr.rectangle([lx, ly, lx + 5, ly + 14], fill=15)
+    dr.rectangle([20, 490, 680, 760], fill=175, outline=10, width=5)
+    dr.rectangle([20, 800, 940, 1370], fill=160, outline=10, width=5)
+
+    boxes, _ = detect_panels(im, rtl=True)
+    assert len(boxes) >= 3
+    cov = np.zeros((H, W), dtype=bool)
+    for x0, y0, x1, y1 in boxes:
+        cov[y0:y1, x0:x1] = True
+    dropped_narration = int(((np.asarray(im)[360:450, 250:430] < 140) & ~cov[360:450, 250:430]).sum())
+    assert dropped_narration == 0, f"Floating narration silently dropped ({dropped_narration}px): {boxes}"
+
+    # 2) Heavily shaded staggered page with large unbordered floating dialogue (>3500px) in top-right!
+    im2 = Image.new("L", (1000, 1600), 255)
+    dr2 = ImageDraw.Draw(im2)
+    dr2.rectangle([30, 10, 600, 330], fill=60, outline=10, width=5)
+    dr2.rectangle([30, 360, 970, 1020], fill=55, outline=10, width=5)
+    dr2.rectangle([30, 1050, 970, 1580], fill=65, outline=10, width=5)
+    # Unbordered floating dialogue block in top-right white margin (x=640..960, y=40..300)
+    for ly in range(55, 275, 28):
+        for lx in range(655, 945, 14):
+            dr2.rectangle([lx, ly, lx + 7, ly + 16], fill=15)
+    boxes2, _ = detect_panels(im2, rtl=True)
+    cov2 = np.zeros((1600, 1000), dtype=bool)
+    for x0, y0, x1, y1 in boxes2:
+        cov2[y0:y1, x0:x1] = True
+    dropped_dlg = int(((np.asarray(im2)[40:300, 640:960] < 140) & ~cov2[40:300, 640:960]).sum())
+    assert dropped_dlg == 0, f"Unbordered floating dialogue dropped ({dropped_dlg}px): {boxes2}"
+
+
+def test_true_orphan_absorption_and_bounds_plus_crisp_ink_cap():
+    """Verify `_validate_and_return` truly executes bounded orphan absorption (height >= min_piece,
+    area < 1.8%), respects distance/overlap/area bounds, and triggers crisp-ink rejection."""
+    # 1) True orphan box isolated by XY-cut (height=110 >= min_piece, width=160 -> area=1.31% < 1.8%)
+    W, H = 960, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([20, 20, 680, 320], fill=180, outline=10, width=5)
+    dr.rectangle([710, 20, 940, 820], fill=165, outline=10, width=5)
+    # Floating narration block: 160x110 = 1.31% of page area, separated by >=25px white gutters
+    for ly in range(365, 465, 22):
+        for lx in range(260, 415, 10):
+            dr.rectangle([lx, ly, lx + 5, ly + 12], fill=15)
+    dr.rectangle([20, 505, 680, 820], fill=175, outline=10, width=5)
+    dr.rectangle([20, 860, 940, 1370], fill=160, outline=10, width=5)
+
+    boxes, bg = detect_panels(im, rtl=True)
+    assert bg == 255 and len(boxes) >= 3
+    cov = np.zeros((H, W), dtype=bool)
+    for x0, y0, x1, y1 in boxes:
+        cov[y0:y1, x0:x1] = True
+    assert int(((np.asarray(im)[360:475, 255:420] < 140) & ~cov[360:475, 255:420]).sum()) == 0
+
+    # 2) Distant crisp-ink floating block (> max_dist from every panel) MUST NOT be silently dropped
+    #    (triggers crisp_cap rejection / fallback rather than losing dialogue!)
+    im_far = Image.new("L", (1000, 1500), 255)
+    drf = ImageDraw.Draw(im_far)
+    drf.rectangle([20, 20, 980, 420], fill=70, outline=10, width=5)
+    drf.rectangle([20, 1060, 980, 1480], fill=70, outline=10, width=5)
+    # Crisp 120x120 dialogue block floating in middle white void (260px away from BOTH panels > max_dist=80!)
+    for ly in range(680, 795, 18):
+        for lx in range(440, 555, 10):
+            drf.rectangle([lx, ly, lx + 5, ly + 10], fill=10)
+    boxes_f, _ = detect_panels(im_far, rtl=True)
+    cov_f = np.zeros((1500, 1000), dtype=bool)
+    for x0, y0, x1, y1 in boxes_f:
+        cov_f[y0:y1, x0:x1] = True
+    assert int(((np.asarray(im_far)[675:800, 435:560] < 140) & ~cov_f[675:800, 435:560]).sum()) == 0
+
+
+def test_1px_outlined_bridging_bubble_rejected_in_footnote_gap_and_black_mode1c():
+    """Verify (a) 1px-outlined bridging bubble in footnote gap is rejected by strict interior 0-ink check,
+    (b) white-on-black Mode 1c speech bubble straddling black gutter is never sliced, and
+    (c) adaptive lifted-black gutter opener splits cleanly."""
+    # (a) 1px-outlined bridging bubble rising from lower panel across horizontal gutter
+    W, H = 1000, 1500
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([20, 20, 980, 700], fill=185, outline=10, width=5)
+    dr.rectangle([20, 728, 980, 1480], fill=175, outline=10, width=5)
+    # 1px outline bubble bridging y=706..780 with white interior (only 2 dark wall pixels/row in y=721..727!)
+    dr.rectangle([420, 706, 560, 780], fill=255, outline=15, width=1)
+    for lx in range(435, 545, 12):
+        dr.rectangle([lx, 710, lx + 5, 719], fill=15)
+    boxes, _ = detect_panels(im, rtl=True)
+    # Must NOT shift cut through y=722..727 slicing the 1px-outlined bubble!
+    for b in boxes:
+        assert not (708 < b[3] < 775 and b[0] < 480 < b[2]), f"1px-outlined bridging bubble sliced: {boxes}"
+
+    # (b) White-on-black speech bubble straddling black horizontal gutter (exercises Mode 1c & Mode 1d!)
+    from komapress.panels import _cut_slices_speech_bubble
+
+    arr_b = np.zeros((1500, 1000), dtype=np.uint8)
+    arr_b[30:720, 40:960] = 195
+    arr_b[752:1470, 40:960] = 185
+    # Dark speech bubble straddling y=685..785 with crisp white lettering right across y=718..750
+    arr_b[685:785, 360:640] = 8
+    for ly in (698, 718, 738, 758):
+        for lx in range(380, 615, 14):
+            arr_b[ly : ly + 12, lx : lx + 6] = 250
+    assert _cut_slices_speech_bubble(arr_b, 0, 720, 728, 40, 960), "Mode 1c direct white-on-black hit failed!"
+    boxes_b, bg_b = detect_panels(Image.fromarray(arr_b, "L"), rtl=True)
+    assert bg_b == 0
+    for b in boxes_b:
+        assert not (695 < b[3] < 775), f"White-on-black speech bubble sliced: {boxes_b}"
+
+    # (c) Lifted-black vintage opener (black background ~20..36 with bright panels > 160) splits cleanly!
+    rng = np.random.default_rng(77)
+    lifted = rng.integers(18, 35, size=(1500, 1000), dtype=np.uint8)
+    lifted[40:480, 60:940] = 195
+    lifted[520:980, 60:940] = 185
+    lifted[1020:1460, 60:940] = 175
+    boxes_l, bg_l = detect_panels(Image.fromarray(lifted, "L"), rtl=True)
+    assert bg_l == 0 and len(boxes_l) == 3, f"Lifted-black opener failed to split: bg={bg_l}, boxes={boxes_l}"
+
+
+def test_kahn_dag_reading_order_never_inverts_vertical_stack_and_toc_guards():
+    """Verify (a) Kahn's 2D DAG reading-order sort NEVER places a lower panel before an upper panel
+    when a tall side column spans both tiers (even if the lower panel extends slightly further right!),
+    and (b) ruled Table of Contents / unbordered sparse TOC pages stay 1 intact page."""
+    from komapress.panels import _order_boxes
+
+    # Tall right panel R spans y=0..900; upper-left A spans y=20..420, x=10..500;
+    # lower-left B spans y=440..880, x=2..540 (center X slightly right of A!).
+    r = [550, 0, 960, 900]
+    a = [10, 20, 500, 420]
+    b = [2, 440, 540, 880]
+    ordered_rtl = _order_boxes([b, r, a], rtl=True, tol=12)
+    assert ordered_rtl == [r, a, b], f"RTL vertical stack inverted: {ordered_rtl}"
+
+    ordered_ltr = _order_boxes([b, r, a], rtl=False, tol=12)
+    assert ordered_ltr.index(a) < ordered_ltr.index(b), f"LTR vertical stack inverted: {ordered_ltr}"
+
+    # Ruled Table of Contents page (10 full-width sparse horizontal rule strips) -> stays 1 intact page!
+    W, H = 604, 1190
+    toc = np.full((H, W), 255, dtype=np.uint8)
+    for idx in range(10):
+        y = 40 + idx * 108
+        toc[y : y + 3, 10 : W - 10] = 15
+        for lx in range(30, 340, 12):
+            toc[y + 18 : y + 36, lx : lx + 6] = 20
+    boxes_toc, _ = detect_panels(Image.fromarray(toc, "L"), rtl=True)
+    assert len(boxes_toc) == 1, f"Ruled TOC falsely over-split into {len(boxes_toc)} boxes: {boxes_toc}"
+
+
+def test_dark_outer_edges_with_white_interior_gutters_fall_through_to_white_pass():
+    """Full-bleed dark outer edges whose interior panel gutters are WHITE MUST fall through to
+    white-gutter detection (bg=255), stripping any detached 2px black edge line on a white scan bar."""
+    W, H = 1200, 1800
+    arr = np.full((H, W), 255, dtype=np.uint8)
+    # Top/bottom/left dark full-bleed artwork (making outer ring median < 40!) with WHITE interior gutters
+    arr[0:600, 0:1110] = 18
+    arr[40:560, 40:1070] = 90
+    arr[628:1160, 0:1110] = 18
+    arr[660:1130, 40:1070] = 140
+    arr[1188:1800, 0:1110] = 18
+    arr[1220:1760, 40:1070] = 110
+    # 2px detached black scanner line along the right edge of the 90px white bar
+    arr[:, 1198:1200] = 10
+    boxes, bg = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    assert bg == 255, f"Dark-edge white-gutter page misclassified as bg={bg}!"
+    assert len(boxes) == 3, f"Dark-edge white-gutter page failed to split: {boxes}"
+    assert all(b[2] <= 1130 for b in boxes), f"2px black edge line kept 90px white bar: {boxes}"
+
+
+def test_lowres_gutter_diagonal_tail_and_speck_do_not_collapse_panels():
+    """Low-res (728x1069) double-bordered white horizontal gutter crossed by a single 2px diagonal
+    stroke + a 2px edge speck MUST still split cleanly (never falsely vetoed by border fringe or Mode 1b)."""
+    W, H = 710, 980
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    # 3 bordered horizontal tiers separated by 18px white gutters (with white speech-bubble region near diagonal stroke)
+    dr.rectangle([10, 10, 700, 298], fill=185, outline=10, width=3)
+    dr.rectangle([10, 318, 700, 704], fill=180, outline=10, width=3)
+    dr.rectangle([10, 720, 700, 970], fill=185, outline=10, width=3)
+    dr.rectangle([500, 270, 610, 296], fill=250)
+    dr.rectangle([500, 320, 610, 350], fill=250)
+    # Draw interior strokes near the gutter so flanking side_a/side_b have crisp transitions
+    for x in range(515, 595, 8):
+        dr.rectangle([x, 276, x + 2, 294], fill=15)
+        dr.rectangle([x, 322, x + 2, 342], fill=15)
+    # Single 2px diagonal line crossing y=298..318 + 2px edge speck at x=698..700
+    dr.line([(558, 296), (549, 319)], fill=15, width=2)
+    dr.rectangle([698, 298, 699, 318], fill=15)
+    boxes, bg = detect_panels(im, rtl=True)
+    assert bg == 255 and len(boxes) == 3, f"2px diagonal stroke / edge speck collapsed low-res panels: {boxes}"
+
+
+def test_white_title_near_bright_panel_and_watermarked_toc_never_sliced():
+    """(a) White title words straddling a narrow black gutter near an adjacent bright panel stay intact,
+    (b) Lightly ruled sparse TOC with a giant display title across a vertical divider stays 1 intact page."""
+    # (a) Black-gutter page with white title words 'Snot  Rag' straddling x=667..675, 11px below bright panel
+    arr = np.zeros((1700, 1120), dtype=np.uint8)
+    arr[20:980, 40:1080] = 190
+    arr[1000:1612, 40:665] = 185
+    arr[1000:1612, 676:1080] = 180
+    # White lettering row at y=1624..1646 on BOTH sides of x=667..675
+    for lx in range(580, 662, 10):
+        arr[1624:1645, lx : lx + 5] = 248
+    for lx in range(679, 750, 10):
+        arr[1624:1645, lx : lx + 5] = 248
+    boxes_a, bg_a = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    assert bg_a == 0
+    for b in boxes_a:
+        assert not (660 < b[2] < 685 and b[3] > 1630), f"White title in bottom black margin sliced: {boxes_a}"
+
+    # (b) Sparse ruled TOC with giant black title over light-gray watermark straddling vertical rule
+    W, H = 994, 1500
+    toc = np.full((H, W), 255, dtype=np.uint8)
+    toc[2:5, 3:992] = 15
+    toc[1495:1498, 3:992] = 15
+    toc[2:1498, 3:6] = 15
+    toc[2:1498, 989:992] = 15
+    toc[2:1498, 663:666] = 15
+    toc[2:1498, 671:674] = 15
+    # Light-gray watermark + bold display title crossing x=666..671
+    toc[640:740, 630:740] = 200
+    for ly in range(660, 718, 8):
+        toc[ly : ly + 4, 620:725] = 15
+    boxes_b, _ = detect_panels(Image.fromarray(toc, "L"), rtl=True)
+    assert len(boxes_b) == 1, f"Ruled TOC with watermarked title shattered into {len(boxes_b)} boxes: {boxes_b}"
+
+
+def test_v2_cc_overlap_exclusion_masks_protruding_bubble_and_slanted_border():
+    """Overlapping 8-CC panels (protruding speech bubble & slanted border) receive exact 2D exclusion masks
+    so zero neighbor pixels bleed into adjacent screens while preserving 100% of every panel's own ink."""
+    # (a) Stepped vertical gutter with top-right panel speech bubble poking left into left column's bbox
+    W, H = 1000, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    # Left L-shaped / stepped panel: narrower at top (x=20..560, y=20..520), wider at bottom (x=20..625, y=520..1360)
+    dr.polygon([(20, 20), (560, 20), (560, 520), (625, 520), (625, 1360), (20, 1360)], fill=170, outline=10)
+    dr.line([(20, 20), (560, 20), (560, 520), (625, 520), (625, 1360), (20, 1360), (20, 20)], fill=10, width=5)
+    # Top-right panel (x=620..980, y=20..490) with protruding speech bubble at x=578..675, y=140..360!
+    dr.rectangle([620, 20, 980, 490], fill=185, outline=10, width=5)
+    dr.ellipse([578, 140, 675, 360], fill=255, outline=10, width=4)
+    dr.rectangle([598, 220, 622, 280], fill=15)  # bold speech text inside protruding bubble!
+    # Bottom-right panel (x=650..980, y=520..1360)
+    dr.rectangle([650, 520, 980, 1360], fill=160, outline=10, width=5)
+
+    regs, bg = detect_panel_regions(im, rtl=True, diagonal_panels=False)
+    assert bg == 255 and len(regs) == 3
+    left_reg = next(r for r in regs if r.box[0] < 40 and r.box[3] > 1200)
+    top_r_reg = next(r for r in regs if r.box[2] > 940 and r.box[3] < 550)
+    assert left_reg.mask is not None, "Overlapping left panel missing exact CC exclusion mask!"
+
+    # Compose left panel with its mask -> protruding bubble text at (598..622, 220..280) MUST be pure white!
+    lx0, ly0, lx1, ly1 = left_reg.box
+    can_l = compose_screen(
+        im, [list(left_reg.box)], [1.0], "solo", rtl=True,
+        target_w=lx1 - lx0, target_h=ly1 - ly0, bg=255, masks=[left_reg.mask],
+    )
+    arr_l = np.asarray(can_l)
+    assert (arr_l[210 - ly0 : 290 - ly0, 582 - lx0 : 624 - lx0] >= 250).all(), "Protruding bubble bled into left panel!"
+    # Top-right panel MUST preserve 100% of its protruding bubble text!
+    tx0, ty0, tx1, ty1 = top_r_reg.box
+    can_tr = compose_screen(
+        im, [list(top_r_reg.box)], [1.0], "solo", rtl=True,
+        target_w=tx1 - tx0, target_h=ty1 - ty0, bg=255, masks=[top_r_reg.mask],
+    )
+    assert int((np.asarray(can_tr)[220 - ty0 : 280 - ty0, 598 - tx0 : 622 - tx0] < 50).sum()) > 1000
+
+
+def test_v2_gutter_footnote_transfer_with_bleed_and_bottom_bleed_attribution():
+    """(a) Floating upper-panel footnote beside lower-panel artwork bleed transfers cleanly via pixel mask,
+    (b) Equidistant gutter footnote above a bottom-bleed lower panel stays on the lower panel."""
+    # (a) Artwork poking up on left side of gutter while '*P.A. ROOM'-like footnote floats on right side!
+    W, H = 1000, 1450
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([20, 20, 980, 520], fill=185, outline=10, width=4)   # Upper panel
+    dr.rectangle([20, 548, 980, 1020], fill=175, outline=10, width=4) # Middle panel
+    dr.rectangle([20, 1050, 980, 1420], fill=180, outline=10, width=4)
+    # Hair/art poking up from middle panel (y=528..548, x=220..360) touching y=548
+    dr.rectangle([220, 528, 360, 549], fill=25)
+    # Floating detached footnote on right side (y=526..540, x=720..880) with white gap above & below!
+    for gx in range(725, 875, 12):
+        dr.rectangle([gx, 526, gx + 6, 540], fill=15)
+
+    regs, bg = detect_panel_regions(im, rtl=True, diagonal_panels=False)
+    assert bg == 255 and len(regs) == 3
+    upper, mid = regs[0], regs[1]
+    assert upper.box[3] >= 541, f"Upper panel failed to absorb floating footnote beside bleed: {upper.box}"
+    assert upper.mask is not None and mid.mask is not None
+    # Upper panel mask excludes lower panel's protruding hair (x=220..360, y=528..540)
+    ux0, uy0, ux1, uy1 = upper.box
+    assert (upper.mask[529 - uy0 : min(uy1 - uy0, 542 - uy0), 220 - ux0 : 360 - ux0] == 0).all()
+    # Middle panel mask excludes transferred footnote (x=725..875, y=526..540) while keeping protruding hair!
+    mx0, my0, mx1, my1 = mid.box
+    assert (mid.mask[526 - my0 : 540 - my0, 725 - mx0 : 875 - mx0] == 0).all()
+    assert (mid.mask[529 - my0 : 548 - my0, 225 - mx0 : 355 - mx0] == 255).all()
+
+    # (b) Equidistant gutter footnote above bottom-bleed lower panel stays attached to lower panel!
+    im_b = Image.new("L", (1000, 1600), 255)
+    dr_b = ImageDraw.Draw(im_b)
+    dr_b.rectangle([20, 40, 980, 500], fill=185, outline=10, width=4)
+    dr_b.rectangle([20, 530, 980, 920], fill=180, outline=10, width=4)
+    # Bottom panel bleeds straight to y=1600 (no bottom margin!)
+    dr_b.rectangle([20, 946, 980, 1600], fill=175, outline=10, width=4)
+    dr_b.rectangle([20, 1590, 980, 1600], fill=160)
+    # Equidistant 14px footnote at y=926..940 (gap_above=5px, gap_below=5px -> equidistant!)
+    for gx in range(540, 900, 10):
+        dr_b.rectangle([gx, 926, gx + 5, 940], fill=15)
+    boxes_b, _ = detect_panels(im_b, rtl=True)
+    assert len(boxes_b) == 3
+    assert boxes_b[2][1] <= 926 and boxes_b[1][3] <= 926, f"Bottom-bleed equidistant footnote stolen by upper: {boxes_b}"
+
+
+def test_v2_unbroken_frame_wall_veto_and_22px_black_gutter_not_vetoed():
+    """(a) Tall panel with unbroken 5px vertical frame wall & interior horizontal beams is never sliced,
+    (b) Dark-gutter page with 22-26px solid black gutters splits cleanly (never falsely vetoed by Mode 1d)."""
+    # (a) Tall-frame pattern: tall right panel with continuous 5px left vertical wall + top horizontal beams
+    W, H = 980, 1600
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    # Left column: 3 stacked panels
+    dr.rectangle([10, 140, 500, 470], fill=180, outline=10, width=5)
+    dr.rectangle([10, 500, 500, 910], fill=175, outline=10, width=5)
+    dr.rectangle([10, 940, 500, 1480], fill=180, outline=10, width=5)
+    # Right column: ONE tall panel (x=546..980, y=0..1600) with solid 5px vertical wall at x=546..550 + top bar
+    dr.rectangle([546, 0, 550, 1600], fill=10)
+    dr.rectangle([551, 0, 980, 40], fill=120)
+    dr.rectangle([551, 125, 980, 134], fill=20)    # horizontal beam
+    dr.rectangle([551, 143, 980, 1600], fill=165)  # main cell interior below 8px white gap y=135..142
+    boxes, bg = detect_panels(im, rtl=True)
+    assert bg == 255 and len(boxes) == 4, f"Unbroken vertical frame wall was sliced into lintel sliver: {boxes}"
+    tall_r = next(b for b in boxes if b[0] > 520)
+    assert tall_r[1] <= 10 and tall_r[3] >= 1590
+
+    # (b) 20CB Ch2 001 pattern: dark-gutter 4-panel opener with 24px solid black horizontal gutters
+    arr = np.zeros((1700, 1020), dtype=np.uint8)
+    arr[0:650, 370:1018] = 175
+    arr[60:645, 5:355] = 165
+    arr[674:1010, 5:1010] = 180   # 24px solid black horizontal gutter!
+    arr[1036:1700, 5:1010] = 170  # 26px solid black horizontal gutter!
+    # Add white text-like strokes near top/bottom of panels flanking the 24px black gutter
+    for lx in range(200, 500, 12):
+        arr[620:642, lx : lx + 5] = 248
+        arr[680:702, lx : lx + 5] = 248
+    boxes_blk, bg_blk = detect_panels(Image.fromarray(arr, "L"), rtl=True)
+    assert bg_blk == 0 and len(boxes_blk) == 4, f"24px black horizontal gutter falsely vetoed: {boxes_blk}"
+
+
+def test_v2_magi_inspired_ordering_tucked_subpanel_insets_zero_hang_and_mirror():
+    """Verify komapress.order_panel_boxes strictly beats Magi's sort_panels:
+    (a) Tall leading side column + tucked bottom-middle panel (Manga109 633_L geometry),
+    (b) Minor vertical-dip staggered row (Manga109 493_L geometry),
+    (c) Establishing full-page background panel + inset panels (Manga109 76_R geometry),
+    (d) Dual-column 4-koma (Manga109 92_R geometry),
+    (e) Coincident/nested overlapping boxes terminate cleanly (zero infinite loops!),
+    (f) Exact RTL <-> LTR horizontal mirror symmetry."""
+    from komapress import order_panel_boxes
+
+    # (a) Tall rightmost column [4] + upper-left [3] + lower-left [5] + tucked bottom-middle [6]
+    b_tucked = [
+        [112, 113, 769, 255], [165, 253, 779, 365], [114, 369, 765, 642],
+        [108, 660, 509, 816], [618, 662, 760, 1085], [110, 844, 503, 1091], [519, 924, 608, 1092],
+    ]
+    ord_t = order_panel_boxes(b_tucked, rtl=True, tol=12)
+    idx_t = [b_tucked.index(b) for b in ord_t]
+    assert idx_t == [0, 1, 2, 4, 3, 6, 5], f"Tucked bottom-middle panel misordered: {idx_t}"
+
+    # Mirror symmetry RTL <-> LTR on tucked layout
+    max_x = max(b[2] for b in b_tucked)
+    mir_t = [[max_x - b[2], b[1], max_x - b[0], b[3]] for b in b_tucked]
+    ord_ltr = order_panel_boxes(mir_t, rtl=False, tol=12)
+    assert [mir_t.index(b) for b in ord_ltr] == idx_t
+
+    # (b) Minor vertical-dip staggered layout: [3] (y=479..677) precedes [4] (y=636..882)
+    b_dip = [
+        [528, 66, 756, 389], [302, 141, 521, 446], [68, 195, 290, 504],
+        [141, 479, 563, 677], [618, 636, 756, 882], [438, 766, 640, 1092], [66, 882, 428, 1033],
+    ]
+    ord_d = order_panel_boxes(b_dip, rtl=True, tol=12)
+    idx_d = [b_dip.index(b) for b in ord_d]
+    assert idx_d.index(3) < idx_d.index(4), f"Minor vertical-dip jumped to lower-right panel early: {idx_d}"
+
+    # (c) Establishing full-page background panel [0] precedes inset panels [1..5]
+    b_bg = [
+        [890, 0, 1620, 1169], [891, 71, 1307, 283], [890, 307, 1309, 565],
+        [1059, 589, 1305, 834], [890, 595, 1045, 833], [891, 863, 1310, 1101],
+    ]
+    ord_bg = order_panel_boxes(b_bg, rtl=True, tol=14)
+    assert b_bg.index(ord_bg[0]) == 0, f"Establishing background panel did not lead: {[b_bg.index(b) for b in ord_bg]}"
+
+    # (d) Coincident/concentric overlapping boxes (triggers infinite loop in Magi!) MUST terminate cleanly
+    b_hang = [[100, 100, 500, 500], [100, 100, 500, 500], [150, 150, 450, 450], [200, 200, 400, 400]]
+    ord_h = order_panel_boxes(b_hang, rtl=True, tol=10)
+    assert len(ord_h) == 4
+
+
+def test_v2_low_res_border_band_gutter_and_eval_datasets_zero_category_id(tmp_path):
+    """Regression suite:
+    (a) Low-res ~687x1027 page with slightly inset/narrow panel borders (~10px from white run) still splits
+        cleanly across its 4-panel grid (guards `border_band = max(6, round(0.012 * max(H, W)))`),
+    (b) `benchmarks/eval_datasets.py --category-id 0` preserves category_id=0 (never falsy-overridden to 4!)."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    # (a) Low-res 687x1027 page where an inset horizontal border sits 10px from the gutter edge
+    W, H = 687, 1027
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    # Top row (two side-by-side panels)
+    dr.rectangle([10, 10, 325, 490], fill=175, outline=12, width=4)
+    dr.rectangle([345, 10, 675, 490], fill=175, outline=12, width=4)
+    # Small 9px protrusion slightly below top border (keeps run edge 10px away from main border)
+    dr.rectangle([310, 491, 320, 499], fill=25)
+    # Bottom row (two side-by-side panels below narrow white gutter at y=500..505)
+    dr.rectangle([10, 506, 325, 1015], fill=175, outline=12, width=4)
+    dr.rectangle([345, 506, 675, 1015], fill=175, outline=12, width=4)
+    boxes, bg = detect_panels(im, rtl=True)
+    assert bg == 255 and len(boxes) == 4, f"Low-res border_band regression collapsed 4 panels into {len(boxes)}: {boxes}"
+
+    # (b) Verify `eval_datasets.py --mode manga109-ordering --category-id 0` evaluates category 0 (not 4!)
+    coco = {
+        "images": [{"id": 1, "width": 1000, "height": 700, "file_name": "p1.jpg"}],
+        "annotations": [
+            {"id": 1, "image_id": 1, "category_id": 0, "bbox": [520, 20, 440, 300]},
+            {"id": 2, "image_id": 1, "category_id": 0, "bbox": [520, 350, 440, 300]},
+        ],
+    }
+    coco_path = tmp_path / "zero_cat.coco.json"
+    coco_path.write_text(json.dumps(coco), encoding="utf-8")
+    eval_script = Path(__file__).resolve().parents[1] / "benchmarks" / "eval_datasets.py"
+    if eval_script.is_file():
+        proc = subprocess.run(
+            [sys.executable, str(eval_script), "--mode", "manga109-ordering", "--coco", str(coco_path), "--category-id", "0"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        out = json.loads(proc.stdout)
+        assert out["pages"] == 1 and out["panels"] == 2, f"--category-id 0 was overridden: {out}"

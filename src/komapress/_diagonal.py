@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
 
 import numpy as np
 from PIL import Image, ImageDraw
 
-from komapress.image_ops import _find_best_vertical_seam, _shift_seam_off_bubble
-
-if TYPE_CHECKING:
-    from komapress.panels import PanelRegion
+from komapress._geom import REF_PAGE_DIM, WHITE_GUTTER_THR, PanelRegion, find_runs, line_is_continuous_border
+from komapress._veto import cut_slices_speech_bubble
+from komapress.image_ops import _bubble_flank_half, _find_best_vertical_seam, _shift_seam_off_bubble
 
 
 def _clip_poly_halfplane(
@@ -100,22 +98,17 @@ def find_best_diagonal_cut(
     - Speech-bubble veto run on the rectified inner gutter strip
     - Substantial area (`>= 14%`) and real artwork (`>= 6%` ink density) on both sides
     """
-    from komapress.panels import (
-        WHITE_GUTTER_THR,
-        _cut_slices_speech_bubble,
-        _find_runs,
-        _line_is_continuous_border,
-    )
-
     x0, y0, x1, y1 = box
     bw, bh = x1 - x0, y1 - y0
-    if bw < 220 or bh < 220:
+    dpi_scale = max(0.45, max(g.shape[0], g.shape[1]) / REF_PAGE_DIM)
+    min_diag_dim = max(48, int(round(0.10 * max(g.shape[0], g.shape[1]))))
+    if bw < min_diag_dim or bh < min_diag_dim:
         return None
 
     sub = g[y0:y1, x0:x1]
     is_white_bg = bg_val == 255
     gut_ratio = float((sub >= 215).mean()) if is_white_bg else float((sub <= 28).mean())
-    if gut_ratio < 0.03:
+    if gut_ratio < 0.005:
         return None
 
     pmask = _rasterize_local_poly(poly, x0, y0, bw, bh)
@@ -175,7 +168,7 @@ def find_best_diagonal_cut(
             frac = slice_v[cand_offs] / np.maximum(1, span_cnt)
             good_mask = np.zeros(y_hi - y_lo + 1, dtype=bool)
             good_mask[cand_offs[ok & (frac >= 0.85)]] = True
-            for rs, re in _find_runs(good_mask, 1):
+            for rs, re in find_runs(good_mask, 1):
                 rw = re - rs
                 if rw > max(18, int(0.16 * H_d)):
                     continue
@@ -228,7 +221,7 @@ def find_best_diagonal_cut(
                 row_gut = ((strip >= 212) if is_white_bg else (strip <= 26)).mean(axis=1)
 
                 min_row_gut = 0.86 if is_white_bg else 0.90
-                runs = _find_runs(row_gut >= min_row_gut, 4)
+                runs = find_runs(row_gut >= min_row_gut, 4)
                 if not runs:
                     continue
                 mid_r = half_s
@@ -241,7 +234,8 @@ def find_best_diagonal_cut(
                     continue
                 gs, ge = max(center_runs, key=lambda r: r[1] - r[0])
                 gut_w_perp = (ge - gs) / inv_cos
-                if gut_w_perp < 4.5 or gut_w_perp > max(68.0, 0.08 * min(bw, bh)):
+                min_gut_w = max(2.5, 4.5 * min(1.0, min(bw, bh) / 800.0))
+                if gut_w_perp < min_gut_w or gut_w_perp > max(36.0, 0.08 * min(bw, bh)):
                     continue
 
                 gut_frac = float(row_gut[gs:ge].mean())
@@ -273,12 +267,12 @@ def find_best_diagonal_cut(
             if is_white_bg:
                 up_band = strip[max(0, gs - search_b) : gs, :] < 150
                 dn_band = strip[ge : min(strip.shape[0], ge + search_b), :] < 150
-                has_up = any(_line_is_continuous_border(up_band[r], 0.45) for r in range(up_band.shape[0]))
-                has_dn = any(_line_is_continuous_border(dn_band[r], 0.45) for r in range(dn_band.shape[0]))
+                has_up = any(line_is_continuous_border(up_band[r], 0.45) for r in range(up_band.shape[0]))
+                has_dn = any(line_is_continuous_border(dn_band[r], 0.45) for r in range(dn_band.shape[0]))
                 if not (has_up and has_dn):
                     continue
                 t3 = L_in // 3
-                if t3 >= 30:
+                if t3 >= max(12, int(round(24 * dpi_scale))):
                     lg = (strip[:, :t3] >= 212).mean(axis=1)
                     rg = (strip[:, L_in - t3 :] >= 212).mean(axis=1)
                     l_s, l_e = gs, ge
@@ -305,7 +299,7 @@ def find_best_diagonal_cut(
 
             core_s = gs + 1 if (ge - gs) >= 6 else gs
             core_e = ge - 1 if (ge - gs) >= 6 else ge
-            if _cut_slices_speech_bubble(strip, 0, core_s, core_e, 0, L_in, veto_wide_bridge=False):
+            if cut_slices_speech_bubble(strip, 0, core_s, core_e, 0, L_in, veto_wide_bridge=False):
                 continue
 
             yc_ctr = yc + 0.5 * ((gs + ge - 1) - 2 * mid_r)
@@ -352,8 +346,6 @@ def split_diagonal_region(
     max_depth: int = 2,
 ) -> list[PanelRegion]:
     """Recursively split a large region along genuine slanted gutters, preserving exact reading order."""
-    from komapress.panels import WHITE_GUTTER_THR, PanelRegion
-
     bw, bh = box[2] - box[0], box[3] - box[1]
     if depth >= max_depth or (bw * bh) / float(max(1, page_area)) < 0.34:
         int_poly = tuple((int(round(px)), int(round(py))) for px, py in poly) if depth > 0 else None
@@ -368,7 +360,7 @@ def split_diagonal_region(
     ordered_polys = [pb, pa] if (fam == 1 and rtl) else [pa, pb]
 
     H, W = g.shape
-    min_side = max(45, int(round(min(W, H) * 0.08)))
+    min_side = max(16, int(round(min(W, H) * 0.08)))
     children: list[tuple[tuple[int, int, int, int], list[tuple[float, float]]]] = []
     for p in ordered_polys:
         tbox = _tight_bbox_in_poly(g, p, bg_val, WHITE_GUTTER_THR)
@@ -389,33 +381,38 @@ def split_diagonal_region(
 
 def _col_hits_wide_panel_bubble(sub: np.ndarray, x: int) -> bool:
     """Detect if vertical column `x` inside a wide panoramic panel slices a 1-, 2-, or 3+-line speech bubble."""
-    from komapress.panels import _cut_slices_speech_bubble, _find_runs
-
     bh, bw = sub.shape
-    if x < 8 or x >= bw - 8 or bh < 60:
+    dpi_scale = max(0.45, max(bh, bw) / REF_PAGE_DIM)
+    edge_m = max(6, int(round(8 * dpi_scale)))
+    if x < edge_m or x >= bw - edge_m or bh < max(36, int(round(60 * dpi_scale))):
         return False
-    if _cut_slices_speech_bubble(sub, 1, max(0, x - 3), min(bw, x + 3), 0, bh):
+    cut_r = max(2, int(round(3 * dpi_scale)))
+    if cut_slices_speech_bubble(sub, 1, max(0, x - cut_r), min(bw, x + cut_r), 0, bh, veto_frame=False):
         return True
 
-    half = 14
+    half = max(8, int(round(14 * dpi_scale)))
     x0, x1 = max(0, x - half), min(bw, x + half + 1)
     strip = sub[:, x0:x1]
     rel = x - x0
     white_row = (strip >= 232).mean(axis=1) >= 0.90
     has_bubble_row = (strip >= 232).mean(axis=1) >= 0.42
-    for y0, y1 in _find_runs(has_bubble_row, 26):
+    min_run_h = max(14, int(round(26 * dpi_scale)))
+    min_flank = max(5, int(round(8 * dpi_scale)))
+    min_lh = max(4, int(round(7 * dpi_scale)))
+    max_lh = max(24, int(round(44 * dpi_scale)))
+    for y0, y1 in find_runs(has_bubble_row, min_run_h):
         patch = strip[y0:y1, :]
-        if int(white_row[y0:y1].sum()) < 4:
+        if int(white_row[y0:y1].sum()) < max(3, int(round(4 * dpi_scale))):
             continue
         if float(((patch >= 145) & (patch < 228)).mean()) > 0.14:
             continue
         dark = patch < 145
         left_d = dark[:, :rel]
         right_d = dark[:, rel + 1 :]
-        if left_d.shape[1] < 8 or right_d.shape[1] < 8:
+        if left_d.shape[1] < min_flank or right_d.shape[1] < min_flank:
             continue
-        for ly0, ly1 in _find_runs(~white_row[y0:y1], 7):
-            if ly1 - ly0 > 44:
+        for ly0, ly1 in find_runs(~white_row[y0:y1], min_lh):
+            if ly1 - ly0 > max_lh:
                 continue
             lb = left_d[ly0:ly1, :]
             rb = right_d[ly0:ly1, :]
@@ -437,14 +434,12 @@ def subsplit_wide_panoramic_region(
     target_h: int,
 ) -> list[PanelRegion]:
     """Sub-split a genuine ultra-wide panoramic panel (`2.2 <= w/h <= 5.0`) into 2 zoomed RTL/LTR halves."""
-    from komapress.panels import WHITE_GUTTER_THR, PanelRegion
-
-    if region.polygon is not None:
+    if region.polygon is not None or region.mask is not None:
         return [region]
     H, W = g.shape
     x0, y0, x1, y1 = region.box
     bw, bh = x1 - x0, y1 - y0
-    if bw < 320 or bh < max(160, int(round(0.14 * H))):
+    if bw < max(160, int(round(0.28 * W))) or bh < max(72, int(round(0.14 * H))):
         return [region]
     aspect = bw / float(bh)
     if not (2.2 <= aspect <= 5.0) or bw < 0.78 * W:
@@ -454,15 +449,20 @@ def subsplit_wide_panoramic_region(
 
     sub = g[y0:y1, x0:x1]
     mid, clean = _find_best_vertical_seam(sub, bw / 2.0, int(bw * 0.40), int(bw * 0.60))
-    lo_s, hi_s = max(32, int(bw * 0.30)), min(bw - 32, int(bw * 0.70))
+    pad_clear = _bubble_flank_half(bw) + 4
+    lo_s, hi_s = max(pad_clear + 4, int(bw * 0.30)), min(bw - pad_clear - 4, int(bw * 0.70))
+    if hi_s <= lo_s:
+        return [region]
     mid, shifted, mid_clear = _shift_seam_off_bubble(sub, mid, lo_s, hi_s)
     if not mid_clear:
         return [region]
 
     hit_cache: dict[int, bool] = {}
+    q3, q2 = (3 * pad_clear) // 4, pad_clear // 2
+    offsets = (-pad_clear, -q3, -q2, -4, 0, 4, q2, q3, pad_clear)
 
     def _hit_any_bubble(px: int) -> bool:
-        if px < 8 or px >= bw - 8:
+        if px < 6 or px >= bw - 6:
             return False
         res = hit_cache.get(px)
         if res is None:
@@ -471,11 +471,10 @@ def subsplit_wide_panoramic_region(
         return res
 
     def _seam_fully_clear(px: int) -> bool:
-        if px - 28 < 0 or px + 28 >= bw:
+        if px - pad_clear < 0 or px + pad_clear >= bw:
             return False
-        for k in (-28, -20, -12, -4, 0, 4, 12, 20, 28):
-            if _hit_any_bubble(px + k):
-                return False
+        if any(_hit_any_bubble(px + k) for k in offsets):
+            return False
         _, _, ml_clear = _shift_seam_off_bubble(sub, px, px, px)
         return ml_clear
 
@@ -499,7 +498,8 @@ def subsplit_wide_panoramic_region(
     ov = 0 if (shifted or (clean and mid_clear)) else int(round(bw * 0.015))
     lx0, lx1 = x0, min(x1, x0 + mid + ov)
     rx0, rx1 = max(x0, x0 + mid - ov), x1
-    if (lx1 - lx0) < 120 or (rx1 - rx0) < 120:
+    min_sub_w = max(48, int(round(0.10 * W)))
+    if (lx1 - lx0) < min_sub_w or (rx1 - rx0) < min_sub_w:
         return [region]
 
     left_sub = g[y0:y1, lx0:lx1]

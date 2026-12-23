@@ -55,7 +55,7 @@ export function decodePageBlobToGray(blob) {
   } else {
     const colBytes = (h + 7) >> 3;
     const planeSize = w * colBytes;
-    const lut = [255, 170, 85, 0]; // (b1<<1)|b2: 00->white, 01->light, 10->dark, 11->black
+    const lut = [255, 85, 170, 0]; // CrossPoint XTH: (b1<<1)|b2: 00->255, 01->85 (dark), 10->170 (light), 11->0
     for (let x = 0; x < w; x++) {
       const colOff = (w - 1 - x) * colBytes;
       for (let y = 0; y < h; y++) {
@@ -142,7 +142,7 @@ export function buildXtcVolume({ title, author, publisher, language, chapters, c
     : allBlobs;
 
   const isXth = config.bitDepth === 2;
-  const thumb = config.embedThumbnail ? buildCoverThumbnailXtg(finalBlobs[0], landRot) : null;
+  const thumb = config.embedThumbnail ? buildCoverThumbnailXtg(allBlobs[0], landRot) : null;
 
   const metaOffset = XTC_HEADER_SIZE;
   const chapterOffset = metaOffset + XTC_METADATA_SIZE;

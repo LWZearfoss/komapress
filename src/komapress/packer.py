@@ -7,7 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 from PIL import Image, ImageDraw
 
-from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH
+from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, WEBTOON_ASPECT_RATIO
 from komapress.image_ops import trim_margins
 
 
@@ -140,10 +140,10 @@ def pack_upright_dp(
     if n <= 1:
         return [([[0, 0, W, H]], [base_scale], "whole")]
 
-    # Full-width tall Suri strips (H > 2.15*W, full-width AND screen-tall bands) render 1 per screen;
+    # Full-width tall Suri strips (H > 2.65*W, full-width AND screen-tall bands) render 1 per screen;
     # short multi-panel webtoon strips (e.g. 700x250) fall through to Global DP so 2-3 stack cleanly!
     if (
-        H > W * 2.15
+        H > W * WEBTOON_ASPECT_RATIO
         and all((b[2] - b[0]) >= 0.92 * W for b in boxes)
         and all((b[3] - b[1]) >= 0.85 * W for b in boxes)
     ):
@@ -157,6 +157,10 @@ def pack_upright_dp(
     solo_scales = [
         min(target_w / float(b[2] - b[0]), target_h / float(b[3] - b[1]), max_z)
         for b in boxes
+    ]
+    solo_fills = [
+        ((b[2] - b[0]) * sc * (b[3] - b[1]) * sc) / float(target_w * target_h)
+        for b, sc in zip(boxes, solo_scales, strict=True)
     ]
     if max(solo_scales) <= base_scale * 1.12:
         return [([[0, 0, W, H]], [base_scale], "whole")]
@@ -174,10 +178,7 @@ def pack_upright_dp(
             k = j - i
             cands: list[tuple[str, list[float], float]] = []
             if k == 1:
-                b = grp[0]
-                sc = solo_scales[i]
-                fill = ((b[2] - b[0]) * sc * (b[3] - b[1]) * sc) / float(target_w * target_h)
-                cands.append(("solo", [sc], fill))
+                cands.append(("solo", [solo_scales[i]], solo_fills[i]))
             else:
                 res_v = _solve_vstack_scales(grp, max_z, target_w=target_w, target_h=target_h, gap=gap)
                 if res_v is not None:
@@ -190,10 +191,19 @@ def pack_upright_dp(
             for layout, scs, fill in cands:
                 if any(sc < base_scale * 0.99 for sc in scs):
                     continue
-                if any(sc < min_solo_ratio * solo_scales[i + m] for m, sc in enumerate(scs)):
+                # Relax solo-scale floor ONLY for ultra-low-fill solo slivers (fill < 0.25) stacked
+                # vertically with a neighbor so thin empty strips never waste an entire 80%-blank page!
+                grp_fills = solo_fills[i:j]
+                sliver_ok = layout == "vstack" and k == 2 and min(grp_fills) < 0.25 and max(grp_fills) >= 0.35
+                if any(
+                    sc < min_solo_ratio * solo_scales[i + m] and not (sliver_ok and grp_fills[m] < 0.25)
+                    for m, sc in enumerate(scs)
+                ):
                     continue
                 if any(
-                    solo_scales[i + m] >= base_scale * target_zoom and sc < base_scale * 1.40
+                    solo_scales[i + m] >= base_scale * target_zoom
+                    and sc < base_scale * 1.40
+                    and not (sliver_ok and grp_fills[m] < 0.25)
                     for m, sc in enumerate(scs)
                 ):
                     continue
@@ -256,8 +266,9 @@ def compose_screen(
     gap: int = 12,
     bg: int = 255,
     polygons: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+    masks: Sequence[np.ndarray | None] | None = None,
 ) -> Image.Image:
-    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon masking."""
+    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon or pixel masking."""
     canvas = Image.new("L", (target_w, target_h), bg)
     dims: list[tuple[Image.Image, int, int]] = []
     for idx, (b, sc) in enumerate(zip(grp, scales, strict=True)):
@@ -269,6 +280,12 @@ def compose_screen(
             ImageDraw.Draw(mask).polygon(local_poly, fill=255)
             masked = Image.new("L", c.size, bg)
             masked.paste(c, (0, 0), mask)
+            c = masked
+        pix_mask = masks[idx] if (masks is not None and idx < len(masks)) else None
+        if pix_mask is not None and pix_mask.shape == (c.height, c.width):
+            m_u8 = np.where(pix_mask != 0, np.uint8(255), np.uint8(0))
+            masked = Image.new("L", c.size, bg)
+            masked.paste(c, (0, 0), Image.fromarray(m_u8, mode="L"))
             c = masked
         nw = max(1, min(target_w, int(round(c.width * sc))))
         nh = max(1, min(target_h, int(round(c.height * sc))))
@@ -363,7 +380,11 @@ def _find_best_horizontal_cut(arr: np.ndarray, target_frac: float, window: float
             i = j
         return best_y, True
 
-    grad = np.abs(np.diff(band.astype(np.float32), axis=1)).mean(axis=1) / 255.0
+    grad = (
+        np.abs(np.diff(band.astype(np.float32), axis=1)).mean(axis=1) / 255.0
+        if band.shape[1] >= 2
+        else np.zeros(band.shape[0], dtype=np.float32)
+    )
     dist_pen = np.abs(np.arange(len(uniform_ratio)) - target_idx) / max(1.0, len(uniform_ratio))
     scores = uniform_ratio - 0.6 * grad - 0.25 * dist_pen
     return y_lo + int(np.argmax(scores)), False

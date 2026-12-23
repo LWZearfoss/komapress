@@ -1,40 +1,122 @@
-/** Built-in e-ink device presets and default encoder configuration. */
+/** Built-in e-ink device presets, optimal per-device defaults, and encoder configuration. */
 
-export const DEVICE_PRESETS = [
-  { id: "eego-a4", name: "EEGO A4 / A4 Lite", width: 552, height: 768, ppi: 238, note: '3.98" CrossPoint' },
-  { id: "xteink-x4", name: "Xteink X4 / X4 Pro", width: 480, height: 800, ppi: 219, note: '4.3" CrossPoint' },
-  { id: "xteink-x3", name: "Xteink X3", width: 528, height: 792, ppi: 259, note: '3.7" CrossPoint' },
-  { id: "kindle-basic", name: "Kindle 6\" (300 PPI)", width: 1072, height: 1448, ppi: 300, note: '6" Carta' },
-  { id: "kobo-clara", name: "Kobo Clara (300 PPI)", width: 1072, height: 1448, ppi: 300, note: '6" Carta HD' },
-  { id: "custom", name: "Custom Dimensions", width: 552, height: 768, ppi: 238, note: "Manual W × H" },
-];
+export const WEBTOON_ASPECT_RATIO = 2.65;
 
-export const DEFAULT_CONFIG = {
-  device: "eego-a4",
-  width: 552,
-  height: 768,
-  format: "xtc", // "xtc" | "xtch" | "cbz" | "epub"
-  bitDepth: 1, // 1 (XTG) | 2 (XTH)
-  layoutMode: "smart_panels", // "smart_panels" | "whole" | "landscape_halves"
-  landscapeRotation: "cw", // "cw" | "ccw"
-  ditherMode: "hybrid_ostro", // "hybrid_ostro" | "hybrid" | "ostromoukhov" | "floyd" | "atkinson"
-  rtl: true,
+const CROSSPOINT_DEFAULTS = Object.freeze({
+  format: "xtc",
+  bitDepth: 1,
+  ditherMode: "hybrid_ostro",
+  layoutMode: "smart_panels",
+  landscapeRotation: "cw",
   splitSpreads: true,
   prunePageNumbers: true,
   diagonalPanels: true,
   splitWidePanels: false,
-  skipBlankPages: false,
-  progressBar: false,
+  skipBlankPages: true,
+  progressBar: true,
   progressBarHeight: 4,
-  pageNumbers: false,
+  pageNumbers: true,
   embedThumbnail: false,
   gamma: 1.06,
   ditherStrength: 0.94,
   ditherThreshold: 128.0,
   panelGap: 6,
-  marginPad: 6,
+  marginPad: 2,
   targetZoom: 1.45,
   maxZoom: 2.45,
+});
+
+const LARGE_EINK_DEFAULTS = Object.freeze({
+  bitDepth: 1,
+  ditherMode: "hybrid_ostro",
+  layoutMode: "smart_panels",
+  landscapeRotation: "cw",
+  splitSpreads: true,
+  prunePageNumbers: true,
+  diagonalPanels: true,
+  splitWidePanels: false,
+  skipBlankPages: true,
+  progressBar: false,
+  progressBarHeight: 4,
+  pageNumbers: false,
+  embedThumbnail: false,
+  gamma: 1.04,
+  ditherStrength: 0.94,
+  ditherThreshold: 128.0,
+  panelGap: 10,
+  marginPad: 2,
+  targetZoom: 1.35,
+  maxZoom: 2.25,
+});
+
+export const DEVICE_PRESETS = [
+  {
+    id: "eego-a4",
+    name: "EEGO A4 / A4 Lite",
+    width: 552,
+    height: 768,
+    ppi: 238,
+    note: '3.98" CrossPoint',
+    defaults: { ...CROSSPOINT_DEFAULTS, width: 552, height: 768 },
+  },
+  {
+    id: "xteink-x4",
+    name: "Xteink X4 / X4 Pro",
+    width: 480,
+    height: 800,
+    ppi: 219,
+    note: '4.3" CrossPoint',
+    defaults: { ...CROSSPOINT_DEFAULTS, width: 480, height: 800 },
+  },
+  {
+    id: "xteink-x3",
+    name: "Xteink X3",
+    width: 528,
+    height: 792,
+    ppi: 259,
+    note: '3.7" CrossPoint',
+    defaults: { ...CROSSPOINT_DEFAULTS, width: 528, height: 792 },
+  },
+  {
+    id: "kindle-basic",
+    name: 'Kindle 6"',
+    width: 1072,
+    height: 1448,
+    ppi: 300,
+    note: '6" Carta · Native Chrome',
+    defaults: { ...LARGE_EINK_DEFAULTS, width: 1072, height: 1448, format: "epub" },
+  },
+  {
+    id: "kobo-clara",
+    name: "Kobo Clara",
+    width: 1072,
+    height: 1448,
+    ppi: 300,
+    note: '6" Carta HD · Native Chrome',
+    defaults: { ...LARGE_EINK_DEFAULTS, width: 1072, height: 1448, format: "cbz" },
+  },
+  {
+    id: "custom",
+    name: "Custom Size…",
+    width: 552,
+    height: 768,
+    ppi: null,
+    note: "Manual W × H",
+    defaults: null,
+  },
+];
+
+export const FORMAT_LABELS = Object.freeze({
+  xtc: "1-bit XTC",
+  xtch: "2-bit XTCH",
+  epub: "EPUB 3.0",
+  cbz: "Grayscale CBZ",
+});
+
+export const DEFAULT_CONFIG = {
+  device: "eego-a4",
+  ...DEVICE_PRESETS[0].defaults,
+  rtl: true,
   title: "",
   author: "",
   publisher: "",
@@ -43,4 +125,10 @@ export const DEFAULT_CONFIG = {
 
 export function getPreset(id) {
   return DEVICE_PRESETS.find((p) => p.id === id) || DEVICE_PRESETS[0];
+}
+
+/** Return optimal defaults for a named device preset (or null for custom). */
+export function getPresetDefaults(id) {
+  const preset = getPreset(id);
+  return preset.defaults ? { ...preset.defaults } : null;
 }
