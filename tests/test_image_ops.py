@@ -5,16 +5,18 @@ from __future__ import annotations
 import io
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from komapress.config import EncoderConfig
 from komapress.dither import render_canvas_to_page
 from komapress.image_ops import (
     decode_gray_image,
     estimate_skew_angle,
+    is_blank_page,
     is_valid_archive_image,
     natural_sort_key,
     normalize_levels,
+    prune_page_numbers,
     split_spread_smart,
     trim_margins,
 )
@@ -308,3 +310,122 @@ def test_archive_hygiene_and_natural_sort():
 
     names = ["ch10.cbz", "ch2.cbz", "ch1.cbz", "ch20.cbz"]
     assert sorted(names, key=natural_sort_key) == ["ch1.cbz", "ch2.cbz", "ch10.cbz", "ch20.cbz"]
+
+
+def _draw_two_digit_folio(dr: ImageDraw.ImageDraw, x: int, y: int, fill: int = 15) -> None:
+    """Draw a compact realistic two-digit print folio ('12', ~20x16 px) at (x, y)."""
+    dr.rectangle([x + 2, y, x + 4, y + 15], fill=fill)
+    dr.rectangle([x, y + 14, x + 6, y + 15], fill=fill)
+    dr.rectangle([x + 11, y, x + 19, y + 2], fill=fill)
+    dr.rectangle([x + 17, y, x + 19, y + 8], fill=fill)
+    dr.rectangle([x + 11, y + 7, x + 19, y + 9], fill=fill)
+    dr.rectangle([x + 11, y + 8, x + 13, y + 15], fill=fill)
+    dr.rectangle([x + 11, y + 13, x + 19, y + 15], fill=fill)
+
+
+def test_prune_page_numbers_white_dark_and_scanner_edge_immunity():
+    """Folio below closed horizontal panel border is cleanly erased even with a 1px dark scanner spine edge."""
+    W, H = 900, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([50, 60, W - 50, 640], fill=170, outline=10, width=5)
+    dr.rectangle([50, 670, W - 50, 1260], fill=150, outline=10, width=5)
+    _draw_two_digit_folio(dr, W - 95, 1300, fill=10)
+    dr.line([(W - 1, 0), (W - 1, H - 1)], fill=20, width=1)
+
+    pruned = prune_page_numbers(im)
+    p_arr = np.asarray(pruned, dtype=np.uint8)
+    assert (p_arr[1298:1318, W - 98 : W - 72] == 255).all()
+    assert np.array_equal(np.asarray(im, dtype=np.uint8)[60:1262, 50 : W - 50], p_arr[60:1262, 50 : W - 50])
+
+    im_clean = im.copy()
+    ImageDraw.Draw(im_clean).line([(W - 1, 0), (W - 1, H - 1)], fill=255, width=1)
+    assert trim_margins(prune_page_numbers(im_clean)).height < trim_margins(im_clean).height - 25
+
+    im_dark = Image.new("L", (W, H), 0)
+    dr_d = ImageDraw.Draw(im_dark)
+    dr_d.rectangle([50, 60, W - 50, 1260], fill=210, outline=245, width=5)
+    _draw_two_digit_folio(dr_d, 70, 1300, fill=245)
+    pruned_d = prune_page_numbers(im_dark)
+    assert (np.asarray(pruned_d, dtype=np.uint8)[1298:1318, 68:95] == 0).all()
+
+
+def test_prune_page_numbers_edge_touching_vintage_and_dust():
+    """Edge-touching folios leave zero stubs, yellowed paper fills seamlessly, and stray dust does not block pruning."""
+    W, H = 900, 1400
+    for fh in (16, 10):
+        im_edge = Image.new("L", (W, H), 255)
+        dre = ImageDraw.Draw(im_edge)
+        dre.rectangle([50, 60, W - 50, H - 55], fill=160, outline=10, width=5)
+        dre.rectangle([W - 95, H - fh, W - 92, H - 1], fill=15)
+        dre.rectangle([W - 88, H - fh, W - 82, H - 1], fill=15)
+        pr = prune_page_numbers(im_edge)
+        assert (np.asarray(pr)[H - fh :, W - 98 : W - 78] == 255).all(), f"Stub left for edge folio fh={fh}"
+
+    im_yel = Image.new("L", (W, H), 195)
+    dry = ImageDraw.Draw(im_yel)
+    dry.rectangle([50, 60, W - 50, 1260], fill=130, outline=20, width=5)
+    _draw_two_digit_folio(dry, W - 95, 1300, fill=20)
+    pr_yel = np.asarray(prune_page_numbers(im_yel))
+    assert (pr_yel[1298:1318, W - 98 : W - 72] == 195).all()
+
+    im_dust = Image.new("L", (W, H), 255)
+    drd = ImageDraw.Draw(im_dust)
+    drd.rectangle([50, 60, W - 50, 1260], fill=160, outline=10, width=5)
+    _draw_two_digit_folio(drd, W - 95, 1300, fill=10)
+    drd.point((W - 85, 1345), fill=10)
+    pr_dust = np.asarray(prune_page_numbers(im_dust))
+    assert (pr_dust[1298:1318, W - 98 : W - 72] == 255).all()
+
+
+def test_prune_page_numbers_negative_controls_untouched():
+    """Spaced cover credits, borderless art, and top headers MUST NEVER be erased by folio pruning."""
+    W, H = 900, 1400
+    im_cov = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im_cov)
+    dr.ellipse([180, 120, 720, 1180], fill=130, outline=20, width=4)
+    dr.rectangle([740, 1290, 746, 1308], fill=15)
+    dr.rectangle([768, 1290, 774, 1308], fill=15)
+    dr.rectangle([796, 1290, 802, 1308], fill=15)
+    assert np.array_equal(np.asarray(im_cov), np.asarray(prune_page_numbers(im_cov)))
+
+    im_spaced = Image.new("L", (W, H), 255)
+    dr2 = ImageDraw.Draw(im_spaced)
+    dr2.rectangle([50, 60, W - 50, 1240], fill=160, outline=10, width=5)
+    dr2.rectangle([730, 1290, 735, 1305], fill=15)
+    dr2.rectangle([752, 1290, 757, 1305], fill=15)
+    assert np.array_equal(np.asarray(im_spaced), np.asarray(prune_page_numbers(im_spaced)))
+
+    im_top = Image.new("L", (W, H), 255)
+    dr3 = ImageDraw.Draw(im_top)
+    dr3.rectangle([50, 140, W - 50, 1340], fill=160, outline=10, width=5)
+    _draw_two_digit_folio(dr3, 80, 80, fill=10)
+    assert np.array_equal(np.asarray(im_top), np.asarray(prune_page_numbers(im_top)))
+
+
+def test_blank_page_detection_minimalist_and_skip_flag():
+    """Pure white/black/faint-grain pages are flagged blank; sparse & high-res minimalist pages are preserved."""
+    white = Image.new("L", (400, 600), 254)
+    black = Image.new("L", (400, 600), 3)
+    rng = np.random.default_rng(7)
+    grain = Image.fromarray(np.clip(251 + rng.integers(-2, 3, size=(600, 400)), 0, 255).astype(np.uint8), "L")
+    assert is_blank_page(white)
+    assert is_blank_page(black)
+    assert is_blank_page(grain)
+
+    title = Image.new("L", (400, 600), 255)
+    dr = ImageDraw.Draw(title)
+    for x in range(120, 280, 12):
+        dr.rectangle([x, 280, x + 5, 315], fill=10)
+    assert not is_blank_page(title)
+
+    hi = Image.new("L", (1400, 2000), 255)
+    ImageDraw.Draw(hi).rectangle([660, 980, 686, 1000], fill=10)
+    assert float(np.asarray(hi).std()) < 4.0
+    assert not is_blank_page(hi)
+
+    cfg_skip = EncoderConfig(skip_blank_pages=True)
+    cfg_keep = EncoderConfig(skip_blank_pages=False)
+    assert encode_image_to_canvases(image_to_bytes(white, "PNG"), cfg_skip) == []
+    assert len(encode_image_to_canvases(image_to_bytes(white, "PNG"), cfg_keep)) == 1
+    assert len(encode_image_to_canvases(image_to_bytes(title, "PNG"), cfg_skip)) == 1

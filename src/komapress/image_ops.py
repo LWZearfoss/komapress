@@ -419,3 +419,207 @@ def estimate_skew_angle(gray: Image.Image) -> float:
     if refined_score < base_score + 10 or refined_score < int(round(2.2 * max(4, base_score))):
         return 0.0
     return refined_ang
+
+
+def is_blank_page(gray: Image.Image) -> bool:
+    """Return True ONLY when a page is effectively pure uniform blank white or black (scanner separator).
+
+    Requires >= 99.6% uniform pixels, standard deviation < 4.0, AND fewer than 64 high-contrast
+    ink pixels so high-resolution minimalist title/divider pages (e.g. a small 'FIN' on a
+    1400x2000 white canvas) are never falsely discarded.
+    """
+    arr = np.asarray(gray, dtype=np.uint8)
+    if arr.size == 0:
+        return True
+    if float(arr.std()) >= 4.0:
+        return False
+    if float((arr >= 242).mean()) >= 0.996:
+        return int((arr < 190).sum()) < 64
+    if float((arr <= 14).mean()) >= 0.996:
+        return int((arr > 65).sum()) < 64
+    return False
+
+
+def _has_continuous_h_border(ink_strip: np.ndarray, min_run: int) -> bool:
+    """Return True if any row in `ink_strip` contains a contiguous dark/ink run >= `min_run` pixels."""
+    if ink_strip.size == 0 or ink_strip.shape[1] < min_run:
+        return False
+    for r in range(ink_strip.shape[0]):
+        row = ink_strip[r]
+        if int(row.sum()) < min_run:
+            continue
+        # Allow tiny 1-2px halftone/scan gaps inside a printed panel frame line
+        padded = np.concatenate(([False], row, [False]))
+        starts = np.flatnonzero(padded[1:] & ~padded[:-1])
+        ends = np.flatnonzero(~padded[1:] & padded[:-1])
+        if len(starts) == 0:
+            continue
+        cur_s, cur_e = int(starts[0]), int(ends[0])
+        best = cur_e - cur_s
+        for s, e in zip(starts[1:], ends[1:], strict=True):
+            si, ei = int(s), int(e)
+            if si - cur_e <= 2:
+                cur_e = ei
+            else:
+                if cur_e - cur_s > best:
+                    best = cur_e - cur_s
+                cur_s, cur_e = si, ei
+        if cur_e - cur_s > best:
+            best = cur_e - cur_s
+        if best >= min_run:
+            return True
+    return False
+
+
+def prune_page_numbers(gray: Image.Image) -> Image.Image:
+    """Cleanly erase floating print folio / page numbers in the outer bottom margin before cropping.
+
+    Only removes tiny isolated compact blobs (`7 <= h <= 2.8% H`, `4 <= w <= 7.5% W`, surrounded on
+    all sides by a pure-background moat) that sit strictly OUTSIDE a continuous straight horizontal
+    panel border in the bottom margin. Handles pure white, yellowed vintage paper (`b_med >= 165`),
+    solid black margins (`b_med < 40`), 1-4px scanner edge lines, and stray 1px dust specks while
+    preserving speech bubbles, spaced cover credits, top headers, and bleeding artwork.
+    """
+    W, H = gray.size
+    if W < 300 or H < 400 or H > W * 2.5:
+        return gray
+
+    arr = np.asarray(gray, dtype=np.uint8)
+    border = np.concatenate([arr[:4, :].ravel(), arr[-4:, :].ravel(), arr[:, :4].ravel(), arr[:, -4:].ravel()])
+    b_med = float(np.median(border))
+    if b_med < 40.0:
+        bg_fill = int(max(0, min(20, round(b_med))))
+        ink = arr > max(55, int(round(b_med)) + 45)
+    elif b_med >= 165.0:
+        bg_fill = int(max(165, min(255, round(b_med))))
+        ink_thr = min(200, max(110, int(round(b_med)) - 22))
+        ink = arr < ink_thr
+    else:
+        return gray
+
+    # Surgically ignore ONLY continuous 1-4px scanner edge/spine lines (>= 45% edge occupancy) so
+    # they cannot hide a corner folio, while preserving real folios that touch the extreme image border!
+    scan_ink = ink.copy()
+    edge_px = 4
+    for r in (*range(edge_px), *range(H - edge_px, H)):
+        if float(ink[r, :].mean()) >= 0.45:
+            scan_ink[r, :] = False
+    for c in (*range(edge_px), *range(W - edge_px, W)):
+        if float(ink[:, c].mean()) >= 0.45:
+            scan_ink[:, c] = False
+
+    ys_all = np.flatnonzero(scan_ink.any(axis=1))
+    xs_all = np.flatnonzero(scan_ink.any(axis=0))
+    if ys_all.size == 0 or xs_all.size == 0:
+        return gray
+    cy0, cy1 = int(ys_all[0]), int(ys_all[-1]) + 1
+    cx0, cx1 = int(xs_all[0]), int(xs_all[-1]) + 1
+    cw, ch = cx1 - cx0, cy1 - cy0
+    if cw < 200 or ch < 300:
+        return gray
+    if float(scan_ink[cy0:cy1, cx0:cx1].mean()) < 0.04:
+        return gray
+
+    moat_h = max(8, int(round(0.006 * ch)))
+    side_pad = max(12, int(round(0.014 * cw)))
+    max_fh = max(38, int(round(0.028 * ch)))
+    max_fw = max(88, int(round(0.075 * cw)))
+    min_border_run = max(100, int(round(0.20 * cw)))
+    border_search = max(52, int(round(0.045 * ch)))
+
+    x_zones = [
+        (cx0, min(cx1, cx0 + int(round(0.22 * cw)))),
+        (max(cx0, cx1 - int(round(0.22 * cw))), cx1),
+        (cx0 + int(round(0.39 * cw)), cx0 + int(round(0.61 * cw))),
+    ]
+
+    erase_boxes: list[tuple[int, int, int, int]] = []
+    # Tankobon/comic print folios live strictly in the outer bottom margin directly below a closed
+    # horizontal panel border (requiring a genuine panel border avoids cover/title credits & top art!).
+    zone_h = max(56, int(round(0.068 * ch)))
+    zy0 = max(cy0, cy1 - zone_h)
+    zy1 = cy1
+    if zy1 - zy0 > moat_h + 6:
+        for zx0, zx1 in x_zones:
+            if zx1 - zx0 < 24:
+                continue
+            sub = scan_ink[zy0:zy1, zx0:zx1]
+            row_has = sub.any(axis=1)
+            if not row_has.any():
+                continue
+
+            # Walk upward from outermost bottom ink, skipping isolated 1-3px dust specks (< 16 ink px)
+            # so a single scanner speck below a folio cannot blind folio detection in this corner.
+            search_end = int(row_has.size)
+            fy0 = fy1 = -1
+            for _ in range(4):
+                nz_rows = np.flatnonzero(row_has[:search_end])
+                if nz_rows.size == 0:
+                    break
+                r_end = int(nz_rows[-1])
+                r_start = r_end
+                while r_start > 0 and row_has[r_start - 1]:
+                    r_start -= 1
+                cand_h = r_end - r_start + 1
+                if cand_h < 7 and int(sub[r_start : r_end + 1, :].sum()) < 16:
+                    search_end = r_start
+                    continue
+                fy0, fy1 = zy0 + r_start, zy0 + r_end + 1
+                break
+
+            if fy0 < 0:
+                continue
+
+            fh = fy1 - fy0
+            if not (7 <= fh <= max_fh):
+                continue
+
+            # Tight horizontal bounds inside the zone
+            col_has = scan_ink[fy0:fy1, zx0:zx1].any(axis=0)
+            cxs = np.flatnonzero(col_has)
+            if cxs.size == 0:
+                continue
+            fx0, fx1 = zx0 + int(cxs[0]), zx0 + int(cxs[-1]) + 1
+            fw = fx1 - fx0
+            if not (4 <= fw <= max_fw) or fw > 3.8 * fh:
+                continue
+
+            # Reject widely spaced cover/credit lettering (e.g. "I   S   H"): digits have compact kerning!
+            inner_gaps = np.diff(cxs) - 1
+            if inner_gaps.size > 0 and int(inner_gaps.max()) > max(8, int(round(0.45 * fh))):
+                continue
+
+            # Horizontal moat: pure background on BOTH left & right of folio (never part of a word or border!)
+            vy0, vy1 = max(0, fy0 - 3), min(H, fy1 + 3)
+            lx0 = max(0, fx0 - side_pad)
+            rx1 = min(W, fx1 + side_pad)
+            if fx0 > lx0 and scan_ink[vy0:vy1, lx0:fx0].any():
+                continue
+            if rx1 > fx1 and scan_ink[vy0:vy1, fx1:rx1].any():
+                continue
+
+            # Outermost check (allowing <16px dust specks below) + inward pure-background moat
+            if fy1 < H and int(scan_ink[fy1:H, lx0:rx1].sum()) >= 16:
+                continue
+            if fy0 < moat_h or scan_ink[fy0 - moat_h : fy0, lx0:rx1].any():
+                continue
+
+            # Typography ink density check (reject faint noise or solid filled blocks)
+            dens = float(scan_ink[fy0:fy1, fx0:fx1].mean())
+            if not (0.08 <= dens <= 0.88):
+                continue
+
+            # Strictly outside-panel-frame verification: MUST have a straight continuous horizontal
+            # panel border directly across the moat above the folio!
+            bx0 = max(cx0, fx0 - int(round(0.32 * cw)))
+            bx1 = min(cx1, fx1 + int(round(0.32 * cw)))
+            border_band = scan_ink[max(cy0, fy0 - border_search) : max(cy0, fy0 - moat_h + 1), bx0:bx1]
+            if _has_continuous_h_border(border_band, min_border_run):
+                erase_boxes.append((max(0, fx0 - 2), max(0, fy0 - 2), min(W, fx1 + 2), min(H, fy1 + 2)))
+
+    if not erase_boxes:
+        return gray
+    out = arr.copy()
+    for ex0, ey0, ex1, ey1 in erase_boxes:
+        out[ey0:ey1, ex0:ex1] = bg_fill
+    return Image.fromarray(out, mode="L")

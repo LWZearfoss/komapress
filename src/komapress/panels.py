@@ -14,13 +14,24 @@ Supports:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 from PIL import Image
 
+from komapress._diagonal import split_diagonal_region, subsplit_wide_panoramic_region
 from komapress._native import box_project_u8, cc_find_bboxes_subbox_ds
 from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH
 
 WHITE_GUTTER_THR = 205
+
+
+@dataclass(frozen=True, slots=True)
+class PanelRegion:
+    """Detected panel bounding box plus optional polygon clip mask (for slanted/diagonal gutters)."""
+
+    box: tuple[int, int, int, int]
+    polygon: tuple[tuple[int, int], ...] | None = None
 
 
 def infer_canvas_bg(g: np.ndarray) -> int:
@@ -944,3 +955,47 @@ def detect_panels(
 
     # Full-bleed fallback with automatic dark/bright background inference
     return [[0, 0, W, H]], infer_canvas_bg(g)
+
+
+def detect_panel_regions(
+    gray: Image.Image,
+    rtl: bool = True,
+    target_w: int = DEFAULT_WIDTH,
+    target_h: int = DEFAULT_HEIGHT,
+    *,
+    diagonal_panels: bool = True,
+    split_wide_panels: bool = False,
+) -> tuple[list[PanelRegion], int]:
+    """Detect ordered manga/comic panels with optional diagonal polygon masks & wide-panel sub-splits."""
+    boxes, bg_val = detect_panels(gray, rtl=rtl, target_w=target_w, target_h=target_h)
+    g = np.asarray(gray, dtype=np.uint8)
+    H, W = g.shape
+    page_area = W * H
+
+    regions: list[PanelRegion] = []
+    for b in boxes:
+        bt = (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+        if diagonal_panels and W >= 220 and H >= 220 and H <= W * 2.15:
+            bw, bh = bt[2] - bt[0], bt[3] - bt[1]
+            if (bw * bh) / float(max(1, page_area)) >= 0.34:
+                init_poly: list[tuple[float, float]] = [
+                    (float(bt[0]), float(bt[1])),
+                    (float(bt[2]), float(bt[1])),
+                    (float(bt[2]), float(bt[3])),
+                    (float(bt[0]), float(bt[3])),
+                ]
+                regions.extend(split_diagonal_region(g, bt, init_poly, bg_val, page_area, rtl=rtl))
+                continue
+        regions.append(PanelRegion(box=bt))
+
+    if split_wide_panels and W >= 240 and H >= 120:
+        expanded: list[PanelRegion] = []
+        for reg in regions:
+            expanded.extend(
+                subsplit_wide_panoramic_region(
+                    g, reg, bg_val=bg_val, rtl=rtl, target_w=target_w, target_h=target_h
+                )
+            )
+        regions = expanded
+
+    return regions, bg_val

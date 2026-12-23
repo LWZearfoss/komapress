@@ -27,6 +27,7 @@ venv/
 *.xtgc
 *.xthc
 *.png
+!docs/showcase.png
 *.jpg
 *.jpeg
 *.webp

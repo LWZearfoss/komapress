@@ -1,4 +1,4 @@
-"""Tests for C11 native kernel safety, bit-exact 6-function C vs pure-NumPy parity, and dithering."""
+"""Tests for C11 native kernel safety, bit-exact 8-function C vs pure-NumPy parity, and dithering."""
 
 from __future__ import annotations
 
@@ -44,8 +44,14 @@ def test_c_safety_overflow_and_null_guards():
     assert lib.atkinson_serp_to_xtg(null_u8, dp, 4, 4, 0.85, 128.0) == -1
     assert lib.atkinson_serp_to_xtg(dp, dp, 40000, 40000, 0.85, 128.0) == -1
 
+    assert lib.ostromoukhov_serp_to_xtg(null_u8, dp, 4, 4, 0.94, 128.0) == -1
+    assert lib.ostromoukhov_serp_to_xtg(dp, dp, 40000, 40000, 0.94, 128.0) == -1
+
     assert lib.hybrid_bubble_clean_to_xtg(dp, dp, dp, 100000, 100000, 0.94, 128.0) == -1
     assert lib.hybrid_bubble_clean_to_xtg(dp, dp, dp, 2147483647, 1, 0.94, 128.0) == -1
+
+    assert lib.hybrid_ostromoukhov_bubble_clean_to_xtg(null_u8, dp, dp, 4, 4, 0.94, 128.0) == -1
+    assert lib.hybrid_ostromoukhov_bubble_clean_to_xtg(dp, dp, dp, 40000, 1, 0.94, 128.0) == -1
 
     assert lib.floyd_serp_to_xth(null_u8, dp, 4, 4, 0.94) == -1
     assert lib.floyd_serp_to_xth(dp, dp, 40000, 1, 0.94) == -1
@@ -55,8 +61,8 @@ def test_c_safety_overflow_and_null_guards():
 
 
 @pytest.mark.parametrize("w,h", [(1, 1), (7, 5), (9, 7), (17, 19), (64, 48), (113, 71)])
-def test_c_vs_pure_numpy_bit_exact_parity_all_six_functions(w: int, h: int):
-    """All 6 C11 functions and pure-NumPy fallbacks MUST produce bit-identical outputs."""
+def test_c_vs_pure_numpy_bit_exact_parity_all_kernels(w: int, h: int):
+    """All C11 kernels and pure-NumPy fallbacks MUST produce bit-identical outputs."""
     _require_native_unless_disabled()
 
     rng = np.random.default_rng(w * 1000 + h)
@@ -72,8 +78,16 @@ def test_c_vs_pure_numpy_bit_exact_parity_all_six_functions(w: int, h: int):
     assert np.array_equal(nat.floyd_serp_to_xtg(gam, 0.94, 128.0), nat._floyd_serp_to_xtg_py(gam, 0.94, 128.0))
     assert np.array_equal(nat.atkinson_serp_to_xtg(gam, 0.85, 128.0), nat._atkinson_serp_to_xtg_py(gam, 0.85, 128.0))
     assert np.array_equal(
+        nat.ostromoukhov_serp_to_xtg(gam, 0.94, 128.0),
+        nat._ostromoukhov_serp_to_xtg_py(gam, 0.94, 128.0),
+    )
+    assert np.array_equal(
         nat.hybrid_bubble_clean_to_xtg(raw, gam, 0.94, 128.0),
         nat._hybrid_bubble_clean_to_xtg_py(raw, gam, 0.94, 128.0),
+    )
+    assert np.array_equal(
+        nat.hybrid_ostromoukhov_bubble_clean_to_xtg(raw, gam, 0.94, 128.0),
+        nat._hybrid_ostromoukhov_bubble_clean_to_xtg_py(raw, gam, 0.94, 128.0),
     )
     assert np.array_equal(nat.floyd_serp_to_xth(gam, 0.94), nat._floyd_serp_to_xth_py(gam, 0.94))
 
@@ -147,6 +161,18 @@ def test_c_non_div8_canaries():
             == 0
         )
         assert (out_xtg[rb * h :] == 0xAA).all()
+
+        out_ostro = np.full(rb * h + 16, 0xBB, dtype=np.uint8)
+        assert (
+            lib.hybrid_ostromoukhov_bubble_clean_to_xtg(
+                raw.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                gam.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                out_ostro.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+                w, h, 0.94, 128.0,
+            )
+            == 0
+        )
+        assert (out_ostro[rb * h :] == 0xBB).all()
 
         out_xth = np.full(w * cb * 2 + 16, 0xCC, dtype=np.uint8)
         assert (
@@ -239,3 +265,60 @@ def test_atkinson_distinct_from_floyd():
     )
     assert (fs == 0).sum() > 50
     assert (atk == 0).sum() == 0
+
+
+def test_ostromoukhov_and_hybrid_ostro_tonal_fidelity_and_bubble_clean():
+    """Canonical Ostromoukhov preserves accurate global tone & pale halftones while hybrid_ostro sharpens text."""
+    # 1. Verify all 128 canonical table rows sum strictly to their denominators (conservation of error)
+    for idx, (a, b, c, d) in enumerate(nat._OSTRO_COEFF):
+        assert a + b + c == d, f"Ostromoukhov table row {idx} does not sum to denominator!"
+
+    # 2. Smooth 0..255 horizontal ramp tone RMSE <= 4.0 and distinct from Floyd-Steinberg
+    w, h = 256, 128
+    ramp = np.tile(np.arange(256, dtype=np.uint8), (h, 1))
+    ramp_im = Image.fromarray(ramp, mode="L")
+    dec_o = decode_xtg_page(
+        render_canvas_to_page(ramp_im, EncoderConfig(width=w, height=h, dither_mode="ostromoukhov", gamma=1.0, dither_strength=1.0))
+    )
+    dec_fs = decode_xtg_page(
+        render_canvas_to_page(ramp_im, EncoderConfig(width=w, height=h, dither_mode="floyd", gamma=1.0, dither_strength=1.0))
+    )
+    assert not np.array_equal(dec_o, dec_fs)
+    # Global mean tone error must be < 1.5 gray levels out of 255!
+    assert abs(float(dec_o.mean()) - float(ramp.mean())) < 1.5
+
+    # 3. Pale halftone screens must remain completely untouched by hybrid_ostro bubble-clean
+    lut = gamma_lut(1.06)
+    raw_ht = np.full((128, 128), 250, dtype=np.uint8)
+    raw_ht[::3, ::3] = 165
+    gam_ht = np.ascontiguousarray(lut[raw_ht], dtype=np.uint8)
+    assert np.array_equal(
+        nat.ostromoukhov_serp_to_xtg(gam_ht, 0.94, 128.0),
+        nat.hybrid_ostromoukhov_bubble_clean_to_xtg(raw_ht, gam_ht, 0.94, 128.0),
+    )
+
+    # 4. hybrid_ostro MUST sharpen dark text inside white bubbles & white-on-black text
+    canvas = Image.new("L", (128, 128), 254)
+    dr = ImageDraw.Draw(canvas)
+    dr.rectangle([60, 40, 61, 56], fill=40)
+    dr.rectangle([60, 60, 61, 61], fill=55)
+    dr.rectangle([10, 80, 118, 118], fill=4)
+    dr.rectangle([60, 92, 61, 104], fill=215)
+    dec_ho = decode_xtg_page(render_canvas_to_page(canvas, EncoderConfig(width=128, height=128, dither_mode="hybrid_ostro")))
+    assert (dec_ho[40:57, 60:62] == 0).all()
+    assert (dec_ho[60:62, 60:62] == 0).all()
+    assert (dec_ho[92:105, 60:62] == 255).all()
+
+
+def test_native_shape_and_dimension_guards():
+    """Native dither wrappers reject mismatched shapes and non-2D inputs before ctypes dispatch."""
+    with pytest.raises(ValueError, match="shape"):
+        nat.hybrid_bubble_clean_to_xtg(
+            np.zeros((20, 20), dtype=np.uint8), np.zeros((10, 10), dtype=np.uint8), 0.94, 128.0
+        )
+    with pytest.raises(ValueError, match="shape"):
+        nat.hybrid_ostromoukhov_bubble_clean_to_xtg(
+            np.zeros((20, 20), dtype=np.uint8), np.zeros((10, 10), dtype=np.uint8), 0.94, 128.0
+        )
+    with pytest.raises(ValueError, match="2D"):
+        nat.ostromoukhov_serp_to_xtg(np.zeros((20,), dtype=np.uint8), 0.94, 128.0)

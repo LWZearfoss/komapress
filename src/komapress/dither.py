@@ -13,6 +13,8 @@ from komapress._native import (
     floyd_serp_to_xtg,
     floyd_serp_to_xth,
     hybrid_bubble_clean_to_xtg,
+    hybrid_ostromoukhov_bubble_clean_to_xtg,
+    ostromoukhov_serp_to_xtg,
 )
 from komapress.config import EncoderConfig
 
@@ -36,6 +38,12 @@ def render_canvas_to_xtg_bits(canvas: Image.Image, config: EncoderConfig) -> np.
 
     if config.dither_mode == "hybrid":
         return hybrid_bubble_clean_to_xtg(raw_arr, gam_arr, config.dither_strength, config.threshold)
+    if config.dither_mode == "hybrid_ostro":
+        return hybrid_ostromoukhov_bubble_clean_to_xtg(
+            raw_arr, gam_arr, config.dither_strength, config.threshold
+        )
+    if config.dither_mode == "ostromoukhov":
+        return ostromoukhov_serp_to_xtg(gam_arr, config.dither_strength, config.threshold)
     if config.dither_mode == "atkinson":
         return atkinson_serp_to_xtg(gam_arr, config.dither_strength, config.threshold)
     return floyd_serp_to_xtg(gam_arr, config.dither_strength, config.threshold)

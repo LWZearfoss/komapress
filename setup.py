@@ -40,7 +40,9 @@ class OptionalCBuildExt(build_ext):
 
 
 extra_compile_args = (
-    ["/O2", "/W4"] if sys.platform == "win32" else ["-O3", "-std=c11", "-Wall", "-Wextra", "-fPIC"]
+    ["/O2", "/W4"]
+    if sys.platform == "win32"
+    else ["-O3", "-std=c11", "-ffp-contract=off", "-Wall", "-Wextra", "-fPIC"]
 )
 
 ext_modules = [

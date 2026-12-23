@@ -29,8 +29,29 @@ int atkinson_serp_to_xtg(
     float thr
 );
 
+/* Canonical Ostromoukhov (SIGGRAPH 2001) variable-coefficient serpentine 1-bit dithering into XTG. */
+int ostromoukhov_serp_to_xtg(
+    const uint8_t *gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
 /* Hybrid 1-bit XTG renderer: Serpentine Floyd-Steinberg + dark-ink-gated speech-bubble clean + white-on-black text. */
 int hybrid_bubble_clean_to_xtg(
+    const uint8_t *raw_gray,
+    const uint8_t *gamma_gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+);
+
+/* Hybrid Ostromoukhov 1-bit XTG renderer: Ostromoukhov 2001 + dark-ink-gated speech-bubble clean. */
+int hybrid_ostromoukhov_bubble_clean_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *gamma_gray,
     uint8_t *out,

@@ -1,6 +1,6 @@
 CC ?= gcc
-CFLAGS := -O3 -std=c11 -Wall -Wextra -Werror -fPIC
-SAN_FLAGS := -O1 -g -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
+CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fPIC
+SAN_FLAGS := -O1 -g -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer
 LIB_OUT := src/komapress/_eink_fast.so
 
 .PHONY: all build test test-san test-fallback lint clean

@@ -1,5 +1,11 @@
 #include "eink_fast.h"
 
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#elif defined(_MSC_VER)
+#pragma fp_contract(off)
+#endif
+
 #include <limits.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -190,6 +196,137 @@ int atkinson_serp_to_xtg(
     return 0;
 }
 
+/*
+ * Canonical Ostromoukhov (SIGGRAPH 2001) variable-coefficient error-diffusion table
+ * (author's varcoeffED.c version 1: key levels 0..127, mirrored symmetrically for 128..255).
+ * Each row stores {d10, d_11, d01, sum} with d10 + d_11 + d01 == sum.
+ */
+static const int OSTRO_COEFF[128][4] = {
+    { 13,   0,   5,  18}, { 13,   0,   5,  18}, { 21,   0,  10,  31}, {  7,   0,   4,  11},
+    {  8,   0,   5,  13}, { 47,   3,  28,  78}, { 23,   3,  13,  39}, { 15,   3,   8,  26},
+    { 22,   6,  11,  39}, { 43,  15,  20,  78}, {  7,   3,   3,  13}, {501, 224, 211, 936},
+    {249, 116, 103, 468}, {165,  80,  67, 312}, {123,  62,  49, 234}, {489, 256, 191, 936},
+    { 81,  44,  31, 156}, {483, 272, 181, 936}, { 60,  35,  22, 117}, { 53,  32,  19, 104},
+    {237, 148,  83, 468}, {471, 304, 161, 936}, {  3,   2,   1,   6}, {459, 304, 161, 924},
+    { 38,  25,  14,  77}, {453, 296, 175, 924}, {225, 146,  91, 462}, {149,  96,  63, 308},
+    {111,  71,  49, 231}, { 63,  40,  29, 132}, { 73,  46,  35, 154}, {435, 272, 217, 924},
+    {108,  67,  56, 231}, { 13,   8,   7,  28}, {213, 130, 119, 462}, {423, 256, 245, 924},
+    {  5,   3,   3,  11}, {281, 173, 162, 616}, {141,  89,  78, 308}, {283, 183, 150, 616},
+    { 71,  47,  36, 154}, {285, 193, 138, 616}, { 13,   9,   6,  28}, { 41,  29,  18,  88},
+    { 36,  26,  15,  77}, {289, 213, 114, 616}, {145, 109,  54, 308}, {291, 223, 102, 616},
+    { 73,  57,  24, 154}, {293, 233,  90, 616}, { 21,  17,   6,  44}, {295, 243,  78, 616},
+    { 37,  31,   9,  77}, { 27,  23,   6,  56}, {149, 129,  30, 308}, {299, 263,  54, 616},
+    { 75,  67,  12, 154}, { 43,  39,   6,  88}, {151, 139,  18, 308}, {303, 283,  30, 616},
+    { 38,  36,   3,  77}, {305, 293,  18, 616}, {153, 149,   6, 308}, {307, 303,   6, 616},
+    {  1,   1,   0,   2}, {101, 105,   2, 208}, { 49,  53,   2, 104}, { 95, 107,   6, 208},
+    { 23,  27,   2,  52}, { 89, 109,  10, 208}, { 43,  55,   6, 104}, { 83, 111,  14, 208},
+    {  5,   7,   1,  13}, {172, 181,  37, 390}, { 97,  76,  22, 195}, { 72,  41,  17, 130},
+    {119,  47,  29, 195}, {  4,   1,   1,   6}, {  4,   1,   1,   6}, {  4,   1,   1,   6},
+    {  4,   1,   1,   6}, {  4,   1,   1,   6}, {  4,   1,   1,   6}, {  4,   1,   1,   6},
+    {  4,   1,   1,   6}, {  4,   1,   1,   6}, { 65,  18,  17, 100}, { 95,  29,  26, 150},
+    {185,  62,  53, 300}, { 30,  11,   9,  50}, { 35,  14,  11,  60}, { 85,  37,  28, 150},
+    { 55,  26,  19, 100}, { 80,  41,  29, 150}, {155,  86,  59, 300}, {  5,   3,   2,  10},
+    {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10},
+    {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10},
+    {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10}, {  5,   3,   2,  10},
+    {305, 176, 119, 600}, {155,  86,  59, 300}, {105,  56,  39, 200}, { 80,  41,  29, 150},
+    { 65,  32,  23, 120}, { 55,  26,  19, 100}, {335, 152, 113, 600}, { 85,  37,  28, 150},
+    {115,  48,  37, 200}, { 35,  14,  11,  60}, {355, 136, 109, 600}, { 30,  11,   9,  50},
+    {365, 128, 107, 600}, {185,  62,  53, 300}, { 25,   8,   7,  40}, { 95,  29,  26, 150},
+    {385, 112, 103, 600}, { 65,  18,  17, 100}, {395, 104, 101, 600}, {  4,   1,   1,   6},
+};
+
+/*
+ * Canonical Ostromoukhov (SIGGRAPH 2001) serpentine 1-bit dithering into CrossPoint XTG:
+ * - 3-neighbor variable-coefficient kernel indexed by input tone (never error-adjusted pixel)
+ * - 2-register-carry L1-resident loop: zero store-to-load stalls, single sequential write to `nxt`
+ */
+int ostromoukhov_serp_to_xtg(
+    const uint8_t *gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+) {
+    if (!gray || !out || !valid_dims(w, h)) return -1;
+    size_t sw = (size_t)w;
+    size_t sh = (size_t)h;
+    size_t row_bytes = (sw + 7u) / 8u;
+    size_t buf_stride = sw + 2u;
+    if (buf_stride > SIZE_MAX / 2u / sizeof(float)) return -1;
+
+    float *ring = (float *)calloc(2u * buf_stride, sizeof(float));
+    if (!ring) return -1;
+
+    float w_tbl[128][3];
+    for (int i = 0; i < 128; i++) {
+        float denom = (float)OSTRO_COEFF[i][3];
+        w_tbl[i][0] = (float)OSTRO_COEFF[i][0] / denom;
+        w_tbl[i][1] = (float)OSTRO_COEFF[i][1] / denom;
+        w_tbl[i][2] = (float)OSTRO_COEFF[i][2] / denom;
+    }
+
+    float *cur = ring;
+    float *nxt = ring + buf_stride;
+
+    memset(out, 0, row_bytes * sh);
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src_row = gray + (size_t)y * sw;
+        uint8_t *out_row = out + (size_t)y * row_bytes;
+        float carry = 0.0f;
+        float e_cur = 0.0f;
+
+        if ((y & 1) == 0) {
+            uint8_t acc = 0;
+            for (int x = 0; x < w; x++) {
+                int iv = (int)src_row[x];
+                int ti = (iv <= 127) ? iv : (255 - iv);
+                float old_p = (float)iv + cur[x + 1] + carry;
+                int is_w = (old_p >= thr);
+                float new_p = is_w ? 255.0f : 0.0f;
+                acc = (uint8_t)((acc << 1) | (uint8_t)is_w);
+                if ((x & 7) == 7) {
+                    out_row[x >> 3] = acc;
+                    acc = 0;
+                }
+                float err = (old_p - new_p) * strength;
+                carry = err * w_tbl[ti][0];
+                nxt[x] = e_cur + err * w_tbl[ti][1];
+                e_cur = err * w_tbl[ti][2];
+            }
+            if ((w & 7) != 0) {
+                out_row[w >> 3] = (uint8_t)(acc << (8 - (w & 7)));
+            }
+            nxt[w] = e_cur;
+        } else {
+            for (int x = w - 1; x >= 0; x--) {
+                int iv = (int)src_row[x];
+                int ti = (iv <= 127) ? iv : (255 - iv);
+                float old_p = (float)iv + cur[x + 1] + carry;
+                int is_w = (old_p >= thr);
+                float new_p = is_w ? 255.0f : 0.0f;
+                if (is_w) {
+                    out_row[x >> 3] |= (uint8_t)(0x80u >> (x & 7));
+                }
+                float err = (old_p - new_p) * strength;
+                carry = err * w_tbl[ti][0];
+                nxt[x + 2] = e_cur + err * w_tbl[ti][1];
+                e_cur = err * w_tbl[ti][2];
+            }
+            nxt[1] = e_cur;
+        }
+
+        float *tmp = cur;
+        cur = nxt;
+        nxt = tmp;
+    }
+
+    free(ring);
+    return 0;
+}
+
 static void compute_hminmax9_row(
     const uint8_t *restrict src,
     int w,
@@ -231,29 +368,22 @@ static void compute_hminmax9_row(
 }
 
 /*
- * Hybrid C-accelerated 1-bit XTG renderer (L1-cache streaming implementation):
+ * L1-cache streaming speech-bubble & white-on-black text sharpening overlay on an existing 1-bit XTG buffer:
  * - Total scratch memory ~28 KB (vs 5.1 MB full-frame -> zero mmap/page-fault overhead!)
  * - 9-row rolling ring buffer for exact 9x9 separable max/min (SIMD auto-vectorized)
  * - Sliding column histogram + 1D prefix sum for exact 13x13 white (>=244) & black (<=14) counts
  * - Bit-exact with full-frame hybrid bubble-clean algorithm!
  */
-int hybrid_bubble_clean_to_xtg(
+static int apply_bubble_clean_to_xtg(
     const uint8_t *raw_gray,
-    const uint8_t *gamma_gray,
     uint8_t *out,
     int w,
-    int h,
-    float strength,
-    float thr
+    int h
 ) {
-    if (!raw_gray || !gamma_gray || !out || !valid_dims(w, h)) return -1;
+    if (!raw_gray || !out || !valid_dims(w, h)) return -1;
     size_t sw = (size_t)w;
     size_t w1 = sw + 1u;
     size_t pad_row = sw + 8u;
-
-    if (floyd_serp_to_xtg(gamma_gray, out, w, h, strength, thr) != 0) {
-        return -1;
-    }
 
     /* Single small heap allocation (~20 KB for w=552) -> stays in glibc fastbins + L1 cache! */
     size_t u8_bytes = (9u * 2u + 4u) * sw + 5u * pad_row;
@@ -444,6 +574,38 @@ int hybrid_bubble_clean_to_xtg(
 
     free(arena);
     return 0;
+}
+
+int hybrid_bubble_clean_to_xtg(
+    const uint8_t *raw_gray,
+    const uint8_t *gamma_gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+) {
+    if (!raw_gray || !gamma_gray || !out || !valid_dims(w, h)) return -1;
+    if (floyd_serp_to_xtg(gamma_gray, out, w, h, strength, thr) != 0) {
+        return -1;
+    }
+    return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
+}
+
+int hybrid_ostromoukhov_bubble_clean_to_xtg(
+    const uint8_t *raw_gray,
+    const uint8_t *gamma_gray,
+    uint8_t *out,
+    int w,
+    int h,
+    float strength,
+    float thr
+) {
+    if (!raw_gray || !gamma_gray || !out || !valid_dims(w, h)) return -1;
+    if (ostromoukhov_serp_to_xtg(gamma_gray, out, w, h, strength, thr) != 0) {
+        return -1;
+    }
+    return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
 }
 
 int atkinson_bubble_clean_to_xtg(

@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from typing import Literal
 
 LayoutMode = Literal["smart_panels", "whole", "landscape_halves"]
-DitherMode = Literal["hybrid", "floyd", "atkinson"]
+DitherMode = Literal["hybrid", "hybrid_ostro", "ostromoukhov", "floyd", "atkinson"]
 LandscapeRotation = Literal["cw", "ccw"]
 BitDepth = Literal[1, 2]
 
@@ -42,6 +42,14 @@ class EncoderConfig:
     progress_bar: bool = False
     progress_bar_height: int = 4
     progress_bar_skip_cover: bool = True
+    page_numbers: bool = False
+    prune_page_numbers: bool = True
+    skip_blank_pages: bool = False
+    diagonal_panels: bool = True
+    split_wide_panels: bool = False
+    embed_thumbnail: bool = False
+    detector: str = "classical"
+    detector_model: str = ""
     pdf_target_height: int = 1600
 
     def __post_init__(self) -> None:
@@ -49,11 +57,11 @@ class EncoderConfig:
             raise ValueError(f"width must be an int in [1, 32768], got {self.width!r}")
         if not isinstance(self.height, int) or isinstance(self.height, bool) or not (1 <= self.height <= 32768):
             raise ValueError(f"height must be an int in [1, 32768], got {self.height!r}")
-        if self.bit_depth not in (1, 2):
-            raise ValueError(f"bit_depth must be 1 (XTC) or 2 (XTCH), got {self.bit_depth}")
+        if isinstance(self.bit_depth, bool) or self.bit_depth not in (1, 2):
+            raise ValueError(f"bit_depth must be 1 (XTC) or 2 (XTCH), got {self.bit_depth!r}")
         if self.layout_mode not in ("smart_panels", "whole", "landscape_halves"):
             raise ValueError(f"Invalid layout_mode: {self.layout_mode!r}")
-        if self.dither_mode not in ("hybrid", "floyd", "atkinson"):
+        if self.dither_mode not in ("hybrid", "hybrid_ostro", "ostromoukhov", "floyd", "atkinson"):
             raise ValueError(f"Invalid dither_mode: {self.dither_mode!r}")
         if self.landscape_rotation not in ("cw", "ccw"):
             raise ValueError(f"Invalid landscape_rotation: {self.landscape_rotation!r}")
@@ -63,10 +71,10 @@ class EncoderConfig:
             raise ValueError(f"dither_strength must be finite and in [0.0, 1.0], got {self.dither_strength}")
         if not (math.isfinite(self.threshold) and 0.0 <= self.threshold <= 255.0):
             raise ValueError(f"threshold must be finite and in [0.0, 255.0], got {self.threshold}")
-        if self.panel_gap < 0:
-            raise ValueError(f"panel_gap must be >= 0, got {self.panel_gap}")
-        if self.margin_pad < 0:
-            raise ValueError(f"margin_pad must be >= 0, got {self.margin_pad}")
+        if not isinstance(self.panel_gap, int) or isinstance(self.panel_gap, bool) or self.panel_gap < 0:
+            raise ValueError(f"panel_gap must be an int >= 0, got {self.panel_gap!r}")
+        if not isinstance(self.margin_pad, int) or isinstance(self.margin_pad, bool) or self.margin_pad < 0:
+            raise ValueError(f"margin_pad must be an int >= 0, got {self.margin_pad!r}")
         if not (math.isfinite(self.target_zoom) and self.target_zoom >= 1.0):
             raise ValueError(f"target_zoom must be finite and >= 1.0, got {self.target_zoom}")
         if not (math.isfinite(self.max_zoom) and self.max_zoom >= self.target_zoom):
@@ -85,6 +93,10 @@ class EncoderConfig:
             or not (200 <= self.pdf_target_height <= 8000)
         ):
             raise ValueError(f"pdf_target_height must be an int in [200, 8000], got {self.pdf_target_height!r}")
+        if not isinstance(self.detector, str) or not self.detector.strip():
+            raise ValueError(f"detector must be a non-empty string, got {self.detector!r}")
+        if not isinstance(self.detector_model, str):
+            raise ValueError(f"detector_model must be a string, got {self.detector_model!r}")
 
     @property
     def row_bytes(self) -> int:
@@ -122,10 +134,16 @@ class EncoderConfig:
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
             f":msr={self.min_solo_ratio:.3f}:rot={self.landscape_rotation}:pad={self.margin_pad}"
-            f":dsk={int(self.auto_deskew)}"
+            f":dsk={int(self.auto_deskew)}:pf={int(self.prune_page_numbers)}:dp={int(self.diagonal_panels)}"
         )
         if self.pdf_target_height != 1600:
             sig += f":pdfh={self.pdf_target_height}"
+        if self.skip_blank_pages:
+            sig += ":sb=1"
+        if self.split_wide_panels:
+            sig += ":swp=1"
+        if self.detector != "classical" or self.detector_model:
+            sig += f":det={self.detector}:{self.detector_model}"
         return sig
 
     def with_overrides(self, **kwargs: object) -> EncoderConfig:

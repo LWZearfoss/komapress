@@ -7,10 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from komapress.config import EncoderConfig
 from komapress.dither import render_canvas_to_page
+from komapress.overlay import render_page_number_chip
 from komapress.xtc import (
     XTC_HEADER_SIZE,
     XTC_MAGIC,
@@ -18,6 +19,7 @@ from komapress.xtc import (
     build_xtc_volume,
     inspect_xtc,
     read_xtc_page,
+    read_xtc_thumbnail,
 )
 
 
@@ -128,3 +130,83 @@ def test_xtc_and_config_strict_validation_guards(tmp_path: Path):
         EncoderConfig(target_zoom=2.0, max_zoom=1.5)
     with pytest.raises(ValueError):
         EncoderConfig(min_solo_ratio=1.5)
+    with pytest.raises(ValueError):
+        EncoderConfig(bit_depth=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        EncoderConfig(panel_gap=True)
+    with pytest.raises(ValueError):
+        EncoderConfig(margin_pad=False)
+
+    # Cache signature isolates every per-page rendering & detection option
+    base = EncoderConfig().cache_signature()
+    assert EncoderConfig(dither_mode="hybrid_ostro").cache_signature() != base
+    assert EncoderConfig(prune_page_numbers=False).cache_signature() != base
+    assert EncoderConfig(skip_blank_pages=True).cache_signature() != base
+    assert EncoderConfig(diagonal_panels=False).cache_signature() != base
+    assert EncoderConfig(split_wide_panels=True).cache_signature() != base
+    assert EncoderConfig(detector="custom").cache_signature() != base
+
+
+@pytest.mark.parametrize("bit_depth", [1, 2])
+def test_xtc_embed_thumbnail_roundtrip_and_corruption_guards(tmp_path: Path, bit_depth: int):
+    cfg = EncoderConfig(width=240, height=360, bit_depth=bit_depth, embed_thumbnail=True, page_numbers=True)
+    c0 = Image.new("L", (240, 360), 40)
+    ImageDraw.Draw(c0).rectangle([40, 60, 200, 300], fill=230)
+    p0 = render_canvas_to_page(c0, cfg)
+    p1 = render_canvas_to_page(Image.new("L", (240, 360), 200), cfg)
+
+    out = tmp_path / f"thumb_{bit_depth}{cfg.file_extension}"
+    build_xtc_volume(out, title="Thumb Vol", author="Auth", chapters=[("Ch 1", [p0, p1])], config=cfg)
+
+    meta = inspect_xtc(out)
+    assert meta.has_thumbnails is True
+    assert 0 < meta.thumb_width <= 200 and 0 < meta.thumb_height <= 200
+    thumb = read_xtc_thumbnail(out)
+    assert thumb is not None
+    assert thumb.shape == (meta.thumb_height, meta.thumb_width)
+    assert float(thumb[meta.thumb_height // 3 : 2 * meta.thumb_height // 3, meta.thumb_width // 3 : 2 * meta.thumb_width // 3].mean()) > 180.0
+    assert float(thumb[:8, :].mean()) < 40.0
+
+    dec1 = read_xtc_page(out, 1)
+    chip1 = render_page_number_chip(1, 2)
+    assert np.array_equal(dec1[-chip1.shape[0] :, -chip1.shape[1] :], chip1)
+
+    bad = bytearray(out.read_bytes())
+    struct.pack_into("<Q", bad, 0x28, 0)
+    bad_p = tmp_path / "bad_thumb.xtc"
+    bad_p.write_bytes(bad)
+    with pytest.raises(ValueError, match="Thumbnail table offset"):
+        inspect_xtc(bad_p)
+
+
+def test_xtc_landscape_thumbnail_upright_and_strict_bounds(tmp_path: Path):
+    """Landscape-halves cover thumbnail stays upright; zero-dim & overlapping thumbnail entries are rejected."""
+    cfg_l = EncoderConfig(
+        width=240, height=360, layout_mode="landscape_halves", landscape_rotation="cw", embed_thumbnail=True
+    )
+    land_c = Image.new("L", (360, 240), 255)
+    ImageDraw.Draw(land_c).rectangle([0, 0, 359, 60], fill=0)
+    p0_l = render_canvas_to_page(land_c, cfg_l)
+    xtc_l = tmp_path / "land_thumb.xtc"
+    build_xtc_volume(xtc_l, "Land", "Auth", [("Ch 1", [p0_l])], config=cfg_l)
+
+    th = read_xtc_thumbnail(xtc_l)
+    assert th is not None
+    assert th.shape[1] > th.shape[0]
+    assert float(th[: th.shape[0] // 5, :].mean()) < 30.0
+    assert float(th[-th.shape[0] // 4 :, :].mean()) > 220.0
+
+    raw = bytearray(xtc_l.read_bytes())
+    thumb_off = struct.unpack_from("<Q", raw, 0x28)[0]
+    struct.pack_into("<QIHH", raw, thumb_off, thumb_off + 16, 22, 0, 10)
+    bad_zero = tmp_path / "zero_thumb.xtc"
+    bad_zero.write_bytes(raw)
+    with pytest.raises(ValueError, match="zero dimension"):
+        inspect_xtc(bad_zero)
+
+    raw2 = bytearray(xtc_l.read_bytes())
+    struct.pack_into("<QIHH", raw2, thumb_off, 56, 22, 8, 8)
+    bad_ov = tmp_path / "overlap_thumb.xtc"
+    bad_ov.write_bytes(raw2)
+    with pytest.raises(ValueError, match="exceeds file size"):
+        inspect_xtc(bad_ov)

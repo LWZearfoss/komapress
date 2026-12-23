@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH
 from komapress.image_ops import trim_margins
@@ -253,12 +255,21 @@ def compose_screen(
     target_h: int = DEFAULT_HEIGHT,
     gap: int = 12,
     bg: int = 255,
+    polygons: Sequence[Sequence[tuple[int, int]] | None] | None = None,
 ) -> Image.Image:
-    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with zero rounding-overflow clipping."""
+    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon masking."""
     canvas = Image.new("L", (target_w, target_h), bg)
     dims: list[tuple[Image.Image, int, int]] = []
-    for b, sc in zip(grp, scales, strict=True):
+    for idx, (b, sc) in enumerate(zip(grp, scales, strict=True)):
         c = gray.crop(tuple(b))
+        poly = polygons[idx] if (polygons is not None and idx < len(polygons)) else None
+        if poly is not None and len(poly) >= 3:
+            local_poly = [(int(px) - b[0], int(py) - b[1]) for px, py in poly]
+            mask = Image.new("L", c.size, 0)
+            ImageDraw.Draw(mask).polygon(local_poly, fill=255)
+            masked = Image.new("L", c.size, bg)
+            masked.paste(c, (0, 0), mask)
+            c = masked
         nw = max(1, min(target_w, int(round(c.width * sc))))
         nh = max(1, min(target_h, int(round(c.height * sc))))
         dims.append((c, nw, nh))

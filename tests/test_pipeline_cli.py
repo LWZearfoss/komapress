@@ -5,8 +5,11 @@ from __future__ import annotations
 import concurrent.futures
 from pathlib import Path
 
+from PIL import Image, ImageDraw
+
 from komapress.cli import main as cli_main
 from komapress.config import EncoderConfig
+from komapress.sources import iter_source_images
 from komapress.xtc import (
     encode_chapter_source,
     encode_image_bytes,
@@ -135,3 +138,38 @@ def test_cli_devices_convert_inspect_single_image_and_error_handling(tmp_path: P
     assert "Unknown device preset" in capsys.readouterr().err
     assert cli_main(["convert", str(tmp_path / "missing.cbz"), "-o", str(tmp_path / "bad_miss.xtc")]) == 2
     assert "does not exist" in capsys.readouterr().err
+
+
+def test_cli_formats_dither_overlay_and_skip_blank_end_to_end(tmp_path: Path, capsys):
+    p_im = Image.new("L", (600, 900), 255)
+    dr = ImageDraw.Draw(p_im)
+    dr.rectangle([30, 30, 570, 420], fill=170, outline=10, width=4)
+    dr.rectangle([30, 460, 570, 860], fill=140, outline=10, width=4)
+    in_cbz = write_synthetic_cbz(
+        tmp_path / "ch01.cbz",
+        [
+            ("001.png", image_to_bytes(p_im, "PNG")),
+            ("002.png", image_to_bytes(Image.new("L", (600, 900), 255), "PNG")),
+        ],
+    )
+
+    out_xtc = tmp_path / "out.xtc"
+    rc = cli_main([
+        "convert", str(in_cbz), "-o", str(out_xtc),
+        "--dither", "hybrid_ostro",
+        "--progress-bar", "--page-numbers", "--embed-thumbnail", "--skip-blank",
+        "-j", "1",
+    ])
+    assert rc == 0
+    meta = inspect_xtc(out_xtc)
+    assert meta.has_thumbnails is True
+    assert cli_main(["inspect", str(out_xtc)]) == 0
+    assert "Thumbnail:" in capsys.readouterr().out
+
+    out_epub = tmp_path / "out.epub"
+    assert cli_main(["convert", str(in_cbz), "-o", str(out_epub), "--skip-blank", "-j", "1"]) == 0
+    assert len(list(iter_source_images(out_epub))) == meta.page_count
+
+    out_cbz = tmp_path / "out.cbz"
+    assert cli_main(["convert", str(in_cbz), "-o", str(out_cbz), "--image-format", "webp", "--skip-blank", "-j", "1"]) == 0
+    assert len(list(iter_source_images(out_cbz))) == meta.page_count

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
-from komapress.panels import _cc_split_box, _order_boxes, detect_panels, infer_canvas_bg
+from komapress.packer import compose_screen
+from komapress.panels import _cc_split_box, _order_boxes, detect_panel_regions, detect_panels, infer_canvas_bg
 from tests.conftest import (
     _draw_synthetic_text_block,
     make_bleeding_bubble_page,
@@ -285,3 +287,123 @@ def test_high_dpi_borderless_vertical_cjk_bubble_protected():
                 dr.rectangle([x, y, x + 6, y + 18], fill=10)
     boxes, _ = detect_panels(im, rtl=True)
     assert len(boxes) == 1, f"High-DPI borderless vertical bubble sliced into {len(boxes)} boxes: {boxes}"
+
+
+def test_diagonal_polygon_masking_zero_bleed_and_double_diagonal():
+    W, H = 800, 1200
+
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.polygon([(30, 30), (W - 30, 30), (W - 30, 420), (30, 960)], fill=170, outline=10, width=6)
+    dr.polygon([(30, 1000), (W - 30, 460), (W - 30, H - 30), (30, H - 30)], fill=120, outline=10, width=6)
+    regs, bg = detect_panel_regions(im, rtl=True, diagonal_panels=True)
+    assert bg == 255
+    assert len(regs) == 2
+    assert all(r.polygon is not None for r in regs)
+
+    regs_off, _ = detect_panel_regions(im, rtl=True, diagonal_panels=False)
+    assert len(regs_off) == 1 and regs_off[0].polygon is None
+
+    top_box = regs[0].box
+    raw_br = np.asarray(im.crop(top_box), dtype=np.uint8)[-40:, -40:]
+    assert float((raw_br < 200).mean()) > 0.80
+    masked = compose_screen(
+        im,
+        [list(top_box)],
+        [1.0],
+        "solo",
+        target_w=top_box[2] - top_box[0],
+        target_h=top_box[3] - top_box[1],
+        bg=255,
+        polygons=[regs[0].polygon],
+    )
+    assert float((np.asarray(masked, dtype=np.uint8)[-40:, -40:] == 255).mean()) == 1.0
+
+    im3 = Image.new("L", (W, H), 255)
+    dr3 = ImageDraw.Draw(im3)
+    dr3.polygon([(30, 30), (W - 30, 30), (W - 30, 280), (30, 480)], fill=165, outline=10, width=6)
+    dr3.polygon([(30, 515), (W - 30, 315), (W - 30, 700), (30, 900)], fill=140, outline=10, width=6)
+    dr3.polygon([(30, 935), (W - 30, 735), (W - 30, H - 30), (30, H - 30)], fill=115, outline=10, width=6)
+    regs3, _ = detect_panel_regions(im3, rtl=True, diagonal_panels=True)
+    assert len(regs3) == 3
+
+    im_v = Image.new("L", (W, H), 255)
+    drv = ImageDraw.Draw(im_v)
+    drv.polygon([(30, 30), (480, 30), (260, H - 30), (30, H - 30)], fill=170, outline=10, width=6)
+    drv.polygon([(520, 30), (W - 30, 30), (W - 30, H - 30), (300, H - 30)], fill=125, outline=10, width=6)
+    regs_rtl, _ = detect_panel_regions(im_v, rtl=True, diagonal_panels=True)
+    regs_ltr, _ = detect_panel_regions(im_v, rtl=False, diagonal_panels=True)
+    assert len(regs_rtl) == 2 and len(regs_ltr) == 2
+    assert (regs_rtl[0].box[0] + regs_rtl[0].box[2]) > (regs_rtl[1].box[0] + regs_rtl[1].box[2])
+    assert (regs_ltr[0].box[0] + regs_ltr[0].box[2]) < (regs_ltr[1].box[0] + regs_ltr[1].box[2])
+
+    im_blk = Image.new("L", (W, H), 0)
+    drb = ImageDraw.Draw(im_blk)
+    drb.polygon([(30, 30), (W - 30, 30), (W - 30, 420), (30, 760)], fill=210, outline=240, width=4)
+    drb.polygon([(30, 800), (W - 30, 460), (W - 30, H - 30), (30, H - 30)], fill=190, outline=240, width=4)
+    regs_blk, bg_blk = detect_panel_regions(im_blk, rtl=True, diagonal_panels=True)
+    assert len(regs_blk) == 2 and bg_blk == 0
+
+
+def test_diagonal_negative_controls_speedlines_and_tapered_sword():
+    """Diagonal speedlines and tapered diagonal sword blades MUST NOT trigger false diagonal splits."""
+    W, H = 800, 1200
+
+    im_spd = Image.new("L", (W, H), 50)
+    dr = ImageDraw.Draw(im_spd)
+    for off in range(-H, W + H, 18):
+        dr.line([(off, 0), (off + 450, H)], fill=240, width=5)
+    regs_spd, _ = detect_panel_regions(im_spd, rtl=True, diagonal_panels=True)
+    assert len(regs_spd) == 1
+
+    im_sw = Image.new("L", (W, H), 120)
+    dr2 = ImageDraw.Draw(im_sw)
+    dr2.polygon([(0, 820), (W, 200), (W, 228), (0, 900)], fill=250, outline=20, width=4)
+    regs_sw, _ = detect_panel_regions(im_sw, rtl=True, diagonal_panels=True)
+    assert len(regs_sw) == 1
+
+
+def test_wide_panoramic_panel_split_and_guards():
+    """Genuine panoramic panels split cleanly into RTL/LTR halves; thin banners & empty strips do not."""
+    W, H = 1000, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([30, 30, 970, 310], fill=175, outline=10, width=5)
+    for x in range(80, 920, 40):
+        dr.line([(x, 60), (x + 20, 280)], fill=40, width=4)
+    dr.rectangle([30, 340, 970, 430], fill=255, outline=10, width=5)
+    dr.rectangle([30, 460, 480, 1360], fill=150, outline=10, width=5)
+    dr.rectangle([520, 460, 970, 1360], fill=150, outline=10, width=5)
+
+    r_off, _ = detect_panel_regions(im, rtl=True, split_wide_panels=False)
+    r_rtl, _ = detect_panel_regions(im, rtl=True, split_wide_panels=True)
+    r_ltr, _ = detect_panel_regions(im, rtl=False, split_wide_panels=True)
+    assert len(r_rtl) == len(r_off) + 1
+    assert len(r_ltr) == len(r_off) + 1
+    assert r_rtl[0].box[0] > r_rtl[1].box[0]
+    assert r_ltr[0].box[0] < r_ltr[1].box[0]
+
+
+@pytest.mark.parametrize("n_lines", [1, 2])
+def test_wide_panoramic_split_clears_1line_and_2line_bubbles_completely(n_lines: int):
+    """Wide panel sub-split MUST exit completely outside 1-line and 2-line speech bubbles."""
+    W, H = 1000, 1400
+    im = Image.new("L", (W, H), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([30, 30, 970, 310], fill=80, outline=10, width=5)
+    dr.rectangle([430, 70, 570, 250], fill=255, outline=15, width=3)
+    ys_lines = [145] if n_lines == 1 else [115, 175]
+    for ly in ys_lines:
+        for lx in range(448, 552, 16):
+            dr.rectangle([lx, ly, lx + 3, ly + 18], fill=15)
+            dr.rectangle([lx, ly, lx + 10, ly + 2], fill=15)
+            dr.rectangle([lx, ly + 8, lx + 9, ly + 10], fill=15)
+            dr.rectangle([lx, ly + 16, lx + 10, ly + 18], fill=15)
+    dr.rectangle([30, 350, 970, 1360], fill=140, outline=10, width=5)
+
+    regs, _ = detect_panel_regions(im, rtl=True, split_wide_panels=True)
+    top_regs = [r for r in regs if r.box[1] < 320]
+    for r in top_regs:
+        x0, _, x1, _ = r.box
+        assert not (430 < x0 < 570), f"Left edge {x0} chopped inside {n_lines}-line bubble [430..570]!"
+        assert not (430 < x1 < 570), f"Right edge {x1} chopped inside {n_lines}-line bubble [430..570]!"

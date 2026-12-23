@@ -52,10 +52,18 @@ def _bind_signatures(lib: ctypes.CDLL) -> None:
     lib.atkinson_serp_to_xtg.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
     lib.atkinson_serp_to_xtg.restype = ctypes.c_int
 
+    lib.ostromoukhov_serp_to_xtg.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float]
+    lib.ostromoukhov_serp_to_xtg.restype = ctypes.c_int
+
     lib.hybrid_bubble_clean_to_xtg.argtypes = [
         u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float
     ]
     lib.hybrid_bubble_clean_to_xtg.restype = ctypes.c_int
+
+    lib.hybrid_ostromoukhov_bubble_clean_to_xtg.argtypes = [
+        u8p, u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float
+    ]
+    lib.hybrid_ostromoukhov_bubble_clean_to_xtg.restype = ctypes.c_int
 
     lib.floyd_serp_to_xth.argtypes = [u8p, u8p, ctypes.c_int, ctypes.c_int, ctypes.c_float]
     lib.floyd_serp_to_xth.restype = ctypes.c_int
@@ -204,12 +212,106 @@ def _atkinson_serp_to_xtg_py(gray: np.ndarray, strength: float, thr: float) -> n
     return np.packbits(bits, axis=1).ravel()
 
 
-def _hybrid_bubble_clean_to_xtg_py(
-    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
-) -> np.ndarray:
+_OSTRO_COEFF: tuple[tuple[int, int, int, int], ...] = (
+    (13, 0, 5, 18), (13, 0, 5, 18), (21, 0, 10, 31), (7, 0, 4, 11),
+    (8, 0, 5, 13), (47, 3, 28, 78), (23, 3, 13, 39), (15, 3, 8, 26),
+    (22, 6, 11, 39), (43, 15, 20, 78), (7, 3, 3, 13), (501, 224, 211, 936),
+    (249, 116, 103, 468), (165, 80, 67, 312), (123, 62, 49, 234), (489, 256, 191, 936),
+    (81, 44, 31, 156), (483, 272, 181, 936), (60, 35, 22, 117), (53, 32, 19, 104),
+    (237, 148, 83, 468), (471, 304, 161, 936), (3, 2, 1, 6), (459, 304, 161, 924),
+    (38, 25, 14, 77), (453, 296, 175, 924), (225, 146, 91, 462), (149, 96, 63, 308),
+    (111, 71, 49, 231), (63, 40, 29, 132), (73, 46, 35, 154), (435, 272, 217, 924),
+    (108, 67, 56, 231), (13, 8, 7, 28), (213, 130, 119, 462), (423, 256, 245, 924),
+    (5, 3, 3, 11), (281, 173, 162, 616), (141, 89, 78, 308), (283, 183, 150, 616),
+    (71, 47, 36, 154), (285, 193, 138, 616), (13, 9, 6, 28), (41, 29, 18, 88),
+    (36, 26, 15, 77), (289, 213, 114, 616), (145, 109, 54, 308), (291, 223, 102, 616),
+    (73, 57, 24, 154), (293, 233, 90, 616), (21, 17, 6, 44), (295, 243, 78, 616),
+    (37, 31, 9, 77), (27, 23, 6, 56), (149, 129, 30, 308), (299, 263, 54, 616),
+    (75, 67, 12, 154), (43, 39, 6, 88), (151, 139, 18, 308), (303, 283, 30, 616),
+    (38, 36, 3, 77), (305, 293, 18, 616), (153, 149, 6, 308), (307, 303, 6, 616),
+    (1, 1, 0, 2), (101, 105, 2, 208), (49, 53, 2, 104), (95, 107, 6, 208),
+    (23, 27, 2, 52), (89, 109, 10, 208), (43, 55, 6, 104), (83, 111, 14, 208),
+    (5, 7, 1, 13), (172, 181, 37, 390), (97, 76, 22, 195), (72, 41, 17, 130),
+    (119, 47, 29, 195), (4, 1, 1, 6), (4, 1, 1, 6), (4, 1, 1, 6),
+    (4, 1, 1, 6), (4, 1, 1, 6), (4, 1, 1, 6), (4, 1, 1, 6),
+    (4, 1, 1, 6), (4, 1, 1, 6), (65, 18, 17, 100), (95, 29, 26, 150),
+    (185, 62, 53, 300), (30, 11, 9, 50), (35, 14, 11, 60), (85, 37, 28, 150),
+    (55, 26, 19, 100), (80, 41, 29, 150), (155, 86, 59, 300), (5, 3, 2, 10),
+    (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10),
+    (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10),
+    (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10), (5, 3, 2, 10),
+    (305, 176, 119, 600), (155, 86, 59, 300), (105, 56, 39, 200), (80, 41, 29, 150),
+    (65, 32, 23, 120), (55, 26, 19, 100), (335, 152, 113, 600), (85, 37, 28, 150),
+    (115, 48, 37, 200), (35, 14, 11, 60), (355, 136, 109, 600), (30, 11, 9, 50),
+    (365, 128, 107, 600), (185, 62, 53, 300), (25, 8, 7, 40), (95, 29, 26, 150),
+    (385, 112, 103, 600), (65, 18, 17, 100), (395, 104, 101, 600), (4, 1, 1, 6),
+)
+
+_OSTRO_W: np.ndarray = np.array(
+    [[np.float32(a) / np.float32(d), np.float32(b) / np.float32(d), np.float32(c) / np.float32(d)]
+     for a, b, c, d in _OSTRO_COEFF],
+    dtype=np.float32,
+)
+
+
+def _ostromoukhov_serp_to_xtg_py(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    h, w = gray.shape
+    rb = (w + 7) // 8
+    cur = np.zeros(w + 2, dtype=np.float32)
+    nxt = np.zeros(w + 2, dtype=np.float32)
+    bits = np.zeros((h, w), dtype=np.uint8)
+    s_f = np.float32(strength)
+    thr_f = np.float32(thr)
+    c255 = np.float32(255.0)
+    c0 = np.float32(0.0)
+    w0 = _OSTRO_W[:, 0]
+    w1 = _OSTRO_W[:, 1]
+    w2 = _OSTRO_W[:, 2]
+
+    for y in range(h):
+        src_row = gray[y]
+        carry = c0
+        e_cur = c0
+        if (y & 1) == 0:
+            for x in range(w):
+                iv = int(src_row[x])
+                ti = iv if iv <= 127 else 255 - iv
+                old_p = np.float32(np.float32(iv) + cur[x + 1] + carry)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * s_f)
+                carry = np.float32(err * w0[ti])
+                nxt[x] = np.float32(e_cur + np.float32(err * w1[ti]))
+                e_cur = np.float32(err * w2[ti])
+            nxt[w] = e_cur
+        else:
+            for x in range(w - 1, -1, -1):
+                iv = int(src_row[x])
+                ti = iv if iv <= 127 else 255 - iv
+                old_p = np.float32(np.float32(iv) + cur[x + 1] + carry)
+                if old_p >= thr_f:
+                    new_p = c255
+                    bits[y, x] = 1
+                else:
+                    new_p = c0
+                err = np.float32((old_p - new_p) * s_f)
+                carry = np.float32(err * w0[ti])
+                nxt[x + 2] = np.float32(e_cur + np.float32(err * w1[ti]))
+                e_cur = np.float32(err * w2[ti])
+            nxt[1] = e_cur
+        cur, nxt = nxt, cur
+
+    out = np.packbits(bits, axis=1)
+    assert out.shape == (h, rb)
+    return out.ravel()
+
+
+def _apply_bubble_clean_to_xtg_py(raw_gray: np.ndarray, base_packed: np.ndarray) -> np.ndarray:
     h, w = raw_gray.shape
     rb = (w + 7) // 8
-    base_packed = _floyd_serp_to_xtg_py(gamma_gray, strength, thr)
     bits = np.unpackbits(base_packed.reshape(h, rb), axis=1)[:, :w].copy()
 
     # Separable 9x9 max & min with edge-replicate padding
@@ -259,6 +361,20 @@ def _hybrid_bubble_clean_to_xtg_py(
             bits[black_zone] = np.where(is_white[black_zone], 1, 0).astype(np.uint8)
 
     return np.packbits(bits, axis=1).ravel()
+
+
+def _hybrid_bubble_clean_to_xtg_py(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    base_packed = _floyd_serp_to_xtg_py(gamma_gray, strength, thr)
+    return _apply_bubble_clean_to_xtg_py(raw_gray, base_packed)
+
+
+def _hybrid_ostromoukhov_bubble_clean_to_xtg_py(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    base_packed = _ostromoukhov_serp_to_xtg_py(gamma_gray, strength, thr)
+    return _apply_bubble_clean_to_xtg_py(raw_gray, base_packed)
 
 
 def _floyd_serp_to_xth_py(gray: np.ndarray, strength: float) -> np.ndarray:
@@ -349,66 +465,103 @@ def _cc_find_bboxes_py(mask: np.ndarray, min_side: int, min_area: int, max_boxes
 # Unified public dispatchers (C11 fast path -> pure-NumPy fallback)
 # ---------------------------------------------------------------------------
 
-def floyd_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
-    gray = np.ascontiguousarray(gray, dtype=np.uint8)
-    h, w = gray.shape
-    lib = _load_native()
-    if lib is not None:
-        rb = (w + 7) // 8
-        out = np.empty(rb * h, dtype=np.uint8)
-        rc = lib.floyd_serp_to_xtg(
-            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            w, h, float(strength), float(thr),
-        )
-        if rc != 0:
-            raise RuntimeError(f"floyd_serp_to_xtg failed with status {rc}")
-        return out
-    return _floyd_serp_to_xtg_py(gray, strength, thr)
+def _validate_gray_2d(arr: np.ndarray, name: str = "gray") -> np.ndarray:
+    out = np.ascontiguousarray(arr, dtype=np.uint8)
+    if out.ndim != 2:
+        raise ValueError(f"{name} must be a 2D array, got ndim={out.ndim}")
+    if out.shape[0] <= 0 or out.shape[1] <= 0:
+        raise ValueError(f"{name} must have non-zero dimensions, got shape={out.shape}")
+    return out
 
 
-def atkinson_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
-    gray = np.ascontiguousarray(gray, dtype=np.uint8)
-    h, w = gray.shape
-    lib = _load_native()
-    if lib is not None:
-        rb = (w + 7) // 8
-        out = np.empty(rb * h, dtype=np.uint8)
-        rc = lib.atkinson_serp_to_xtg(
-            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
-            w, h, float(strength), float(thr),
-        )
-        if rc != 0:
-            raise RuntimeError(f"atkinson_serp_to_xtg failed with status {rc}")
-        return out
-    return _atkinson_serp_to_xtg_py(gray, strength, thr)
-
-
-def hybrid_bubble_clean_to_xtg(
-    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+def _call_xtg_1in(
+    fn_name: str,
+    py_fallback: object,
+    gray: np.ndarray,
+    strength: float,
+    thr: float,
 ) -> np.ndarray:
-    raw_gray = np.ascontiguousarray(raw_gray, dtype=np.uint8)
-    gamma_gray = np.ascontiguousarray(gamma_gray, dtype=np.uint8)
+    gray = _validate_gray_2d(gray, "gray")
+    h, w = gray.shape
+    lib = _load_native()
+    if lib is not None:
+        rb = (w + 7) // 8
+        out = np.empty(rb * h, dtype=np.uint8)
+        rc = getattr(lib, fn_name)(
+            gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            w, h, float(strength), float(thr),
+        )
+        if rc != 0:
+            raise RuntimeError(f"{fn_name} failed with status {rc}")
+        return out
+    return py_fallback(gray, strength, thr)  # type: ignore[operator]
+
+
+def _call_xtg_2in(
+    fn_name: str,
+    py_fallback: object,
+    raw_gray: np.ndarray,
+    gamma_gray: np.ndarray,
+    strength: float,
+    thr: float,
+) -> np.ndarray:
+    raw_gray = _validate_gray_2d(raw_gray, "raw_gray")
+    gamma_gray = _validate_gray_2d(gamma_gray, "gamma_gray")
+    if gamma_gray.shape != raw_gray.shape:
+        raise ValueError(f"gamma_gray shape {gamma_gray.shape} != raw_gray shape {raw_gray.shape}")
     h, w = raw_gray.shape
     lib = _load_native()
     if lib is not None:
         rb = (w + 7) // 8
         out = np.empty(rb * h, dtype=np.uint8)
-        rc = lib.hybrid_bubble_clean_to_xtg(
+        rc = getattr(lib, fn_name)(
             raw_gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             gamma_gray.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
             w, h, float(strength), float(thr),
         )
         if rc != 0:
-            raise RuntimeError(f"hybrid_bubble_clean_to_xtg failed with status {rc}")
+            raise RuntimeError(f"{fn_name} failed with status {rc}")
         return out
-    return _hybrid_bubble_clean_to_xtg_py(raw_gray, gamma_gray, strength, thr)
+    return py_fallback(raw_gray, gamma_gray, strength, thr)  # type: ignore[operator]
+
+
+def floyd_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    return _call_xtg_1in("floyd_serp_to_xtg", _floyd_serp_to_xtg_py, gray, strength, thr)
+
+
+def atkinson_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    return _call_xtg_1in("atkinson_serp_to_xtg", _atkinson_serp_to_xtg_py, gray, strength, thr)
+
+
+def ostromoukhov_serp_to_xtg(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
+    return _call_xtg_1in("ostromoukhov_serp_to_xtg", _ostromoukhov_serp_to_xtg_py, gray, strength, thr)
+
+
+def hybrid_bubble_clean_to_xtg(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    return _call_xtg_2in(
+        "hybrid_bubble_clean_to_xtg", _hybrid_bubble_clean_to_xtg_py, raw_gray, gamma_gray, strength, thr
+    )
+
+
+def hybrid_ostromoukhov_bubble_clean_to_xtg(
+    raw_gray: np.ndarray, gamma_gray: np.ndarray, strength: float, thr: float
+) -> np.ndarray:
+    return _call_xtg_2in(
+        "hybrid_ostromoukhov_bubble_clean_to_xtg",
+        _hybrid_ostromoukhov_bubble_clean_to_xtg_py,
+        raw_gray,
+        gamma_gray,
+        strength,
+        thr,
+    )
 
 
 def floyd_serp_to_xth(gray: np.ndarray, strength: float) -> np.ndarray:
-    gray = np.ascontiguousarray(gray, dtype=np.uint8)
+    gray = _validate_gray_2d(gray, "gray")
     h, w = gray.shape
     lib = _load_native()
     if lib is not None:

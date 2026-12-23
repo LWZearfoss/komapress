@@ -14,13 +14,17 @@ from PIL import Image
 
 from komapress._native import is_native_available
 from komapress.config import EncoderConfig
+from komapress.detectors import list_detectors
 from komapress.devices import get_device_preset, list_device_presets
+from komapress.exporters import build_cbz_volume, build_epub_volume
 from komapress.image_ops import is_valid_archive_image, natural_sort_key
 from komapress.metadata import extract_comic_metadata, merge_comic_metadata
 from komapress.sources import ARCHIVE_EXTS
 from komapress.xtc import (
+    _resolve_detector,
     build_xtc_volume,
     decode_page_blob,
+    encode_chapter_canvases,
     encode_chapter_source,
     inspect_xtc,
 )
@@ -79,6 +83,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         print(f"Publisher:  {meta.publisher}")
     if meta.language:
         print(f"Language:   {meta.language}")
+    if meta.has_thumbnails:
+        print(f"Thumbnail:  {meta.thumb_width}x{meta.thumb_height} (1-bit XTG)")
     print(f"Chapters:   {len(meta.chapters)}")
     for idx, ch in enumerate(meta.chapters, start=1):
         print(f"  {idx:3d}. {ch.name} (pages {ch.start_page + 1}-{ch.end_page + 1})")
@@ -126,16 +132,100 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         progress_bar=args.progress_bar,
         progress_bar_height=args.progress_bar_height,
         progress_bar_skip_cover=not args.no_skip_cover_bar,
+        page_numbers=args.page_numbers,
+        prune_page_numbers=not args.no_prune_folios,
+        skip_blank_pages=args.skip_blank,
+        diagonal_panels=not args.no_diagonal_panels,
+        split_wide_panels=args.split_wide_panels,
+        embed_thumbnail=args.embed_thumbnail,
+        detector=args.detector,
+        detector_model=args.model,
         pdf_target_height=args.pdf_height,
     )
 
+    out_path = Path(args.output)
+    out_fmt = args.format
+    if out_fmt == "auto":
+        suf = out_path.suffix.lower()
+        if suf == ".cbz":
+            out_fmt = "cbz"
+        elif suf == ".epub":
+            out_fmt = "epub"
+        else:
+            out_fmt = "xtc"
+
+    shared_detector = _resolve_detector(cfg, None)
+
     t0 = time.perf_counter()
     workers = max(1, min(args.workers, len(sources)))
+    title = args.title or merged_meta.display_title(fallback=out_path.stem)
+    author = args.author or merged_meta.author
+    publisher = args.publisher or merged_meta.publisher
+    language = args.language or merged_meta.language
+
+    if out_fmt in ("cbz", "epub"):
+        if workers == 1:
+            encoded_c = [(lbl, encode_chapter_canvases(p, cfg, detector=shared_detector)) for lbl, p in sources]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futs_c = [
+                    (lbl, pool.submit(encode_chapter_canvases, p, cfg, detector=shared_detector))
+                    for lbl, p in sources
+                ]
+                encoded_c = [(lbl, fut.result()) for lbl, fut in futs_c]
+        encoded_c = [(lbl, cs) for lbl, cs in encoded_c if cs]
+        if not encoded_c:
+            print("Error: no readable pages were produced from inputs.", file=sys.stderr)
+            return 1
+        if out_fmt == "cbz":
+            page_count, chap_count = build_cbz_volume(
+                out_path,
+                title=title,
+                author=author,
+                chapters=encoded_c,
+                publisher=publisher,
+                language=language,
+                rtl=cfg.rtl,
+                image_format=args.image_format,
+            )
+        else:
+            page_count, chap_count = build_epub_volume(
+                out_path,
+                title=title,
+                author=author,
+                chapters=encoded_c,
+                publisher=publisher,
+                language=language or "en",
+                rtl=cfg.rtl,
+                image_format=args.image_format,
+            )
+        dt = time.perf_counter() - t0
+        size_mb = out_path.stat().st_size / (1024 * 1024)
+        vis_w, vis_h = (cfg.height, cfg.width) if cfg.layout_mode == "landscape_halves" else (cfg.width, cfg.height)
+        print(
+            f"Wrote {out_path} ({page_count} screens, {chap_count} chapters, "
+            f"{vis_w}x{vis_h} {out_fmt.upper()}/{args.image_format} {cfg.layout_mode}, "
+            f"{size_mb:.2f} MB) in {dt:.2f}s"
+        )
+        if args.preview_dir:
+            prev_dir = Path(args.preview_dir)
+            prev_dir.mkdir(parents=True, exist_ok=True)
+            flat = [im for _, cs in encoded_c for im in cs]
+            limit = args.preview_limit
+            count = len(flat) if limit <= 0 else min(len(flat), limit)
+            for idx in range(count):
+                flat[idx].save(prev_dir / f"page_{idx + 1:04d}.png")
+            print(f"Exported {count} preview PNGs to {prev_dir}")
+        return 0
+
     if workers == 1:
-        encoded = [(lbl, encode_chapter_source(p, cfg)) for lbl, p in sources]
+        encoded = [(lbl, encode_chapter_source(p, cfg, detector=shared_detector)) for lbl, p in sources]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(lbl, pool.submit(encode_chapter_source, p, cfg)) for lbl, p in sources]
+            futs = [
+                (lbl, pool.submit(encode_chapter_source, p, cfg, detector=shared_detector))
+                for lbl, p in sources
+            ]
             encoded = [(lbl, fut.result()) for lbl, fut in futs]
 
     encoded = [(lbl, pgs) for lbl, pgs in encoded if pgs]
@@ -143,11 +233,6 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         print("Error: no readable pages were produced from inputs.", file=sys.stderr)
         return 1
 
-    out_path = Path(args.output)
-    title = args.title or merged_meta.display_title(fallback=out_path.stem)
-    author = args.author or merged_meta.author
-    publisher = args.publisher or merged_meta.publisher
-    language = args.language or merged_meta.language
     page_count, chap_count = build_xtc_volume(
         out_path,
         title=title,
@@ -196,9 +281,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_ins.add_argument("file", help="Path to .xtc or .xtch file.")
     p_ins.set_defaults(func=_cmd_inspect)
 
-    p_conv = sub.add_parser("convert", help="Convert CBZ/ZIP/EPUB/PDF/CBR archives or image folders into .xtc/.xtch.")
+    p_conv = sub.add_parser(
+        "convert",
+        help="Convert CBZ/ZIP/EPUB/PDF/CBR archives or image folders into .xtc/.xtch, .cbz, or fixed-layout .epub.",
+    )
     p_conv.add_argument("inputs", nargs="+", help="One or more CBZ/ZIP/EPUB/PDF/CBR files, images, or directories.")
-    p_conv.add_argument("-o", "--output", required=True, help="Output .xtc or .xtch file path.")
+    p_conv.add_argument("-o", "--output", required=True, help="Output .xtc, .xtch, .cbz, or .epub file path.")
+    p_conv.add_argument(
+        "--format",
+        choices=("auto", "xtc", "cbz", "epub"),
+        default="auto",
+        help="Output container format (default: auto from output file extension).",
+    )
+    p_conv.add_argument(
+        "--image-format",
+        choices=("png", "webp", "jpeg"),
+        default="png",
+        help="Image codec used inside CBZ/EPUB exports (default: png).",
+    )
     p_conv.add_argument("--device", default="eego-a4", help="Device preset slug (default: eego-a4).")
     p_conv.add_argument("--width", type=int, default=None, help="Override screen width in pixels.")
     p_conv.add_argument("--height", type=int, default=None, help="Override screen height in pixels.")
@@ -217,24 +317,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_conv.add_argument(
         "--dither",
-        choices=("hybrid", "floyd", "atkinson"),
+        choices=("hybrid", "hybrid_ostro", "ostromoukhov", "floyd", "atkinson"),
         default="hybrid",
-        help="1-bit dithering strategy (default: hybrid).",
+        help="1-bit dithering strategy (default: hybrid; hybrid_ostro uses Ostromoukhov 2001 + bubble-clean).",
     )
     p_conv.add_argument("--gamma", type=float, default=1.06, help="Tone gamma curve (default: 1.06).")
     p_conv.add_argument("--strength", type=float, default=0.94, help="Dither error diffusion strength (default: 0.94).")
     p_conv.add_argument("--threshold", type=float, default=128.0, help="1-bit quantization threshold (default: 128.0).")
     p_conv.add_argument("--no-split-spreads", action="store_true", help="Disable automatic double-page spread splitting.")
     p_conv.add_argument("--no-deskew", action="store_true", help="Disable automatic small-angle deskew for crooked scans.")
+    p_conv.add_argument(
+        "--no-prune-folios",
+        action="store_true",
+        help="Disable automatic removal of floating print page numbers in outer bottom margins.",
+    )
+    p_conv.add_argument(
+        "--skip-blank",
+        action="store_true",
+        help="Skip pure blank white/black scanner separator pages.",
+    )
+    p_conv.add_argument(
+        "--no-diagonal-panels",
+        action="store_true",
+        help="Disable slanted/diagonal-gutter polygon panel detection & masking.",
+    )
+    p_conv.add_argument(
+        "--split-wide-panels",
+        action="store_true",
+        help="Sub-split ultra-wide full-width panoramic panels into zoomed RTL/LTR halves.",
+    )
     p_conv.add_argument("--landscape-rot", choices=("cw", "ccw"), default="cw", help="Rotation for landscape_halves.")
-    p_conv.add_argument("--title", default="", help="Volume title embedded in XTC metadata (auto-reads ComicInfo/EPUB).")
-    p_conv.add_argument("--author", default="", help="Author embedded in XTC metadata (auto-reads ComicInfo/EPUB).")
-    p_conv.add_argument("--publisher", default="", help="Publisher embedded in XTC metadata.")
-    p_conv.add_argument("--language", default="", help="Language code embedded in XTC metadata (e.g. en, ja).")
+    p_conv.add_argument("--title", default="", help="Volume title embedded in metadata (auto-reads ComicInfo/EPUB).")
+    p_conv.add_argument("--author", default="", help="Author embedded in metadata (auto-reads ComicInfo/EPUB).")
+    p_conv.add_argument("--publisher", default="", help="Publisher embedded in metadata.")
+    p_conv.add_argument("--language", default="", help="Language code embedded in metadata (e.g. en, ja).")
     p_conv.add_argument(
         "--progress-bar",
         action="store_true",
-        help="Stamp a sleek bottom reading progress bar with chapter tick marks onto every page.",
+        help="Stamp a sleek bottom reading progress bar with chapter tick marks onto every XTC page.",
+    )
+    p_conv.add_argument(
+        "--page-numbers",
+        action="store_true",
+        help="Stamp a crisp 5x7 synthetic page counter (N/Total) in the bottom-right corner of every XTC page.",
     )
     p_conv.add_argument(
         "--progress-bar-height",
@@ -245,7 +370,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument(
         "--no-skip-cover-bar",
         action="store_true",
-        help="Also stamp the reading progress bar on page 1 (cover).",
+        help="Also stamp the reading progress bar / page number on page 1 (cover).",
+    )
+    p_conv.add_argument(
+        "--embed-thumbnail",
+        action="store_true",
+        help="Embed a downscaled 1-bit XTG cover thumbnail at thumbOffset (for stock Xteink firmware).",
+    )
+    p_conv.add_argument(
+        "--detector",
+        default="classical",
+        help=f"Panel detector backend (built-in: {', '.join(list_detectors())}; default: classical).",
+    )
+    p_conv.add_argument(
+        "--model",
+        default="",
+        help="Optional ONNX model file path when using --detector onnx.",
     )
     p_conv.add_argument(
         "--pdf-height",

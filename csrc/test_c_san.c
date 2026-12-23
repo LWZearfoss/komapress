@@ -22,9 +22,17 @@ static void test_overflow_and_null_guards(void) {
     assert(atkinson_serp_to_xtg(NULL, dummy, 4, 4, 0.80f, 128.0f) == -1);
     assert(atkinson_serp_to_xtg(dummy, dummy, 40000, 40000, 0.80f, 128.0f) == -1);
 
+    assert(ostromoukhov_serp_to_xtg(NULL, dummy, 4, 4, 0.94f, 128.0f) == -1);
+    assert(ostromoukhov_serp_to_xtg(dummy, NULL, 4, 4, 0.94f, 128.0f) == -1);
+    assert(ostromoukhov_serp_to_xtg(dummy, dummy, 0, 4, 0.94f, 128.0f) == -1);
+    assert(ostromoukhov_serp_to_xtg(dummy, dummy, 40000, 10, 0.94f, 128.0f) == -1);
+
     assert(hybrid_bubble_clean_to_xtg(NULL, dummy, dummy, 4, 4, 0.94f, 128.0f) == -1);
     assert(hybrid_bubble_clean_to_xtg(dummy, dummy, dummy, 40000, 1, 0.94f, 128.0f) == -1);
     assert(hybrid_bubble_clean_to_xtg(dummy, dummy, dummy, INT_MAX, 1, 0.94f, 128.0f) == -1);
+
+    assert(hybrid_ostromoukhov_bubble_clean_to_xtg(NULL, dummy, dummy, 4, 4, 0.94f, 128.0f) == -1);
+    assert(hybrid_ostromoukhov_bubble_clean_to_xtg(dummy, dummy, dummy, 40000, 1, 0.94f, 128.0f) == -1);
 
     assert(floyd_serp_to_xth(NULL, dummy, 4, 4, 0.94f) == -1);
     assert(floyd_serp_to_xth(dummy, dummy, 0, 4, 0.94f) == -1);
@@ -74,6 +82,14 @@ static void test_non_div8_canaries_and_xth(void) {
         memset(xtg, 0xCC, xtg_sz + 32u);
         assert(hybrid_bubble_clean_to_xtg(raw, raw, xtg, w, h, 0.94f, 128.0f) == 0);
         for (size_t k = 0; k < 32u; k++) assert(xtg[xtg_sz + k] == 0xCC);
+
+        memset(xtg, 0xCE, xtg_sz + 32u);
+        assert(ostromoukhov_serp_to_xtg(raw, xtg, w, h, 0.94f, 128.0f) == 0);
+        for (size_t k = 0; k < 32u; k++) assert(xtg[xtg_sz + k] == 0xCE);
+
+        memset(xtg, 0xCF, xtg_sz + 32u);
+        assert(hybrid_ostromoukhov_bubble_clean_to_xtg(raw, raw, xtg, w, h, 0.94f, 128.0f) == 0);
+        for (size_t k = 0; k < 32u; k++) assert(xtg[xtg_sz + k] == 0xCF);
 
         memset(xth, 0xDD, xth_sz + 32u);
         assert(floyd_serp_to_xth(raw, xth, w, h, 0.94f) == 0);
