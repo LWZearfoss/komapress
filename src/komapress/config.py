@@ -39,6 +39,10 @@ class EncoderConfig:
     landscape_rotation: LandscapeRotation = "cw"
     margin_pad: int = 2
     auto_deskew: bool = True
+    progress_bar: bool = False
+    progress_bar_height: int = 4
+    progress_bar_skip_cover: bool = True
+    pdf_target_height: int = 1600
 
     def __post_init__(self) -> None:
         if not isinstance(self.width, int) or isinstance(self.width, bool) or not (1 <= self.width <= 32768):
@@ -69,6 +73,18 @@ class EncoderConfig:
             raise ValueError(f"max_zoom must be finite and >= target_zoom, got {self.max_zoom}")
         if not (math.isfinite(self.min_solo_ratio) and 0.0 < self.min_solo_ratio <= 1.0):
             raise ValueError(f"min_solo_ratio must be finite and in (0.0, 1.0], got {self.min_solo_ratio}")
+        if (
+            not isinstance(self.progress_bar_height, int)
+            or isinstance(self.progress_bar_height, bool)
+            or not (2 <= self.progress_bar_height <= 24)
+        ):
+            raise ValueError(f"progress_bar_height must be an int in [2, 24], got {self.progress_bar_height!r}")
+        if (
+            not isinstance(self.pdf_target_height, int)
+            or isinstance(self.pdf_target_height, bool)
+            or not (200 <= self.pdf_target_height <= 8000)
+        ):
+            raise ValueError(f"pdf_target_height must be an int in [200, 8000], got {self.pdf_target_height!r}")
 
     @property
     def row_bytes(self) -> int:
@@ -100,7 +116,7 @@ class EncoderConfig:
 
     def cache_signature(self) -> str:
         """Deterministic string capturing every parameter that affects rendered bytes."""
-        return (
+        sig = (
             f"kp1:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
             f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
@@ -108,6 +124,9 @@ class EncoderConfig:
             f":msr={self.min_solo_ratio:.3f}:rot={self.landscape_rotation}:pad={self.margin_pad}"
             f":dsk={int(self.auto_deskew)}"
         )
+        if self.pdf_target_height != 1600:
+            sig += f":pdfh={self.pdf_target_height}"
+        return sig
 
     def with_overrides(self, **kwargs: object) -> EncoderConfig:
         """Return a new EncoderConfig with selected fields replaced."""

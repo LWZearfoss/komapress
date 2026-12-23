@@ -16,8 +16,17 @@ from komapress.image_ops import (
     split_spread_smart,
     trim_margins,
 )
+from komapress.metadata import (
+    ComicMetadata,
+    extract_comic_metadata,
+    merge_comic_metadata,
+    parse_comic_info_xml,
+    parse_epub_opf_metadata,
+)
+from komapress.overlay import stamp_progress_bar_on_page
 from komapress.packer import compose_screen, pack_upright_dp, smart_split_landscape_halves
 from komapress.panels import detect_panels, infer_canvas_bg
+from komapress.sources import ARCHIVE_EXTS, is_supported_source, iter_source_images
 from komapress.xtc import (
     XtcChapter,
     XtcMetadata,
@@ -34,10 +43,12 @@ from komapress.xtc import (
     read_xtc_page,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
+    "ARCHIVE_EXTS",
+    "ComicMetadata",
     "DEVICE_PRESETS",
     "DevicePreset",
     "EncoderConfig",
@@ -56,19 +67,26 @@ __all__ = [
     "encode_image_bytes",
     "encode_image_to_canvases",
     "estimate_skew_angle",
+    "extract_comic_metadata",
     "get_device_preset",
     "get_or_encode_chapter_cached",
     "infer_canvas_bg",
     "inspect_xtc",
     "is_native_available",
+    "is_supported_source",
     "is_valid_archive_image",
+    "iter_source_images",
     "list_device_presets",
+    "merge_comic_metadata",
     "natural_sort_key",
     "normalize_levels",
     "pack_upright_dp",
+    "parse_comic_info_xml",
+    "parse_epub_opf_metadata",
     "read_xtc_page",
     "render_canvas_to_page",
     "smart_split_landscape_halves",
     "split_spread_smart",
+    "stamp_progress_bar_on_page",
     "trim_margins",
 ]

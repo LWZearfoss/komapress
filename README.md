@@ -24,8 +24,12 @@
   - **93% tonal fidelity** via register-carried Serpentine Floyd-Steinberg (`strength=0.94`, `gamma=1.06`, `thr=128`), keeping pure paper `[248..255]` spotless white and pure ink `[0..9]` solid black.
   - **Dark-ink-gated Bubble-Clean:** L1-cache-streaming 9×9 shift-reduce max/min + sliding column histogram sharpens small speech-bubble text (`!`, `?`, `i` dots) and white-on-black text with **zero** corruption of pale halftone screentones.
   - Also supports pure **Serpentine Floyd-Steinberg**, true **Serpentine Bill Atkinson** (6/8 error diffusion), and native **2-bit 4-level grayscale `.xtch` (`XTH`)**.
-- **Strict CrossPoint v2.1.0 Binary Codec**
-  - Byte-for-byte compliant `.xtc` (1-bit `XTG`) and `.xtch` (2-bit `XTH`) writer **and** spec-verifying reader/inspector (`komapress inspect`), including explicit RTL/LTR `readDirection`, 1-based chapter TOC records, safe multi-byte UTF-8 metadata truncation, and thread-safe atomic writes.
+- **Multi-Format Comic Inputs & Auto-Metadata**
+  - Reads **CBZ/ZIP**, **image-based EPUB comics** (exact OPF spine reading order + SVG `<image>` support, zero extra dependencies), **image folders**, **single images**, plus optional **PDF** (`pip install 'komapress[pdf]'` or `pdftoppm`) and **CBR/RAR** (`pip install 'komapress[cbr]'` or `bsdtar`/`7z`/`unrar`; ZIP-signature `.cbr` files work with zero extra dependencies).
+  - Automatically reads **`ComicInfo.xml`** and **EPUB OPF** metadata (`title`, `series`, `volume`, `author`, `publisher`, `language`, and `--auto-direction` RTL/LTR detection).
+- **Strict CrossPoint v2.1.0 Binary Codec & Reading Progress Bar**
+  - Byte-for-byte compliant `.xtc` (1-bit `XTG`) and `.xtch` (2-bit `XTH`) writer **and** spec-verifying reader/inspector (`komapress inspect`), including explicit RTL/LTR `readDirection`, 1-based chapter TOC records, full metadata (`title`, `author`, `publisher`, `language`), safe multi-byte UTF-8 truncation, and thread-safe atomic writes.
+  - Optional **stamped reading progress bar** (`--progress-bar`) patched directly onto XTG/XTH bitplanes (zero cache invalidation!) with contrasting 1px white separator halo, chapter boundary tick marks, cover-skip, and exact orientation support for portrait and rotated `landscape_halves` (`cw`/`ccw`).
 - **Fast C11 Core + Bit-Exact Pure-NumPy Fallback**
   - Compiles cleanly with `-O3 -std=c11 -Wall -Wextra -Werror` and passes AddressSanitizer + UndefinedBehaviorSanitizer with zero leaks or UB.
   - Automatically falls back to a bit-identical pure-NumPy implementation if no C compiler is present.
@@ -36,7 +40,7 @@
 
 ```mermaid
 flowchart LR
-    A["CBZ / ZIP / Image Folder"] --> B["decode_gray_image<br/>EXIF, I;16+tRNS, RGBA/P+tRNS"]
+    A["CBZ / EPUB / PDF / CBR / Folder"] --> B["decode_gray_image<br/>EXIF, I;16+tRNS, RGBA/P+tRNS"]
     B --> C["split_spread_smart<br/>Quietest fold + 1.2% art overlap"]
     C --> D["trim_margins &amp; normalize_levels<br/>O(256) histogram-LUT + dark-sky floor"]
     D --> E["detect_panels<br/>White/Black/Gray gutters, C 8-CC, 4-koma"]
@@ -71,7 +75,7 @@ Benchmarked with the native C11 accelerator (`gcc -O3 -std=c11`) on a 10-chapter
 | 10-chapter volume build (6 threads) | **~1.9 s** | 660 rendered screens (~350 screens/sec, 33.4 MB `.xtc`) |
 | 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~1.1 ms / screen** | Register-carried 2-row L1 sliding buffer |
 | 1-bit Hybrid + Bubble-Clean (`552×768`) | **~3.9 ms / screen** | L1-streaming 20 KB arena, zero full-frame allocations |
-| Full synthetic test suite (61 tests) | **~1.1 s** | Bit-exact parity verified against pure-NumPy fallback |
+| Full synthetic test suite (79 tests) | **~2.1 s** | Bit-exact parity verified against pure-NumPy fallback |
 
 ---
 
@@ -79,6 +83,8 @@ Benchmarked with the native C11 accelerator (`gcc -O3 -std=c11`) on a 10-chapter
 
 ```bash
 pip install .
+# Optional PDF / CBR support:
+pip install ".[pdf,cbr]"
 ```
 
 To require the native C11 accelerator during installation (fails if no C compiler is available):
@@ -105,15 +111,14 @@ make lint          # Run ruff linter
 # List built-in device presets and accelerator status
 komapress devices
 
-# Convert CBZ chapters to upright smart-panel 1-bit .xtc (default: eego-a4, RTL)
-komapress convert ch01.cbz ch02.cbz -o volume01.xtc \
-  --title "My Manga Vol. 1" --author "Author Name"
+# Convert CBZ/EPUB/PDF/CBR chapters (auto-reading ComicInfo.xml/OPF metadata) with reading progress bar
+komapress convert ch01.cbz ch02.cbz -o volume01.xtc --auto-direction --progress-bar
 
 # Target Xteink X4 with LTR Western comic reading order
 komapress convert ./comic_folder -o issue01.xtc --device xteink-x4 --ltr
 
 # Export 2-bit 4-level grayscale .xtch + PNG visual previews
-komapress convert ch01.cbz -o ch01.xtch --bit-depth 2 --preview-dir ./previews --preview-limit 10
+komapress convert book.epub -o book.xtch --bit-depth 2 --preview-dir ./previews --preview-limit 10
 
 # Inspect and validate an .xtc / .xtch container
 komapress inspect volume01.xtc

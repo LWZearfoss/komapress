@@ -7,7 +7,6 @@ import logging
 import os
 import struct
 import threading
-import zipfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,14 +19,14 @@ from komapress.dither import XTC_PAGE_HEADER_SIZE, render_canvas_to_page
 from komapress.image_ops import (
     decode_gray_image,
     estimate_skew_angle,
-    is_valid_archive_image,
-    natural_sort_key,
     normalize_levels,
     split_spread_smart,
     trim_margins,
 )
+from komapress.overlay import stamp_progress_bar_on_page
 from komapress.packer import compose_screen, pack_upright_dp, smart_split_landscape_halves
 from komapress.panels import detect_panels, infer_canvas_bg
+from komapress.sources import iter_source_images
 
 log = logging.getLogger("komapress")
 
@@ -75,6 +74,8 @@ class XtcMetadata:
     author: str
     chapters: tuple[XtcChapter, ...]
     pages: tuple[XtcPageEntry, ...]
+    publisher: str = ""
+    language: str = ""
 
 
 def encode_image_to_canvases(img_bytes: bytes, config: EncoderConfig | None = None) -> list[Image.Image]:
@@ -174,36 +175,14 @@ def encode_image_bytes(img_bytes: bytes, config: EncoderConfig | None = None) ->
 
 
 def encode_chapter_source(source_path: Path, config: EncoderConfig | None = None) -> list[bytes]:
-    """Encode a directory of images, a single image file, or a CBZ/ZIP archive into XTG/XTH pages."""
+    """Encode a directory, single image, CBZ/ZIP, EPUB comic, PDF, or CBR/RAR archive into XTG/XTH pages."""
     cfg = config or EncoderConfig()
     pages: list[bytes] = []
-    if source_path.is_dir():
-        files = sorted(
-            [
-                p
-                for p in source_path.rglob("*")
-                if p.is_file() and is_valid_archive_image(str(p.relative_to(source_path)))
-            ],
-            key=lambda p: natural_sort_key(str(p.relative_to(source_path))),
-        )
-        for p in files:
-            try:
-                pages.extend(encode_image_bytes(p.read_bytes(), cfg))
-            except Exception as exc:
-                log.warning("Skipping unreadable image %s: %s", p, exc)
-    elif source_path.is_file() and is_valid_archive_image(source_path.name):
-        pages.extend(encode_image_bytes(source_path.read_bytes(), cfg))
-    else:
-        with zipfile.ZipFile(source_path, "r") as zf:
-            names = sorted(
-                [n for n in zf.namelist() if is_valid_archive_image(n)],
-                key=natural_sort_key,
-            )
-            for n in names:
-                try:
-                    pages.extend(encode_image_bytes(zf.read(n), cfg))
-                except Exception as exc:
-                    log.warning("Skipping unreadable archive entry %s in %s: %s", n, source_path.name, exc)
+    for label, raw_bytes in iter_source_images(source_path, pdf_target_height=cfg.pdf_target_height):
+        try:
+            pages.extend(encode_image_bytes(raw_bytes, cfg))
+        except Exception as exc:
+            log.warning("Skipping unreadable image %s in %s: %s", label, source_path.name, exc)
     return pages
 
 
@@ -263,6 +242,11 @@ def build_xtc_volume(
     width: int | None = None,
     height: int | None = None,
     rtl: bool | None = None,
+    publisher: str = "",
+    language: str = "",
+    progress_bar: bool | None = None,
+    progress_bar_height: int | None = None,
+    progress_bar_skip_cover: bool | None = None,
 ) -> tuple[int, int]:
     """Assemble encoded XTG/XTH page blobs into a CrossPoint v2.1.0 compliant `.xtc`/`.xtch` volume."""
     cfg = config or EncoderConfig()
@@ -270,9 +254,16 @@ def build_xtc_volume(
     eff_w = cfg.width if width is None else width
     eff_h = cfg.height if height is None else height
     eff_rtl = cfg.rtl if rtl is None else rtl
+    eff_bar = cfg.progress_bar if progress_bar is None else progress_bar
+    eff_bar_h = cfg.progress_bar_height if progress_bar_height is None else progress_bar_height
+    eff_skip_cover = cfg.progress_bar_skip_cover if progress_bar_skip_cover is None else progress_bar_skip_cover
 
     if eff_bd not in (1, 2):
         raise ValueError(f"bit_depth must be 1 or 2, got {eff_bd}")
+    if eff_bar and (
+        not isinstance(eff_bar_h, int) or isinstance(eff_bar_h, bool) or not (2 <= eff_bar_h <= 24)
+    ):
+        raise ValueError(f"progress_bar_height must be an int in [2, 24], got {eff_bar_h!r}")
 
     expected_magic = XTG_MAGIC if eff_bd == 1 else XTH_MAGIC
     expected_data_sz = (
@@ -334,7 +325,31 @@ def build_xtc_volume(
         0,  # thumbOffset
         chapter_offset if chap_records else 0,
     )
-    metadata = _padded_utf8(title, 128) + _padded_utf8(author, 64) + (b"\x00" * 64)
+    if eff_bar:
+        chap_starts_0 = [start_1 - 1 for _, start_1, _ in chap_records]
+        rot_arg = cfg.landscape_rotation if (cfg.layout_mode == "landscape_halves" and eff_w != eff_h) else None
+        total_n = len(all_pages)
+        all_pages = [
+            stamp_progress_bar_on_page(
+                blob,
+                idx,
+                total_n,
+                chapter_starts=chap_starts_0,
+                bar_height=eff_bar_h,
+                skip_cover=eff_skip_cover,
+                landscape_rotation=rot_arg,
+            )
+            for idx, blob in enumerate(all_pages)
+        ]
+
+    metadata = (
+        _padded_utf8(title, 128)
+        + _padded_utf8(author, 64)
+        + _padded_utf8(publisher, 32)
+        + _padded_utf8(language, 16)
+        + struct.pack("<IHH", 0, 0, min(65535, len(chap_records)))
+        + (b"\x00" * 8)
+    )
     chapter_bytes = bytearray()
     for name, start_1, end_1 in chap_records:
         chapter_bytes += _padded_utf8(name, 80)
@@ -445,11 +460,15 @@ def inspect_xtc(path: Path) -> XtcMetadata:
 
     title = ""
     author = ""
+    publisher = ""
+    language = ""
     if has_meta:
         if meta_off + XTC_METADATA_SIZE > file_size:
             raise ValueError("Metadata block exceeds file bounds")
         title = data[meta_off : meta_off + 128].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
         author = data[meta_off + 128 : meta_off + 192].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+        publisher = data[meta_off + 192 : meta_off + 224].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+        language = data[meta_off + 224 : meta_off + 240].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
 
     pt_size = page_count * XTC_PAGE_ENTRY_SIZE
     if pt_off < 48 or pt_off + pt_size > file_size:
@@ -509,6 +528,8 @@ def inspect_xtc(path: Path) -> XtcMetadata:
         author=author,
         chapters=tuple(chapters),
         pages=tuple(pages),
+        publisher=publisher,
+        language=language,
     )
 
 
