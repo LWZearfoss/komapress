@@ -70,3 +70,17 @@ jobs:
         run: ruff check src tests
       - name: Smoke-test CLI
         run: komapress devices
+
+  wasm-web:
+    name: WebAssembly (C11 wasm32) & Browser Modules
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify reproducible C11 -> wasm32 build & browser module parity
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
+          make wasm
+          node tests/test_wasm_parity.mjs

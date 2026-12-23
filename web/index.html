@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>komapress — Browser WebAssembly Manga &amp; Comic E-Ink Converter</title>
+  <meta name="description" content="Convert CBZ, EPUB, and manga images into upright smart-panel 1-bit/2-bit .xtc, .xtch, .cbz, and Fixed-Layout EPUB 3.0 right in your browser using C11 WebAssembly.">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/favicon.svg" alt="" class="brand-mark" width="28" height="28">
+      <div>
+        <h1>komapress <span class="ver">v1.4</span></h1>
+        <p class="subtitle">Upright Smart-Panel Manga &amp; Comic E-Ink Studio &middot; 100% Local C11 WebAssembly</p>
+      </div>
+    </div>
+    <div class="topbar-meta">
+      <span id="wasmBadge" class="pill pill-muted">Loading C11 WASM&hellip;</span>
+      <a class="nav-link" href="https://github.com/LWZearfoss/komapress" target="_blank" rel="noopener">GitHub</a>
+      <a class="nav-link" href="https://luke.zone" target="_blank" rel="noopener">luke.zone</a>
+    </div>
+  </header>
+
+  <main class="studio">
+    <!-- Left Settings & Input Rail -->
+    <aside class="controls-rail">
+      <section class="panel drop-panel">
+        <div id="dropZone" class="drop-zone" tabindex="0" role="button" aria-label="Drop manga CBZ, EPUB, or images">
+          <input id="fileInput" type="file" multiple accept=".cbz,.zip,.epub,image/*" hidden>
+          <div class="drop-icon" aria-hidden="true">&#9638;</div>
+          <p class="drop-title">Drop <strong>.cbz</strong>, <strong>.epub</strong>, or images</p>
+          <p class="drop-hint">Processed locally in your browser &mdash; nothing is ever uploaded.</p>
+          <div class="drop-actions">
+            <button id="browseBtn" type="button" class="btn btn-primary">Choose Files</button>
+            <button id="demoBtn" type="button" class="btn btn-secondary">Try Demo Page</button>
+          </div>
+        </div>
+        <div id="fileSummary" class="file-summary hidden"></div>
+      </section>
+
+      <section class="panel">
+        <h2 class="section-title">Device &amp; Output</h2>
+        <div class="field">
+          <label for="presetSelect">Target Reader</label>
+          <select id="presetSelect"></select>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="widthInput">Width (px)</label>
+            <input id="widthInput" type="number" min="64" max="4096" value="552">
+          </div>
+          <div class="field">
+            <label for="heightInput">Height (px)</label>
+            <input id="heightInput" type="number" min="64" max="4096" value="768">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="formatSelect">Export Format</label>
+            <select id="formatSelect">
+              <option value="xtc">.xtc (1-bit XTC)</option>
+              <option value="xtch">.xtch (2-bit Gray)</option>
+              <option value="epub">.epub (EPUB 3.0)</option>
+              <option value="cbz">.cbz (+ComicInfo)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="layoutSelect">Layout Mode</label>
+            <select id="layoutSelect">
+              <option value="smart_panels">Smart Panels (DP)</option>
+              <option value="whole">Whole Page</option>
+              <option value="landscape_halves">Landscape Halves</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="ditherSelect">C11 Dither Engine</label>
+            <select id="ditherSelect">
+              <option value="hybrid_ostro">Hybrid Ostromoukhov</option>
+              <option value="hybrid">Hybrid Floyd</option>
+              <option value="ostromoukhov">Ostromoukhov</option>
+              <option value="floyd">Floyd-Steinberg</option>
+              <option value="atkinson">Bill Atkinson</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dirSelect">Reading Order</label>
+            <select id="dirSelect">
+              <option value="rtl">RTL (Manga)</option>
+              <option value="ltr">LTR (Western)</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2 class="section-title">Smart-Panel &amp; E-Ink Options</h2>
+        <div class="toggle-grid">
+          <label class="toggle"><input id="optSplitSpreads" type="checkbox" checked><span>Split Double Spreads</span></label>
+          <label class="toggle"><input id="optPruneFolios" type="checkbox" checked><span>Prune Print Page Numbers</span></label>
+          <label class="toggle"><input id="optDiagonal" type="checkbox" checked><span>Diagonal Polygon Masking</span></label>
+          <label class="toggle"><input id="optSplitWide" type="checkbox"><span>Split Wide Panoramic Panels</span></label>
+          <label class="toggle"><input id="optSkipBlank" type="checkbox"><span>Skip Blank Separator Pages</span></label>
+          <label class="toggle"><input id="optProgressBar" type="checkbox"><span>Reading Progress Bar</span></label>
+          <label class="toggle"><input id="optPageNumbers" type="checkbox"><span>5&times;7 Synthetic Page Numbers</span></label>
+          <label class="toggle"><input id="optThumbnail" type="checkbox"><span>Embed XTC Cover Thumbnail</span></label>
+        </div>
+      </section>
+
+      <details class="panel">
+        <summary class="section-title summary-toggle">Metadata &amp; Tone Tuning</summary>
+        <div class="details-body">
+          <div class="field">
+            <label for="metaTitle">Title</label>
+            <input id="metaTitle" type="text" placeholder="Auto-detected from filename / ComicInfo">
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="metaAuthor">Author</label>
+              <input id="metaAuthor" type="text" placeholder="Optional">
+            </div>
+            <div class="field">
+              <label for="metaLang">Language</label>
+              <input id="metaLang" type="text" value="en" maxlength="12">
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="field">
+              <label for="gammaInput">Gamma (<span id="gammaVal">1.06</span>)</label>
+              <input id="gammaInput" type="range" min="0.70" max="1.60" step="0.02" value="1.06">
+            </div>
+            <div class="field">
+              <label for="strengthInput">Dither (<span id="strengthVal">0.94</span>)</label>
+              <input id="strengthInput" type="range" min="0.50" max="1.00" step="0.02" value="0.94">
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <div class="export-bar">
+        <button id="renderBtn" type="button" class="btn btn-secondary" disabled>Re-Render</button>
+        <button id="exportBtn" type="button" class="btn btn-gold" disabled>Download .XTC</button>
+      </div>
+    </aside>
+
+    <!-- Right Interactive E-Ink Preview Stage -->
+    <section class="stage">
+      <div class="stage-toolbar">
+        <div class="view-tabs" role="tablist" aria-label="Preview view">
+          <button type="button" class="tab active" data-view="output">E-Ink Output</button>
+          <button type="button" class="tab" data-view="compare">Before / After</button>
+          <button type="button" class="tab" data-view="panels">Detected Panels</button>
+        </div>
+        <div class="stage-actions">
+          <label class="toggle compact"><input id="pixelZoomToggle" type="checkbox"><span>1:1 Native Pixels</span></label>
+          <div class="pager">
+            <button id="prevBtn" type="button" class="btn btn-icon" disabled aria-label="Previous screen">&larr;</button>
+            <span id="pageCounter" class="page-counter">0 / 0</span>
+            <button id="nextBtn" type="button" class="btn btn-icon" disabled aria-label="Next screen">&rarr;</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="progressBarWrap" class="progress-wrap hidden">
+        <div class="progress-track"><div id="progressFill" class="progress-fill"></div></div>
+        <span id="progressText" class="progress-text">Processing&hellip;</span>
+      </div>
+
+      <div id="statsBar" class="stats-bar hidden">
+        <span class="stat"><strong id="statScreens">0</strong> screens</span>
+        <span class="stat">Avg zoom <strong id="statZoom">1.00&times;</strong></span>
+        <span class="stat">C11 WASM <strong id="statWasm">0.0 ms</strong>/screen</span>
+        <span class="stat">Est. size <strong id="statSize">0 KB</strong></span>
+      </div>
+
+      <div id="stageViewport" class="stage-viewport">
+        <div id="emptyState" class="empty-state">
+          <div class="eink-placeholder">
+            <div class="bezel-screen">
+              <p class="placeholder-kicker">E-INK PREVIEW STAGE</p>
+              <p class="placeholder-title">Instant Upright Manga Packing</p>
+              <p class="placeholder-copy">
+                Drop any <strong>.cbz</strong>, <strong>.epub</strong>, or page image on the left &mdash; or click
+                <strong>Try Demo Page</strong> to inspect live C11 WebAssembly Ostromoukhov dithering and diagonal polygon masking at native 1:1 pixels.
+              </p>
+              <button id="emptyDemoBtn" type="button" class="btn btn-primary">Try Official Demo Page</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="previewContainer" class="preview-container hidden">
+          <figure id="srcFigure" class="device-frame hidden">
+            <figcaption id="srcCaption">Source Page &amp; Detected Panels</figcaption>
+            <div class="canvas-scroll">
+              <canvas id="srcCanvas"></canvas>
+            </div>
+          </figure>
+          <figure id="outFigure" class="device-frame">
+            <figcaption id="outCaption">Rendered E-Ink Screen</figcaption>
+            <div class="canvas-scroll">
+              <div class="bezel">
+                <canvas id="outCanvas"></canvas>
+              </div>
+            </div>
+          </figure>
+        </div>
+      </div>
+
+      <footer class="stage-footer">
+        <p>
+          <strong>Privacy:</strong> All decoding, panel detection, DP packing, and C11 WebAssembly dithering run locally in your browser.
+          Demo page from <em>Give My Regards to Black Jack</em> (ブラックジャックによろしく) by <strong>SHUHO SATO</strong> (佐藤秀峰),
+          official free secondary-use release via <a href="https://densho810.com/free/" target="_blank" rel="noopener">densho810.com/free</a>.
+        </p>
+      </footer>
+    </section>
+  </main>
+
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>

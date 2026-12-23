@@ -29,6 +29,7 @@ venv/
 *.png
 !docs/showcase.png
 *.jpg
+!web/demo/black_jack_p17.jpg
 *.jpeg
 *.webp
 

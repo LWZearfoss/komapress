@@ -1,0 +1,340 @@
+/** Zero-dependency pure-JS ZIP / CBZ / EPUB reader and writer (uses native browser CompressionStream/DecompressionStream). */
+
+const IMAGE_RE = /\.(png|jpe?g|webp|bmp|gif|avif)$/i;
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+
+export function crc32(bytes) {
+  let c = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+export function naturalSortKey(str) {
+  return str.split(/(\d+)/).map((p) => (/^\d+$/.test(p) ? Number(p) : p.toLowerCase()));
+}
+
+export function naturalCompare(a, b) {
+  const ka = naturalSortKey(a);
+  const kb = naturalSortKey(b);
+  const n = Math.min(ka.length, kb.length);
+  for (let i = 0; i < n; i++) {
+    if (ka[i] === kb[i]) continue;
+    if (typeof ka[i] === "number" && typeof kb[i] === "number") return ka[i] - kb[i];
+    return String(ka[i]) < String(kb[i]) ? -1 : 1;
+  }
+  return ka.length - kb.length;
+}
+
+export function isValidArchiveImage(name) {
+  const norm = name.replace(/\\/g, "/");
+  if (norm.endsWith("/")) return false;
+  const parts = norm.split("/");
+  if (parts.some((p) => p === "__MACOSX" || p.startsWith("."))) return false;
+  return IMAGE_RE.test(norm);
+}
+
+async function inflateRaw(compressed) {
+  if (typeof DecompressionStream === "undefined") {
+    throw new Error("Browser lacks DecompressionStream('deflate-raw') needed for compressed ZIP/CBZ archives.");
+  }
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(compressed);
+  writer.close();
+  const chunks = [];
+  const reader = ds.readable.getReader();
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) {
+    out.set(ch, off);
+    off += ch.byteLength;
+  }
+  return out;
+}
+
+async function deflateRaw(data) {
+  if (typeof CompressionStream === "undefined") return null;
+  const cs = new CompressionStream("deflate-raw");
+  const writer = cs.writable.getWriter();
+  writer.write(data);
+  writer.close();
+  const chunks = [];
+  const reader = cs.readable.getReader();
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) {
+    out.set(ch, off);
+    off += ch.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Parse a ZIP/CBZ/EPUB ArrayBuffer into a Map<string, { name, method, compSize, uncompSize, readBytes() }>.
+ */
+export function openZip(buffer) {
+  const u8 = new Uint8Array(buffer);
+  const dv = new DataView(buffer);
+  // Locate End of Central Directory (0x06054b50) scanning backwards up to 65KB
+  let eocd = -1;
+  const minOff = Math.max(0, u8.length - 65558);
+  for (let i = u8.length - 22; i >= minOff; i--) {
+    if (dv.getUint32(i, true) === 0x06054b50) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("Invalid ZIP/CBZ/EPUB archive (missing central directory).");
+
+  const cdCount = dv.getUint16(eocd + 10, true);
+  const cdOffset = dv.getUint32(eocd + 16, true);
+  const td = new TextDecoder("utf-8");
+  const entries = new Map();
+
+  let pos = cdOffset;
+  for (let i = 0; i < cdCount && pos + 46 <= u8.length; i++) {
+    if (dv.getUint32(pos, true) !== 0x02014b50) break;
+    const method = dv.getUint16(pos + 10, true);
+    const compSize = dv.getUint32(pos + 20, true);
+    const uncompSize = dv.getUint32(pos + 24, true);
+    const nameLen = dv.getUint16(pos + 28, true);
+    const extraLen = dv.getUint16(pos + 30, true);
+    const commentLen = dv.getUint16(pos + 32, true);
+    const localOff = dv.getUint32(pos + 42, true);
+    const name = td.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
+    pos += 46 + nameLen + extraLen + commentLen;
+
+    entries.set(name, {
+      name,
+      method,
+      compSize,
+      uncompSize,
+      async readBytes() {
+        if (dv.getUint32(localOff, true) !== 0x04034b50) {
+          throw new Error(`Corrupt local header for ${name}`);
+        }
+        const lNameLen = dv.getUint16(localOff + 26, true);
+        const lExtraLen = dv.getUint16(localOff + 28, true);
+        const dataStart = localOff + 30 + lNameLen + lExtraLen;
+        const slice = u8.subarray(dataStart, dataStart + compSize);
+        if (method === 0) return new Uint8Array(slice);
+        if (method === 8) return inflateRaw(slice);
+        throw new Error(`Unsupported ZIP compression method ${method} for ${name}`);
+      },
+    });
+  }
+  return entries;
+}
+
+function resolveRelPath(baseFile, href) {
+  const cleanHref = decodeURIComponent(href.split("#")[0].split("?")[0]);
+  const baseParts = baseFile.replace(/\\/g, "/").split("/");
+  baseParts.pop();
+  for (const part of cleanHref.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") baseParts.pop();
+    else baseParts.push(part);
+  }
+  return baseParts.join("/");
+}
+
+/**
+ * Extract ordered image entries & basic metadata from a CBZ/ZIP or image-based EPUB archive.
+ */
+export async function extractArchivePages(buffer, filename = "") {
+  const entries = openZip(buffer);
+  const isEpub = filename.toLowerCase().endsWith(".epub") || entries.has("META-INF/container.xml");
+  const meta = { title: "", author: "", publisher: "", language: "", rtlHint: null };
+
+  // Parse ComicInfo.xml if present
+  for (const [name, entry] of entries) {
+    const clean = name.replace(/\\/g, "/");
+    if (clean.toLowerCase().endsWith("comicinfo.xml") && !clean.includes("__MACOSX")) {
+      try {
+        const xml = new TextDecoder("utf-8").decode(await entry.readBytes());
+        const tag = (t) => {
+          const m = xml.match(new RegExp(`<${t}[^>]*>([^<]+)</${t}>`, "i"));
+          return m ? m[1].trim() : "";
+        };
+        meta.title = tag("Series") || tag("Title");
+        meta.author = tag("Writer") || tag("Penciller");
+        meta.publisher = tag("Publisher");
+        meta.language = tag("LanguageISO");
+        const manga = tag("Manga").toLowerCase();
+        if (manga.includes("yes")) meta.rtlHint = true;
+        else if (manga === "no") meta.rtlHint = false;
+      } catch {
+        // Soft-ignore malformed metadata XML
+      }
+      break;
+    }
+  }
+
+  // EPUB OPF spine-order extraction
+  if (isEpub && entries.has("META-INF/container.xml")) {
+    try {
+      const cXml = new TextDecoder("utf-8").decode(await entries.get("META-INF/container.xml").readBytes());
+      const opfMatch = cXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
+      if (opfMatch && entries.has(opfMatch[1])) {
+        const opfPath = opfMatch[1];
+        const opfXml = new TextDecoder("utf-8").decode(await entries.get(opfPath).readBytes());
+        const dcTag = (t) => {
+          const m = opfXml.match(new RegExp(`<dc:${t}[^>]*>([^<]+)</dc:${t}>`, "i"));
+          return m ? m[1].trim() : "";
+        };
+        if (!meta.title) meta.title = dcTag("title");
+        if (!meta.author) meta.author = dcTag("creator");
+        if (!meta.publisher) meta.publisher = dcTag("publisher");
+        if (!meta.language) meta.language = dcTag("language");
+        const prog = opfXml.match(/page-progression-direction\s*=\s*["'](rtl|ltr)["']/i);
+        if (prog) meta.rtlHint = prog[1].toLowerCase() === "rtl";
+
+        const manifest = new Map();
+        for (const m of opfXml.matchAll(/<item\b([^>]+)\/?>/gi)) {
+          const attrs = m[1];
+          const id = (attrs.match(/\bid\s*=\s*["']([^"']+)["']/i) || [])[1];
+          const href = (attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i) || [])[1];
+          if (id && href) manifest.set(id, resolveRelPath(opfPath, href));
+        }
+        const orderedImages = [];
+        const seen = new Set();
+        for (const m of opfXml.matchAll(/<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["']/gi)) {
+          const docPath = manifest.get(m[1]);
+          if (!docPath || !entries.has(docPath)) continue;
+          if (isValidArchiveImage(docPath)) {
+            if (!seen.has(docPath)) {
+              seen.add(docPath);
+              orderedImages.push(entries.get(docPath));
+            }
+            continue;
+          }
+          const xhtml = new TextDecoder("utf-8").decode(await entries.get(docPath).readBytes());
+          for (const im of xhtml.matchAll(/(?:src|xlink:href|href)\s*=\s*["']([^"']+\.(?:png|jpe?g|webp|gif))["']/gi)) {
+            const imgPath = resolveRelPath(docPath, im[1]);
+            if (entries.has(imgPath) && !seen.has(imgPath)) {
+              seen.add(imgPath);
+              orderedImages.push(entries.get(imgPath));
+            }
+          }
+        }
+        if (orderedImages.length > 0) {
+          return { entries: orderedImages, meta };
+        }
+      }
+    } catch {
+      // Fall back to natural-sorted image scan
+    }
+  }
+
+  const imageEntries = Array.from(entries.values())
+    .filter((e) => isValidArchiveImage(e.name))
+    .sort((a, b) => naturalCompare(a.name, b.name));
+
+  return { entries: imageEntries, meta };
+}
+
+/**
+ * Build a spec-compliant ZIP archive from [{ name: string, data: Uint8Array, store?: boolean }].
+ */
+export async function buildZip(files) {
+  const te = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const f of files) {
+    const nameBytes = te.encode(f.name);
+    const raw = f.data instanceof Uint8Array ? f.data : new Uint8Array(f.data);
+    const crc = crc32(raw);
+
+    let method = 0;
+    let payload = raw;
+    if (!f.store && raw.length > 128) {
+      const deflated = await deflateRaw(raw);
+      if (deflated && deflated.length < raw.length) {
+        method = 8;
+        payload = deflated;
+      }
+    }
+
+    const lhdr = new Uint8Array(30 + nameBytes.length);
+    const ldv = new DataView(lhdr.buffer);
+    ldv.setUint32(0, 0x04034b50, true);
+    ldv.setUint16(4, 20, true); // version needed
+    ldv.setUint16(6, 0x0800, true); // UTF-8 flag
+    ldv.setUint16(8, method, true);
+    ldv.setUint32(14, crc, true);
+    ldv.setUint32(18, payload.length, true);
+    ldv.setUint32(22, raw.length, true);
+    ldv.setUint16(26, nameBytes.length, true);
+    lhdr.set(nameBytes, 30);
+
+    const chdr = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(chdr.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(8, 0x0800, true);
+    cdv.setUint16(10, method, true);
+    cdv.setUint32(16, crc, true);
+    cdv.setUint32(20, payload.length, true);
+    cdv.setUint32(24, raw.length, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint32(42, offset, true);
+    chdr.set(nameBytes, 46);
+
+    localParts.push(lhdr, payload);
+    centralParts.push(chdr);
+    offset += lhdr.length + payload.length;
+  }
+
+  let cdSize = 0;
+  for (const c of centralParts) cdSize += c.length;
+
+  const eocd = new Uint8Array(22);
+  const edv = new DataView(eocd.buffer);
+  edv.setUint32(0, 0x06054b50, true);
+  edv.setUint16(8, files.length, true);
+  edv.setUint16(10, files.length, true);
+  edv.setUint32(12, cdSize, true);
+  edv.setUint32(16, offset, true);
+
+  const totalSize = offset + cdSize + 22;
+  const out = new Uint8Array(totalSize);
+  let pos = 0;
+  for (const p of localParts) {
+    out.set(p, pos);
+    pos += p.length;
+  }
+  for (const c of centralParts) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  out.set(eocd, pos);
+  return out;
+}

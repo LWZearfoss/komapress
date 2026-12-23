@@ -2,6 +2,9 @@
 
 **High-speed upright smart-panel manga & comic encoder with Ostromoukhov / hybrid 1-bit & 2-bit e-ink dithering for CrossPoint `.xtc`/`.xtch`, `.cbz`, and Fixed-Layout `.epub` readers.**
 
+> **Try it in your browser (100% local C11 WebAssembly — zero uploads):** **[komapress.luke.zone](https://komapress.luke.zone)**
+> **Self-hosted Suwayomi + CrossPoint Wi-Fi sync server:** **[crosspoint-manga-sync](https://github.com/LWZearfoss/crosspoint-manga-sync)**
+
 `komapress` solves the classic small-screen e-ink manga dilemma: on 3.7"–4.3" e-ink devices (EEGO A4, Xteink X4, Xteink X3), whole-page scaling shrinks dialogue below the Nyquist legibility limit, while 2-bit grayscale refreshes are ~3× slower than native 1-bit B/W page turns. `komapress` keeps your reader **100% upright** and **1-bit instant**, magnifying panels 1.5×–2.45× via closed-form Global Dynamic Programming while preserving 93% of grayscale tonal shading and print-sharp speech-bubble lettering.
 
 ![komapress before-and-after upright smart-panel e-ink rendering showcase](docs/showcase.png)
