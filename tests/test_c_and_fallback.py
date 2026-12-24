@@ -627,8 +627,10 @@ def test_page_parallel_workers_byte_exact_determinism(tmp_path: Path):
             "    libs = list(pool.map(lambda _: nv._get_vision_lib() is not None, range(8)))\n"
             "assert all(libs), f'Cold-start thread race returned None: {libs}'\n"
         )
+        pkg_root = str(Path(nat.__file__).resolve().parents[1])
         env = os.environ.copy()
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_root}{os.pathsep}{prev_pp}" if prev_pp else pkg_root
         for _ in range(3):
             subprocess.run([sys.executable, "-c", race_code], env=env, check=True)
             out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip()
