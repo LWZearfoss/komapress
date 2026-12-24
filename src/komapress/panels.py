@@ -104,15 +104,35 @@ def infer_canvas_bg(g: np.ndarray) -> int:
     return 0
 
 
-def _suri_vertical_strips(w: int, h: int, tw: int = DEFAULT_WIDTH, th: int = DEFAULT_HEIGHT) -> list[list[int]]:
-    """Evenly-overlapped vertical bands sized to target aspect ratio for ultra-tall webtoons."""
+def _suri_vertical_strips(
+    w: int, h: int, tw: int = DEFAULT_WIDTH, th: int = DEFAULT_HEIGHT,
+    g: np.ndarray | None = None, bg_val: int = 255,
+) -> list[list[int]]:
+    """Content-aware gutter-snapping vertical slicer for ultra-tall webtoons and long text notes."""
     band = max(1, (th * w) // max(1, tw))
     if band >= h:
         return [[0, 0, w, h]]
-    n = (h + band - 1) // band
-    if n <= 1:
-        return [[0, 0, w, h]]
-    return [[0, (i * (h - band)) // (n - 1), w, min(h, (i * (h - band)) // (n - 1) + band)] for i in range(n)]
+    if g is None or g.shape != (h, w):
+        n = (h + band - 1) // band
+        return [[0, (i * (h - band)) // (n - 1), w, min(h, (i * (h - band)) // (n - 1) + band)] for i in range(n)] if n > 1 else [[0, 0, w, h]]
+    row_fg = (g < WHITE_GUTTER_THR).mean(axis=1) if bg_val == 255 else (g > 32).mean(axis=1)
+    strips: list[list[int]] = []
+    y, used_gutter = 0, False
+    while y < h:
+        if h - y <= band:
+            strips.append([0, y if used_gutter else max(0, h - band), w, h])
+            break
+        lo, hi = y + max(1, int(0.58 * band)), min(h - 1, y + band)
+        runs = find_runs(row_fg[lo:hi] <= 0.008, 2)
+        if runs:
+            cut = lo + (runs[-1][0] + runs[-1][1]) // 2
+            strips.append([0, y, w, cut])
+            y, used_gutter = cut, True
+        else:
+            ov = max(8, int(0.05 * band))
+            strips.append([0, y, w, min(h, y + band)])
+            y = max(y + 1, y + band - ov)
+    return strips or [[0, 0, w, h]]
 
 
 def _trim_box_u8(content_u8: np.ndarray, box: list[int]) -> list[int] | None:
@@ -605,33 +625,39 @@ def _absorb_nearby_orphans(
     ]
     if not qualifying or len(qualifying) > 2 * len(keep):
         return
-    for ob in qualifying:
-        ob_area = (ob[2] - ob[0]) * (ob[3] - ob[1])
-        cands: list[tuple[int, int]] = []
-        for idx_k, kb in enumerate(keep):
-            dx = max(0, max(ob[0] - kb[2], kb[0] - ob[2]))
-            dy = max(0, max(ob[1] - kb[3], kb[1] - ob[3]))
-            if max(dx, dy) <= max_dist:
-                cands.append((dx * dx + dy * dy, idx_k))
-        cands.sort()
-        for _dist_sq, idx_k in cands:
-            kb = keep[idx_k]
-            merged = [min(kb[0], ob[0]), min(kb[1], ob[1]), max(kb[2], ob[2]), max(kb[3], ob[3])]
-            kb_area = (kb[2] - kb[0]) * (kb[3] - kb[1])
-            merged_area = (merged[2] - merged[0]) * (merged[3] - merged[1])
-            if merged_area > int(1.35 * kb_area) + 2 * ob_area:
-                continue
-            adds_overlap = any(
-                idx_j != idx_k
-                and max(0, min(merged[2], jb[2]) - max(merged[0], jb[0]))
-                * max(0, min(merged[3], jb[3]) - max(merged[1], jb[1]))
-                > max(0, min(kb[2], jb[2]) - max(kb[0], jb[0]))
-                * max(0, min(kb[3], jb[3]) - max(kb[1], jb[1]))
-                for idx_j, jb in enumerate(keep)
+    remaining = list(qualifying)
+    for _ in range(3):
+        next_rem: list[list[int]] = []
+        progressed = False
+        scored: list[tuple[int, list[int], list[tuple[int, int]]]] = []
+        for ob in remaining:
+            cands = sorted(
+                (dx * dx + dy * dy, idx_k)
+                for idx_k, kb in enumerate(keep)
+                if max(dx := max(0, max(ob[0] - kb[2], kb[0] - ob[2])), dy := max(0, max(ob[1] - kb[3], kb[1] - ob[3]))) <= max_dist
             )
-            if not adds_overlap:
-                keep[idx_k] = merged
-                break
+            scored.append((cands[0][0] if cands else 10**12, ob, cands))
+        for _, ob, cands in sorted(scored, key=lambda t: t[0]):
+            ob_area = (ob[2] - ob[0]) * (ob[3] - ob[1])
+            absorbed = False
+            for _d2, idx_k in cands:
+                kb = keep[idx_k]
+                m = [min(kb[0], ob[0]), min(kb[1], ob[1]), max(kb[2], ob[2]), max(kb[3], ob[3])]
+                if (m[2] - m[0]) * (m[3] - m[1]) > int(1.35 * (kb[2] - kb[0]) * (kb[3] - kb[1])) + 2 * ob_area:
+                    continue
+                if not any(
+                    idx_j != idx_k
+                    and max(0, min(m[2], jb[2]) - max(m[0], jb[0])) * max(0, min(m[3], jb[3]) - max(m[1], jb[1]))
+                    > max(0, min(kb[2], jb[2]) - max(kb[0], jb[0])) * max(0, min(kb[3], jb[3]) - max(kb[1], jb[1]))
+                    for idx_j, jb in enumerate(keep)
+                ):
+                    keep[idx_k], absorbed, progressed = m, True, True
+                    break
+            if not absorbed:
+                next_rem.append(ob)
+        if not progressed or not next_rem:
+            break
+        remaining = next_rem
 
 
 def _validate_panel_set(
@@ -945,11 +971,9 @@ def detect_panels(
     if white_res is not None:
         return white_res
 
-    # --- 4) Ultra-tall webtoon / vertical strip guard ---
     if H > W * WEBTOON_ASPECT_RATIO:
-        return _suri_vertical_strips(W, H, tw=target_w, th=target_h), infer_canvas_bg(g)
-
-    # Full-bleed fallback with automatic dark/bright background inference
+        bg_w = infer_canvas_bg(g)
+        return _suri_vertical_strips(W, H, tw=target_w, th=target_h, g=g, bg_val=bg_w), bg_w
     return [[0, 0, W, H]], infer_canvas_bg(g)
 
 
@@ -972,30 +996,16 @@ def detect_panel_regions(
     for b in boxes:
         bt = (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
         if diagonal_panels and W >= 80 and H >= 80 and H <= W * WEBTOON_ASPECT_RATIO:
-            bw, bh = bt[2] - bt[0], bt[3] - bt[1]
-            if (bw * bh) / float(max(1, page_area)) >= 0.34:
-                init_poly: list[tuple[float, float]] = [
-                    (float(bt[0]), float(bt[1])),
-                    (float(bt[2]), float(bt[1])),
-                    (float(bt[2]), float(bt[3])),
-                    (float(bt[0]), float(bt[3])),
-                ]
+            if ((bt[2] - bt[0]) * (bt[3] - bt[1])) / float(max(1, page_area)) >= 0.34:
+                init_poly = [(float(bt[0]), float(bt[1])), (float(bt[2]), float(bt[1])), (float(bt[2]), float(bt[3])), (float(bt[0]), float(bt[3]))]
                 regions.extend(split_diagonal_region(g, bt, init_poly, bg_val, page_area, rtl=rtl))
                 continue
         regions.append(PanelRegion(box=bt))
-
     if len(regions) >= 2:
-        regions = apply_overlap_exclusion_masks(g, regions, bg_val)
-        regions = reattribute_gutter_footnotes(g, regions, bg_val)
-
+        regions = reattribute_gutter_footnotes(g, apply_overlap_exclusion_masks(g, regions, bg_val), bg_val)
     if split_wide_panels and W >= 160 and H >= 90:
-        expanded: list[PanelRegion] = []
-        for reg in regions:
-            expanded.extend(
-                subsplit_wide_panoramic_region(
-                    g, reg, bg_val=bg_val, rtl=rtl, target_w=target_w, target_h=target_h
-                )
-            )
-        regions = expanded
-
+        regions = [
+            sub for reg in regions
+            for sub in subsplit_wide_panoramic_region(g, reg, bg_val=bg_val, rtl=rtl, target_w=target_w, target_h=target_h)
+        ]
     return regions, bg_val

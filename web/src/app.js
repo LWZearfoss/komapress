@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v2.1.0 static WebAssembly studio. */
+/** Main UI controller for komapress v2.2.0 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,
@@ -41,6 +41,9 @@ const els = {
   optDiagonal: document.getElementById("optDiagonal"),
   optProgressBar: document.getElementById("optProgressBar"),
   optPageNumbers: document.getElementById("optPageNumbers"),
+  optBezelSafeRow: document.getElementById("optBezelSafeRow"),
+  optBezelSafeDesc: document.getElementById("optBezelSafeDesc"),
+  optBezelSafe: document.getElementById("optBezelSafe"),
 
   metaBadge: document.getElementById("metaBadge"),
   metaTitle: document.getElementById("metaTitle"),
@@ -196,6 +199,19 @@ function updateDeviceAndControlStates() {
   const labelName = isCustom ? "Custom E-Ink" : preset.name;
   els.emptyDeviceSpec.textContent = `${labelName} · ${w} × ${h}`;
 
+  // Hardware bezel safe-area toggle: enabled when preset defines physical recessed bezel insets
+  const pInsets = (!isCustom && Array.isArray(preset.bezelInsets) && preset.bezelInsets.some((v) => v > 0))
+    ? preset.bezelInsets
+    : null;
+  els.optBezelSafeRow.classList.toggle("hidden", !pInsets);
+  if (pInsets) {
+    const [it, ir, ib, il] = pInsets;
+    const cp = preset.footerCornerPad || 0;
+    els.optBezelSafeDesc.textContent = cp > 0
+      ? `Safe inset T${it} R${ir} B${ib} L${il}px · corner +${cp}px`
+      : `Safe inset T${it} R${ir} B${ib} L${il}px`;
+  }
+
   // Layout-dependent controls
   const layout = els.layoutSelect.value;
   const isSmart = layout === "smart_panels";
@@ -250,6 +266,7 @@ function applyControlsFromConfig(cfg) {
   els.optDiagonal.checked = !!cfg.diagonalPanels;
   els.optProgressBar.checked = !!cfg.progressBar;
   els.optPageNumbers.checked = !!cfg.pageNumbers;
+  els.optBezelSafe.checked = !!cfg.bezelSafeArea;
   els.optSplitWide.checked = !!cfg.splitWidePanels;
   els.optThumbnail.checked = !!cfg.embedThumbnail;
 
@@ -278,6 +295,9 @@ function readConfig() {
   const fmt = els.formatSelect.value;
   const targetZoom = clampFloat(els.targetZoomInput.value, 1.05, 2.0, DEFAULT_CONFIG.targetZoom);
   const maxZoom = Math.max(targetZoom, clampFloat(els.maxZoomInput.value, 1.5, 3.5, DEFAULT_CONFIG.maxZoom));
+  const preset = getPreset(els.presetSelect.value);
+  const hasPresetBezel = preset.id !== "custom" && Array.isArray(preset.bezelInsets) && preset.bezelInsets.some((v) => v > 0);
+  const bezelSafeArea = hasPresetBezel && els.optBezelSafe.checked;
 
   return {
     ...DEFAULT_CONFIG,
@@ -297,6 +317,9 @@ function readConfig() {
     skipBlankPages: els.optSkipBlank.checked,
     progressBar: els.optProgressBar.checked,
     pageNumbers: els.optPageNumbers.checked,
+    bezelSafeArea,
+    bezelInsets: bezelSafeArea ? preset.bezelInsets.slice() : [0, 0, 0, 0],
+    footerCornerPad: bezelSafeArea ? (preset.footerCornerPad || 0) : 0,
     embedThumbnail: (fmt === "xtc" || fmt === "xtch") && els.optThumbnail.checked,
     gamma: clampFloat(els.gammaInput.value, 0.7, 1.6, DEFAULT_CONFIG.gamma),
     ditherStrength: clampFloat(els.strengthInput.value, 0.5, 1.0, DEFAULT_CONFIG.ditherStrength),
@@ -651,6 +674,7 @@ els.presetSelect.addEventListener("change", () => {
 els.editSizeBtn.addEventListener("click", () => {
   els.presetSelect.value = "custom";
   updateDeviceAndControlStates();
+  scheduleRerender(80);
   els.widthInput.focus();
   els.widthInput.select();
 });
@@ -709,6 +733,7 @@ for (const el of [
   els.optDiagonal,
   els.optProgressBar,
   els.optPageNumbers,
+  els.optBezelSafe,
   els.optSplitWide,
   els.optThumbnail,
 ]) {

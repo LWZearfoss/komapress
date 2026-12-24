@@ -217,6 +217,7 @@ def _find_pair_footnote_boxes(
     top_search: int,
     min_fn_ink: int,
     bleed_eps: int,
+    u_mask: np.ndarray | None = None,
 ) -> tuple[int, list[tuple[int, int, int, int]]] | None:
     """Locate detached single-line upper-panel footnotes floating inside the shared gutter above `l_box`.
 
@@ -228,26 +229,50 @@ def _find_pair_footnote_boxes(
     ox0, ox1 = max(ux0, lx0), min(ux1, lx1)
     ow = ox1 - ox0
 
-    # 1) Verify `U` has a continuous bottom horizontal border near `uy1`
-    u_top_lo = max(uy0, uy1 - top_search)
-    u_band = g[u_top_lo:uy1, ox0:ox1] < DARK_BORDER_THR
+    # 1) Verify `U` has a continuous bottom horizontal border near `min(uy1, ly0)` (also handles
+    # stepped overlaps where `U` already absorbed the footnote down to `uy1 > ly0`, while ignoring
+    # borders excluded from `U.mask` so `L`'s own top border is never mistaken for `U`'s bottom border)
+    if ly0 < uy1:
+        u_top_lo = max(uy0, ly0 - top_search)
+        u_top_hi = min(uy1, ly0)
+    else:
+        u_top_lo = max(uy0, uy1 - top_search)
+        u_top_hi = uy1
+    if u_top_hi <= u_top_lo:
+        return None
+    u_band = g[u_top_lo:u_top_hi, ox0:ox1] < DARK_BORDER_THR
+    if u_mask is not None:
+        u_band = u_band & (u_mask[u_top_lo - uy0 : u_top_hi - uy0, ox0 - ux0 : ox1 - ux0] != 0)
     u_border_rows = [
         u_top_lo + r for r in range(u_band.shape[0]) if line_is_continuous_border(u_band[r], 0.55)
     ]
     if not u_border_rows:
         return None
     y_top = u_border_rows[-1]
+    if ly0 < uy1 and y_top == u_top_hi - 1:
+        # If `ly0` clipped mid-stroke inside `U`'s multi-pixel bottom border, finish U's contiguous border rows
+        cont_hi = min(uy1, y_top + 1 + max(3, int(round(4 * dpi_scale))))
+        for r_y in range(y_top + 1, cont_hi):
+            row_b = g[r_y, ox0:ox1] < DARK_BORDER_THR
+            if u_mask is not None:
+                row_b = row_b & (u_mask[r_y - uy0, ox0 - ux0 : ox1 - ux0] != 0)
+            if line_is_continuous_border(row_b, 0.55):
+                y_top = r_y
+            else:
+                break
 
-    # 2) Verify `L` has a continuous top horizontal border `y_bot` sitting BELOW `ly0`
+    # 2) Verify `L` has a continuous top horizontal border `y_bot` sitting BELOW the footnote band
+    # Scan from r=0 so `L`'s real top border is never skipped into an interior narration/caption divider!
     min_bot_margin = max(6, int(round(10 * dpi_scale)))
-    scan_hi = min(ly1 - min_bot_margin, ly0 + max_scan)
-    if scan_hi <= ly0 + min_note_h + 1:
+    scan_lo = max(ly0, y_top + 1)
+    scan_hi = min(ly1 - min_bot_margin, scan_lo + max_scan)
+    if scan_hi <= scan_lo + min_note_h + 1:
         return None
-    l_band = g[ly0:scan_hi, ox0:ox1] < DARK_BORDER_THR
+    l_band = g[scan_lo:scan_hi, ox0:ox1] < DARK_BORDER_THR
     y_bot = -1
-    for r in range(min_note_h + 1, l_band.shape[0]):
+    for r in range(l_band.shape[0]):
         if line_is_continuous_border(l_band[r], 0.55):
-            y_bot = ly0 + r
+            y_bot = scan_lo + r
             break
     if y_bot < 0 or (y_bot - y_top - 1) < min_note_h + 2:
         return None
@@ -261,14 +286,14 @@ def _find_pair_footnote_boxes(
         return None
 
     min_aa_h = max(3, int(round(3 * dpi_scale)))
-    min_aa_area = max(10, int(round(10 * dpi_scale * dpi_scale)))
     min_comp_area = max(2, int(round(2 * dpi_scale * dpi_scale)))
     floating: list[tuple[int, int, int, int, int]] = []
     l_attached_cols = np.zeros(ow, dtype=np.bool_)
     for k_cc in range(bboxes.shape[0]):
         cx0, cy0, cx1, cy1, area = (int(bboxes[k_cc, c]) for c in range(5))
         if cy1 >= gh - 1:
-            if (cy1 - cy0) >= min_aa_h or area >= min_aa_area:
+            # Require genuine vertical protrusion >= min_aa_h (ignore 1..2px wide AA fringes hugging y_bot)
+            if (cy1 - cy0) >= min_aa_h:
                 l_attached_cols[cx0:cx1] = True
         elif cy0 > 0 and (cy1 - cy0) <= max_note_h and area >= min_comp_area:
             floating.append((cx0, cy0, cx1, cy1, area))
@@ -345,26 +370,29 @@ def _apply_pair_footnote_transfer(
     lx0, ly0, lx1, ly1 = l_reg.box
 
     # 1) Extend U's bottom to cover the footnote(s), masking out everything in the extension EXCEPT footnotes
-    new_uy1 = min(y_bot, max(uy1, max(b[3] for b in fn_boxes) + pad))
-    u_bh, u_bw = new_uy1 - uy0, ux1 - ux0
-    u_keep = np.full((u_bh, u_bw), 255, dtype=np.uint8)
-    if u_reg.mask is not None:
-        u_keep[: uy1 - uy0, :] = u_reg.mask
-    if new_uy1 > uy1:
-        u_keep[uy1 - uy0 :, :] = 0
+    new_uy1 = max(uy1, min(y_bot, max(b[3] for b in fn_boxes) + pad))
+    if new_uy1 == uy1 and u_reg.mask is None:
+        new_u = u_reg
+    else:
+        u_bh, u_bw = new_uy1 - uy0, ux1 - ux0
+        u_keep = np.full((u_bh, u_bw), 255, dtype=np.uint8)
+        if u_reg.mask is not None:
+            u_keep[: uy1 - uy0, :] = u_reg.mask
+        if new_uy1 > uy1:
+            u_keep[uy1 - uy0 :, :] = 0
         for fx0, fy0, fx1, fy1 in fn_boxes:
             u_keep[
-                max(0, fy0 - pad - uy0) : min(u_bh, fy1 + pad - uy0),
+                max(0, fy0 - pad - uy0) : min(u_bh, max(0, y_bot - uy0), fy1 + pad - uy0),
                 max(0, fx0 - pad - ux0) : min(u_bw, fx1 + pad - ux0),
             ] = 255
-    new_u = PanelRegion(box=(ux0, uy0, ux1, new_uy1), polygon=u_reg.polygon, mask=u_keep)
+        new_u = PanelRegion(box=(ux0, uy0, ux1, new_uy1), polygon=u_reg.polygon, mask=u_keep)
 
     # 2) Mask out transferred footnote boxes cleanly from L (keeping any lower-panel artwork bleeds intact!)
     l_bh, l_bw = ly1 - ly0, lx1 - lx0
     l_keep = l_reg.mask.copy() if l_reg.mask is not None else np.full((l_bh, l_bw), 255, dtype=np.uint8)
     for fx0, fy0, fx1, fy1 in fn_boxes:
         l_keep[
-            max(0, fy0 - pad - ly0) : min(l_bh, fy1 + pad - ly0),
+            max(0, fy0 - pad - ly0) : min(l_bh, max(0, y_bot - ly0), fy1 + pad - ly0),
             max(0, fx0 - pad - lx0) : min(l_bw, fx1 + pad - lx0),
         ] = 0
 
@@ -420,7 +448,7 @@ def reattribute_gutter_footnotes(
             ux0, uy0, ux1, uy1 = out[i].box
             lx0, ly0, lx1, ly1 = out[j].box
             uw, lw = ux1 - ux0, lx1 - lx0
-            if lw < min_panel_w or not (-2 <= ly0 - uy1 <= max_gutter_gap):
+            if lw < min_panel_w or not (-max_scan <= ly0 - uy1 <= max_gutter_gap):
                 continue
             ow = min(ux1, lx1) - max(ux0, lx0)
             if ow < max(min_panel_w, int(round(0.35 * min(uw, lw)))):
@@ -429,6 +457,7 @@ def reattribute_gutter_footnotes(
                 g, out[i].box, out[j].box,
                 dpi_scale=dpi_scale, min_note_h=min_note_h, max_note_h=max_note_h,
                 max_scan=max_scan, top_search=top_search, min_fn_ink=min_fn_ink, bleed_eps=bleed_eps,
+                u_mask=out[i].mask,
             )
             if found is not None:
                 y_bot, fn_boxes = found

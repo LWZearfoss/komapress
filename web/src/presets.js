@@ -24,6 +24,9 @@ const CROSSPOINT_DEFAULTS = Object.freeze({
   marginPad: 2,
   targetZoom: 1.45,
   maxZoom: 2.45,
+  bezelSafeArea: false,
+  bezelInsets: [0, 0, 0, 0],
+  footerCornerPad: 0,
 });
 
 const LARGE_EINK_DEFAULTS = Object.freeze({
@@ -47,6 +50,9 @@ const LARGE_EINK_DEFAULTS = Object.freeze({
   marginPad: 2,
   targetZoom: 1.35,
   maxZoom: 2.25,
+  bezelSafeArea: false,
+  bezelInsets: [0, 0, 0, 0],
+  footerCornerPad: 0,
 });
 
 export const DEVICE_PRESETS = [
@@ -56,17 +62,46 @@ export const DEVICE_PRESETS = [
     width: 552,
     height: 768,
     ppi: 238,
-    note: '3.98" CrossPoint',
-    defaults: { ...CROSSPOINT_DEFAULTS, width: 552, height: 768 },
+    note: '3.98" CrossPoint · Recessed Bezel',
+    bezelInsets: [26, 12, 18, 12],
+    footerCornerPad: 32,
+    defaults: {
+      ...CROSSPOINT_DEFAULTS,
+      width: 552,
+      height: 768,
+      bezelSafeArea: true,
+      bezelInsets: [26, 12, 18, 12],
+      footerCornerPad: 32,
+    },
   },
   {
     id: "xteink-x4",
-    name: "Xteink X4 / X4 Pro",
+    name: "Xteink X4",
     width: 480,
     height: 800,
     ppi: 219,
     note: '4.3" CrossPoint',
-    defaults: { ...CROSSPOINT_DEFAULTS, width: 480, height: 800 },
+    bezelInsets: [0, 0, 0, 0],
+    footerCornerPad: 0,
+    defaults: { ...CROSSPOINT_DEFAULTS, width: 480, height: 800, bezelSafeArea: false },
+  },
+  {
+    id: "xteink-x4-pro",
+    name: "Xteink X4 Pro / Classic",
+    width: 480,
+    height: 800,
+    ppi: 219,
+    note: '4.3" CrossPoint · Recessed Bezel',
+    bezelInsets: [10, 8, 4, 8],
+    footerCornerPad: 0,
+    defaults: {
+      ...CROSSPOINT_DEFAULTS,
+      width: 480,
+      height: 800,
+      bezelSafeArea: true,
+      bezelInsets: [10, 8, 4, 8],
+      footerCornerPad: 0,
+    },
   },
   {
     id: "xteink-x3",

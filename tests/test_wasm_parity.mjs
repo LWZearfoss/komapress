@@ -480,24 +480,118 @@ assert.equal(pResWhole.screens.length, 1);
 
   // (d) Cache-bust query string on eink_fast.wasm prevents returning-visitor immutable cache crash
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.1.0"), "web/src/wasm.js missing ?v=2.1.0 cache-busting!");
+  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.2.0"), "web/src/wasm.js missing ?v=2.2.0 cache-busting!");
 
-  // (e) v2.1.0 footerReservePx & composeScreen bottomReserve clamp (never spills into footer!)
-  const { composeScreen, footerReservePx } = await import(path.join(root, "web/src/packer.js"));
+  // (e) v2.2.0 hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
+  const { getPreset } = await import(path.join(root, "web/src/presets.js"));
+  const { composeScreen, footerReservePx, rotateInsetsForLandscape } = await import(path.join(root, "web/src/packer.js"));
+  const eego = getPreset("eego-a4");
+  assert.deepEqual(eego.bezelInsets, [26, 12, 18, 12]);
+  assert.equal(eego.footerCornerPad, 32);
+  assert.deepEqual(rotateInsetsForLandscape([26, 12, 18, 12], "cw"), [12, 18, 12, 26]);
+  assert.deepEqual(rotateInsetsForLandscape([26, 12, 18, 12], "ccw"), [12, 26, 12, 18]);
+
   assert.equal(footerReservePx({ progressBar: true, pageNumbers: true }, 768), 12, "Side-by-side footer reserve must be max(6, 12) = 12");
   assert.equal(footerReservePx({ progressBar: true, progressBarHeight: 14, pageNumbers: true }, 768), 16);
   const srcDark = new Uint8Array(400 * 400).fill(20);
   const compRes = composeScreen(
     srcDark, 400, 400,
     { regions: [{ box: [0, 0, 400, 400], polygon: null }, { box: [0, 0, 400, 400], polygon: null }], layout: "vstack", scales: [1.0, 1.0], zoom: 1.0 },
-    552, 768, 255, 12, true, 24,
+    552, 768, 255, 12, true, 12, [26, 12, 18, 12],
   );
-  // Bottom 24 rows (y=744..767) MUST remain untouched background (255)
-  for (let y = 744; y < 768; y++) {
+  // Top 26px, bottom 30px (18px bezel + 12px footer), left 12px, right 12px MUST remain untouched background (255)
+  for (let y = 0; y < 768; y++) {
     for (let x = 0; x < 552; x++) {
-      assert.equal(compRes[y * 552 + x], 255, `composeScreen spilled into bottomReserve at (${x},${y})`);
+      if (y < 26 || y >= 738 || x < 12 || x >= 540) {
+        assert.equal(compRes[y * 552 + x], 255, `composeScreen leaked into bezel/footer reserve at (${x},${y})`);
+      }
     }
   }
+  // Overlay stamping with EEGO A4 insets + 32px corner clearance must stay inside y=[738..750), x=[32..520)
+  const { blob: blankA4 } = renderCanvasToPageWasm(new Uint8Array(552 * 768).fill(255), 552, 768, {
+    bitDepth: 1, ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0,
+  });
+  const stampedA4 = stampOverlayOnBlob(blankA4, 4, 20, [0, 10], {
+    showProgressBar: true, showPageNumbers: true, barHeight: 4, skipCover: true,
+    insets: [26, 12, 18, 12], cornerPad: 32,
+  });
+  const decA4 = decodePageBlobToGray(stampedA4);
+  let footerInk = 0;
+  for (let y = 0; y < 768; y++) {
+    for (let x = 0; x < 552; x++) {
+      if (decA4.gray[y * 552 + x] < 128) {
+        assert.ok(y >= 738 && y < 750 && x >= 32 && x < 520, `A4 overlay leaked outside safe footer band at (${x},${y})`);
+        footerInk++;
+      }
+    }
+  }
+  assert.ok(footerInk > 200, "Expected visible stamped bar & counter inside EEGO A4 safe footer band");
+
+  // (e2) Square-screen landscape_halves MUST NOT rotate artwork or overlay (Python <-> JS parity)
+  const { processSourceImageToCanvases } = await import(path.join(root, "web/src/packer.js"));
+  const { buildXtcVolume } = await import(path.join(root, "web/src/formats.js"));
+  const { stampOverlayOnGray } = await import(path.join(root, "web/src/overlay.js"));
+  const { getPresetDefaults } = await import(path.join(root, "web/src/presets.js"));
+  assert.equal(getPresetDefaults("eego-a4").bezelSafeArea, true);
+  assert.equal(getPresetDefaults("xteink-x4-pro").bezelSafeArea, true);
+  assert.equal(getPresetDefaults("xteink-x3").bezelSafeArea, false);
+  const sqSrc = new Uint8Array(600 * 900).fill(255);
+  for (let y = 20; y < 880; y++) sqSrc.fill(20, y * 600 + 20, y * 600 + 580);
+  const sqCfg = {
+    width: 500, height: 500, bitDepth: 1, layoutMode: "landscape_halves", landscapeRotation: "cw",
+    ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0, rtl: true,
+    splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+    progressBar: true, pageNumbers: true, progressBarHeight: 4,
+    bezelSafeArea: true, bezelInsets: [26, 14, 18, 10], footerCornerPad: 32,
+  };
+  const sqRes = processSourceImageToCanvases(sqSrc, 600, 900, sqCfg);
+  assert.ok(sqRes.screens.length >= 2);
+  for (const s of sqRes.screens) {
+    assert.deepEqual(Array.from(s.gray), Array.from(s.visualGray), "Square landscape_halves rotated artwork!");
+    for (let y = 0; y < 500; y++) {
+      for (let x = 0; x < 500; x++) {
+        if (y < 26 || y >= 470 || x < 10 || x >= 486) {
+          assert.equal(s.gray[y * 500 + x], 255, `Square landscape_halves leaked bezel at (${x},${y})`);
+        }
+      }
+    }
+  }
+  const sqBlobs = sqRes.screens.map((s) => renderCanvasToPageWasm(s.gray, 500, 500, sqCfg).blob);
+  const sqXtc = buildXtcVolume({ title: "Sq", chapters: [{ name: "Ch 1", blobs: sqBlobs }], config: sqCfg });
+  const sqDv = new DataView(sqXtc.buffer, sqXtc.byteOffset, sqXtc.byteLength);
+  const idxOff = Number(sqDv.getBigUint64(24, true));
+  const p1Off = Number(sqDv.getBigUint64(idxOff + 16, true));
+  const p1Sz = sqDv.getUint32(idxOff + 24, true);
+  const p1Dec = decodePageBlobToGray(sqXtc.subarray(p1Off, p1Off + p1Sz));
+  for (let y = 482; y < 500; y++) {
+    for (let x = 0; x < 500; x++) {
+      assert.equal(p1Dec.gray[y * 500 + x], 255, `Square XTC footer leaked into bottom 18px bezel at (${x},${y})`);
+    }
+  }
+  const sqGraySt = stampOverlayOnGray(new Uint8Array(500 * 500).fill(255), 500, 500, 1, 2, [0], {
+    showProgressBar: true, showPageNumbers: true, barHeight: 4, bitDepth: 1, skipCover: true,
+    insets: [26, 14, 18, 10], cornerPad: 32, landscapeRotation: null,
+  });
+  for (let y = 482; y < 500; y++) {
+    for (let x = 0; x < 500; x++) {
+      assert.equal(sqGraySt[y * 500 + x], 255, `Square gray overlay leaked into bottom bezel at (${x},${y})`);
+    }
+  }
+  // Tiny valid bezel/corner bounds (<16px safe width or <8px safe height) MUST leave image/blob untouched
+  const tinyGray = new Uint8Array(28 * 28).fill(255);
+  const tinyOut = stampOverlayOnGray(tinyGray, 28, 28, 1, 4, [0], {
+    showProgressBar: true, showPageNumbers: true, barHeight: 4, bitDepth: 1, skipCover: true,
+    insets: [0, 6, 0, 7], cornerPad: 0,
+  });
+  assert.deepEqual(Array.from(tinyOut), Array.from(tinyGray), "Tiny bezel overlay leaked into hidden bezel zone!");
+  const { blob: tinyBlob } = renderCanvasToPageWasm(tinyGray, 28, 28, {
+    bitDepth: 1, ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0,
+  });
+  const tinyBlobOut = stampOverlayOnBlob(tinyBlob, 1, 4, [0], {
+    showProgressBar: true, showPageNumbers: true, barHeight: 4, skipCover: true,
+    insets: [0, 6, 0, 7], cornerPad: 0,
+  });
+  assert.deepEqual(Array.from(tinyBlobOut), Array.from(tinyBlob), "Tiny blob overlay leaked into hidden bezel zone!");
 
   // (f) Web Worker OffscreenCanvas guard: resizeGray MUST prefer OffscreenCanvas when document is undefined!
   const { resizeGray } = await import(path.join(root, "web/src/image_ops.js"));
@@ -525,4 +619,4 @@ assert.equal(pResWhole.screens.length, 1);
   }
 }
 
-console.log("[PASS] komapress v2.1.0 WebAssembly & web modules verified!");
+console.log("[PASS] komapress v2.2.0 WebAssembly & web modules verified!");

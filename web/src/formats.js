@@ -128,7 +128,11 @@ export function buildXtcVolume({ title, author, publisher, language, chapters, c
   if (pageCount === 0) throw new Error("Cannot build empty XTC volume");
   if (pageCount > 65535) throw new Error("XTC container supports at most 65535 pages");
 
-  const landRot = config.layoutMode === "landscape_halves" ? (config.landscapeRotation || "cw") : null;
+  const landRot = (config.layoutMode === "landscape_halves" && config.width !== config.height)
+    ? (config.landscapeRotation || "cw")
+    : null;
+  const activeInsets = config.bezelSafeArea ? (config.bezelInsets || [0, 0, 0, 0]) : [0, 0, 0, 0];
+  const activeCornerPad = config.bezelSafeArea ? (config.footerCornerPad || 0) : 0;
   const finalBlobs = (config.progressBar || config.pageNumbers)
     ? allBlobs.map((b, idx) =>
         stampOverlayOnBlob(b, idx, pageCount, chapStarts, {
@@ -137,6 +141,8 @@ export function buildXtcVolume({ title, author, publisher, language, chapters, c
           barHeight: config.progressBarHeight ?? 4,
           skipCover: true,
           landscapeRotation: landRot,
+          insets: activeInsets,
+          cornerPad: activeCornerPad,
         })
       )
     : allBlobs;
@@ -262,6 +268,11 @@ export async function buildCbzVolume({ title, author, publisher, language, chapt
         barHeight: config.progressBarHeight ?? 4,
         bitDepth: config.bitDepth,
         skipCover: true,
+        insets: config.bezelSafeArea ? (config.bezelInsets || [0, 0, 0, 0]) : [0, 0, 0, 0],
+        cornerPad: config.bezelSafeArea ? (config.footerCornerPad || 0) : 0,
+        landscapeRotation: (config.layoutMode === "landscape_halves" && config.width !== config.height)
+          ? (config.landscapeRotation || "cw")
+          : null,
       }
     );
     const png = await grayToEncodedImageBytes(stamped, sw, sh, "image/png");
@@ -342,6 +353,11 @@ export async function buildEpubVolume({ title, author, publisher, language, chap
         barHeight: config.progressBarHeight ?? 4,
         bitDepth: config.bitDepth,
         skipCover: true,
+        insets: config.bezelSafeArea ? (config.bezelInsets || [0, 0, 0, 0]) : [0, 0, 0, 0],
+        cornerPad: config.bezelSafeArea ? (config.footerCornerPad || 0) : 0,
+        landscapeRotation: (config.layoutMode === "landscape_halves" && config.width !== config.height)
+          ? (config.landscapeRotation || "cw")
+          : null,
       }
     );
     const png = await grayToEncodedImageBytes(stamped, sw, sh, "image/png");

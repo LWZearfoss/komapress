@@ -375,10 +375,10 @@ def test_negative_controls_single_illustrations_and_prose_never_false_split() ->
 
 
 def test_cache_signature_epoch_and_sensitivity() -> None:
-    """cache_signature() must carry the v2.1.0 kp4: epoch and vary with every rendering toggle."""
+    """cache_signature() must carry the v2.2.0 kp5: epoch and vary with every rendering toggle."""
     base = EncoderConfig()
     sig = base.cache_signature()
-    assert sig.startswith("kp4:"), f"Expected kp4: cache epoch, got {sig}"
+    assert sig.startswith("kp5:"), f"Expected kp5: cache epoch, got {sig}"
     for overrides in (
         {"width": 600},
         {"bit_depth": 2},
@@ -391,6 +391,8 @@ def test_cache_signature_epoch_and_sensitivity() -> None:
         {"progress_bar": True},
         {"progress_bar": True, "progress_bar_height": 12},
         {"page_numbers": True},
+        {"bezel_insets": (26, 12, 18, 12)},
+        {"footer_corner_pad": 32},
         {"gamma": math.nextafter(base.gamma, 2.0) + 0.01},
     ):
         alt = base.with_overrides(**overrides)

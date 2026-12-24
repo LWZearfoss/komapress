@@ -100,8 +100,9 @@ export function cropGray(gray, sw, sh, box) {
   return { gray: out, w: cw, h: ch };
 }
 
-/** Rotate grayscale WxH image 90 deg CW or CCW (returns { gray, w: h, h: w }). */
+/** Rotate grayscale WxH image 90 deg CW or CCW (returns { gray, w: h, h: w }); null/empty dir is a no-op copy. */
 export function rotateGray90(gray, w, h, dir = "cw") {
+  if (!dir) return { gray: new Uint8Array(gray), w, h };
   const nw = h;
   const nh = w;
   const out = new Uint8Array(nw * nh);

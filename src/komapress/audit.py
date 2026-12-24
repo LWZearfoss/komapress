@@ -34,7 +34,12 @@ from komapress.image_ops import (
     trim_margins,
 )
 from komapress.overlay import stamp_progress_bar_on_page
-from komapress.packer import compose_screen, pack_upright_dp, smart_split_landscape_halves
+from komapress.packer import (
+    compose_screen,
+    pack_upright_dp,
+    rotate_insets_for_landscape,
+    smart_split_landscape_halves,
+)
 from komapress.panels import PanelRegion, infer_canvas_bg
 from komapress.sources import iter_source_images
 from komapress.xtc import _detect_regions, _footer_reserve_px, _resolve_detector, decode_page_blob
@@ -276,13 +281,16 @@ def _run_layout_for_base_page(
     eff_det: PanelDetector | None,
 ) -> tuple[Image.Image, list[PanelRegion], list[list[int]], int, list[tuple[list[list[int]], list[float], str]], list[Image.Image]]:
     """Mirror `encode_image_to_canvases` layout + deskew logic while retaining intermediate regions & screens."""
-    footer_res = _footer_reserve_px(cfg, cfg.height)
-    pack_h = max(1, cfg.height - footer_res)
+    it, ir, ib, il = cfg.bezel_insets
+    vis_w = max(1, cfg.width - il - ir)
+    vis_h = max(1, cfg.height - it - ib)
+    footer_res = _footer_reserve_px(cfg, vis_h)
+    pack_h = max(1, vis_h - footer_res)
     if cfg.layout_mode == "smart_panels":
         regions, bg_val = _detect_regions(bp, cfg, eff_det)
         boxes = [list(r.box) for r in regions]
         screens = pack_upright_dp(
-            bp, boxes, rtl=cfg.rtl, target_w=cfg.width, target_h=pack_h,
+            bp, boxes, rtl=cfg.rtl, target_w=vis_w, target_h=pack_h,
             target_zoom=cfg.target_zoom, max_zoom=cfg.max_zoom,
             min_solo_ratio=cfg.min_solo_ratio, gap=cfg.panel_gap,
         )
@@ -296,7 +304,7 @@ def _run_layout_for_base_page(
                 r_boxes = [list(r.box) for r in r_regions]
                 if len(r_boxes) >= max(3, len(boxes) + 2):
                     r_screens = pack_upright_dp(
-                        rot, r_boxes, rtl=cfg.rtl, target_w=cfg.width, target_h=pack_h,
+                        rot, r_boxes, rtl=cfg.rtl, target_w=vis_w, target_h=pack_h,
                         target_zoom=cfg.target_zoom, max_zoom=cfg.max_zoom,
                         min_solo_ratio=cfg.min_solo_ratio, gap=cfg.panel_gap,
                     )
@@ -325,15 +333,20 @@ def _run_layout_for_base_page(
                 compose_screen(
                     bp, grp, scs, layout, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height,
                     gap=cfg.panel_gap, bg=bg_val, polygons=grp_polys, masks=grp_masks,
-                    bottom_reserve=footer_res,
+                    bottom_reserve=footer_res, insets=cfg.bezel_insets,
                 )
             )
         return bp, regions, boxes, bg_val, screens, canvases
 
     if cfg.layout_mode == "landscape_halves":
         land_w, land_h = cfg.height, cfg.width
-        land_res = _footer_reserve_px(cfg, land_h)
-        land_pack_h = max(1, land_h - land_res)
+        l_rot = cfg.landscape_rotation if cfg.width != cfg.height else None
+        l_insets = rotate_insets_for_landscape(cfg.bezel_insets, l_rot)
+        l_it, l_ir, l_ib, l_il = l_insets
+        land_vis_w = max(1, land_w - l_il - l_ir)
+        land_vis_h = max(1, land_h - l_it - l_ib)
+        land_res = _footer_reserve_px(cfg, land_vis_h)
+        land_pack_h = max(1, land_vis_h - land_res)
         slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
         bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
         canvases = []
@@ -341,13 +354,13 @@ def _run_layout_for_base_page(
         for sl in slices:
             sw, sh = sl.size
             s_bg = infer_canvas_bg(np.asarray(sl, dtype=np.uint8))
-            sc = min(land_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
+            sc = min(land_vis_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
             screens.append(([[0, 0, sw, sh]], [sc], "whole"))
             canvases.append(
                 compose_screen(
                     sl, [[0, 0, sw, sh]], [sc], "whole",
                     rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=s_bg,
-                    bottom_reserve=land_res,
+                    bottom_reserve=land_res, insets=l_insets,
                 )
             )
         regs = [PanelRegion(box=(0, 0, bp.width, bp.height))]
@@ -355,11 +368,11 @@ def _run_layout_for_base_page(
 
     gw, gh = bp.size
     bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
-    sc = min(cfg.width / float(max(1, gw)), pack_h / float(max(1, gh)))
+    sc = min(vis_w / float(max(1, gw)), pack_h / float(max(1, gh)))
     canvas = compose_screen(
         bp, [[0, 0, gw, gh]], [sc], "whole",
         rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
-        bottom_reserve=footer_res,
+        bottom_reserve=footer_res, insets=cfg.bezel_insets,
     )
     regs = [PanelRegion(box=(0, 0, gw, gh))]
     return bp, regs, [[0, 0, gw, gh]], bg_val, [([[0, 0, gw, gh]], [sc], "whole")], [canvas]
@@ -421,8 +434,10 @@ def audit_image_bytes(
         screen_reports: list[ScreenAuditMetrics] = []
         is_land = cfg.layout_mode == "landscape_halves" and cfg.width != cfg.height
         rot_arg = cfg.landscape_rotation if is_land else None
+        vis_insets = rotate_insets_for_landscape(cfg.bezel_insets, rot_arg)
         stamp_active = simulate_footer and (cfg.progress_bar or cfg.page_numbers)
-        footer_h = _footer_reserve_px(cfg, cfg.width if is_land else cfg.height)
+        vis_h_eval = max(1, (cfg.width if is_land else cfg.height) - vis_insets[0] - vis_insets[2])
+        footer_h = _footer_reserve_px(cfg, vis_h_eval)
         eval_footer_h = max(12, footer_h)
 
         for sidx, (canvas, (_grp, _scs, layout)) in enumerate(zip(canvases, screens, strict=True)):
@@ -439,6 +454,8 @@ def audit_image_bytes(
                     landscape_rotation=rot_arg,
                     show_progress_bar=cfg.progress_bar,
                     show_page_numbers=cfg.page_numbers,
+                    insets=cfg.bezel_insets,
+                    corner_pad=cfg.footer_corner_pad,
                 )
                 stamped_arr = decode_page_blob(stamped_blob)
             if rot_arg == "cw":
@@ -450,7 +467,9 @@ def audit_image_bytes(
                 if stamped_arr is not None:
                     stamped_arr = np.rot90(stamped_arr, k=3)
             canvas_arr = np.asarray(canvas.convert("L"), dtype=np.uint8)
-            sm = measure_rendered_screen_quality(canvas_arr, rendered, stamped_arr, bg_val, footer_rows=eval_footer_h)
+            sm = measure_rendered_screen_quality(
+                canvas_arr, rendered, stamped_arr, bg_val, footer_rows=eval_footer_h, insets=vis_insets
+            )
             screen_reports.append(
                 ScreenAuditMetrics(
                     screen_index=sidx,

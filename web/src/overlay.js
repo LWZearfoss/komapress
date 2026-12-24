@@ -72,35 +72,55 @@ function buildVisualBarStrip(width, pageIdx, totalPages, chapterStarts, barHeigh
   return { strip, w: width, h: stripH };
 }
 
+function resolveOverlaySafeBounds(lw, lh, insets, cornerPad, landscapeRotation) {
+  const [it, ir, ib, il] = Array.isArray(insets) && insets.length === 4 ? insets.map((v) => Math.max(0, v | 0)) : [0, 0, 0, 0];
+  let lIt = it, lIr = ir, lIb = ib, lIl = il;
+  if (landscapeRotation === "cw") { lIt = ir; lIr = ib; lIb = il; lIl = it; }
+  else if (landscapeRotation === "ccw") { lIt = il; lIr = it; lIb = ir; lIl = ib; }
+  const cp = Math.max(0, cornerPad | 0);
+  const xLeft = Math.max(lIl, cp);
+  const xRight = lw - Math.max(lIr, cp);
+  const availW = xRight - xLeft;
+  const yBot = lh - lIb;
+  const availH = yBot - lIt;
+  if (availW < 16 || availH < 8) return { xLeft: 0, xRight: 0, availW: 0, yBot: 0, availH: 0 };
+  return { xLeft, xRight, availW, yBot, availH };
+}
+
 /**
  * Stamp progress bar and/or 5x7 synthetic page numbers onto a grayscale WxH image (before or after dithering)
  * OR directly onto a packed XTG/XTH blob (for XTC/XTCH export without touching cached pages).
  */
 export function stampOverlayOnGray(gray, w, h, pageIdx, totalPages, chapterStarts, opts) {
-  const { showProgressBar = false, showPageNumbers = false, barHeight = 4, bitDepth = 1, skipCover = true } = opts;
+  const {
+    showProgressBar = false, showPageNumbers = false, barHeight = 4, bitDepth = 1, skipCover = true,
+    insets = [0, 0, 0, 0], cornerPad = 0, landscapeRotation = null,
+  } = opts;
   if (!showProgressBar && !showPageNumbers) return gray;
   if (skipCover && pageIdx === 0 && totalPages > 1) return gray;
 
+  const { xLeft, xRight, availW, yBot, availH } = resolveOverlaySafeBounds(w, h, insets, cornerPad, landscapeRotation);
+  if (availW < 16 || availH < 8) return gray;
   const out = new Uint8Array(gray);
   let chipW = 0;
   if (showPageNumbers) {
     const { chip, w: cw, h: ch } = renderPageNumberChip(pageIdx, totalPages);
-    if (cw < w && ch < h) {
+    if (cw < availW && ch < availH) {
       chipW = cw;
-      const x0 = w - cw;
-      const y0 = h - ch;
+      const x0 = xRight - cw;
+      const y0 = yBot - ch;
       for (let y = 0; y < ch; y++) {
         out.set(chip.subarray(y * cw, (y + 1) * cw), (y0 + y) * w + x0);
       }
     }
   }
   if (showProgressBar) {
-    const bw = Math.max(0, w - chipW);
-    if (bw >= 16 && barHeight + 1 < h) {
+    const bw = Math.max(0, availW - chipW);
+    if (bw >= 16 && barHeight + 1 < availH) {
       const { strip, h: sh } = buildVisualBarStrip(bw, pageIdx, totalPages, chapterStarts, barHeight, bitDepth);
-      const y0 = h - sh;
+      const y0 = yBot - sh;
       for (let y = 0; y < sh; y++) {
-        out.set(strip.subarray(y * bw, (y + 1) * bw), (y0 + y) * w);
+        out.set(strip.subarray(y * bw, (y + 1) * bw), (y0 + y) * w + xLeft);
       }
     }
   }
@@ -112,7 +132,10 @@ export function stampOverlayOnGray(gray, w, h, pageIdx, totalPages, chapterStart
  * handling both upright portrait and rotated landscape_halves ("cw" / "ccw").
  */
 export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opts) {
-  const { showProgressBar = false, showPageNumbers = false, barHeight = 4, skipCover = true, landscapeRotation = null } = opts;
+  const {
+    showProgressBar = false, showPageNumbers = false, barHeight = 4, skipCover = true,
+    landscapeRotation = null, insets = [0, 0, 0, 0], cornerPad = 0,
+  } = opts;
   if (!showProgressBar && !showPageNumbers) return blob;
   if (skipCover && pageIdx === 0 && totalPages > 1) return blob;
 
@@ -123,6 +146,8 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
   const h = dv.getUint16(6, true);
   const lw = landscapeRotation ? h : w;
   const lh = landscapeRotation ? w : h;
+  const { xLeft, xRight, availW, yBot, availH } = resolveOverlaySafeBounds(lw, lh, insets, cornerPad, landscapeRotation);
+  if (availW < 16 || availH < 8) return blob;
 
   const out = new Uint8Array(blob);
   const rowBytes = (w + 7) >> 3;
@@ -153,10 +178,8 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
 
   const setVisualPixel = (vx, vy, val) => {
     if (landscapeRotation === "cw") {
-      // Visual (vx, vy) rotated 90 deg CW -> physical (w - 1 - vy, vx)
       setPhysicalPixel(w - 1 - vy, vx, val);
     } else if (landscapeRotation === "ccw") {
-      // Visual (vx, vy) rotated 90 deg CCW -> physical (vy, h - 1 - vx)
       setPhysicalPixel(vy, h - 1 - vx, val);
     } else {
       setPhysicalPixel(vx, vy, val);
@@ -166,10 +189,10 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
   let chipW = 0;
   if (showPageNumbers) {
     const { chip, w: cw, h: ch } = renderPageNumberChip(pageIdx, totalPages);
-    if (cw < lw && ch < lh) {
+    if (cw < availW && ch < availH) {
       chipW = cw;
-      const x0 = lw - cw;
-      const y0 = lh - ch;
+      const x0 = xRight - cw;
+      const y0 = yBot - ch;
       for (let y = 0; y < ch; y++) {
         for (let x = 0; x < cw; x++) {
           setVisualPixel(x0 + x, y0 + y, chip[y * cw + x]);
@@ -179,13 +202,13 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
   }
 
   if (showProgressBar) {
-    const bw = Math.max(0, lw - chipW);
-    if (bw >= 16 && barHeight + 1 < lh) {
+    const bw = Math.max(0, availW - chipW);
+    if (bw >= 16 && barHeight + 1 < availH) {
       const { strip, h: sh } = buildVisualBarStrip(bw, pageIdx, totalPages, chapterStarts, barHeight, bitDepth);
-      const y0 = lh - sh;
+      const y0 = yBot - sh;
       for (let y = 0; y < sh; y++) {
         for (let x = 0; x < bw; x++) {
-          setVisualPixel(x, y0 + y, strip[y * bw + x]);
+          setVisualPixel(xLeft + x, y0 + y, strip[y * bw + x]);
         }
       }
     }

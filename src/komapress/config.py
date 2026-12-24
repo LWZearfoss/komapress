@@ -52,6 +52,8 @@ class EncoderConfig:
     detector: str = "classical"
     detector_model: str = ""
     pdf_target_height: int = 1600
+    bezel_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
+    footer_corner_pad: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.width, int) or isinstance(self.width, bool) or not (1 <= self.width <= 32768):
@@ -98,6 +100,24 @@ class EncoderConfig:
             raise ValueError(f"detector must be a non-empty string, got {self.detector!r}")
         if not isinstance(self.detector_model, str):
             raise ValueError(f"detector_model must be a string, got {self.detector_model!r}")
+        if (
+            not isinstance(self.bezel_insets, tuple)
+            or len(self.bezel_insets) != 4
+            or any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in self.bezel_insets)
+        ):
+            raise ValueError(f"bezel_insets must be a 4-tuple of non-negative ints (top,right,bottom,left), got {self.bezel_insets!r}")
+        it, ir, ib, il = self.bezel_insets
+        if (il + ir > 0 and il + ir >= self.width // 2) or (it + ib > 0 and it + ib >= self.height // 2):
+            raise ValueError(
+                f"bezel_insets {self.bezel_insets} leave too little visible area for {self.width}x{self.height}"
+            )
+        if (
+            not isinstance(self.footer_corner_pad, int)
+            or isinstance(self.footer_corner_pad, bool)
+            or self.footer_corner_pad < 0
+            or (self.footer_corner_pad > 0 and self.footer_corner_pad >= min(self.width, self.height) // 3)
+        ):
+            raise ValueError(f"footer_corner_pad must be a non-negative int < min(W,H)//3, got {self.footer_corner_pad!r}")
 
     @property
     def row_bytes(self) -> int:
@@ -130,13 +150,18 @@ class EncoderConfig:
     def cache_signature(self) -> str:
         """Deterministic string capturing every parameter that affects rendered bytes."""
         sig = (
-            f"kp4:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
+            f"kp5:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
             f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
             f":msr={self.min_solo_ratio:.3f}:rot={self.landscape_rotation}:pad={self.margin_pad}"
             f":dsk={int(self.auto_deskew)}:pf={int(self.prune_page_numbers)}:dp={int(self.diagonal_panels)}"
         )
+        if self.bezel_insets != (0, 0, 0, 0):
+            it, ir, ib, il = self.bezel_insets
+            sig += f":bi={it},{ir},{ib},{il}"
+        if self.footer_corner_pad > 0:
+            sig += f":fcp={self.footer_corner_pad}"
         if self.pdf_target_height != 1600:
             sig += f":pdfh={self.pdf_target_height}"
         if self.skip_blank_pages:

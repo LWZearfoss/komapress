@@ -34,7 +34,12 @@ from komapress.overlay import (
     XTH_MAGIC,
     stamp_progress_bar_on_page,
 )
-from komapress.packer import compose_screen, pack_upright_dp, smart_split_landscape_halves
+from komapress.packer import (
+    compose_screen,
+    pack_upright_dp,
+    rotate_insets_for_landscape,
+    smart_split_landscape_halves,
+)
 from komapress.panels import PanelRegion, detect_panel_regions, infer_canvas_bg
 from komapress.sources import iter_source_images
 
@@ -139,8 +144,11 @@ def encode_image_to_canvases(
     else:
         base_pages = [gray]
 
-    footer_res = _footer_reserve_px(cfg, cfg.height)
-    pack_h = max(1, cfg.height - footer_res)
+    it, ir, ib, il = cfg.bezel_insets
+    vis_w = max(1, cfg.width - il - ir)
+    vis_h = max(1, cfg.height - it - ib)
+    footer_res = _footer_reserve_px(cfg, vis_h)
+    pack_h = max(1, vis_h - footer_res)
     canvases: list[Image.Image] = []
     for bp in base_pages:
         if cfg.skip_blank_pages and is_blank_page(bp):
@@ -157,7 +165,7 @@ def encode_image_to_canvases(
                 bp,
                 boxes,
                 rtl=cfg.rtl,
-                target_w=cfg.width,
+                target_w=vis_w,
                 target_h=pack_h,
                 target_zoom=cfg.target_zoom,
                 max_zoom=cfg.max_zoom,
@@ -186,7 +194,7 @@ def encode_image_to_canvases(
                             rot,
                             r_boxes,
                             rtl=cfg.rtl,
-                            target_w=cfg.width,
+                            target_w=vis_w,
                             target_h=pack_h,
                             target_zoom=cfg.target_zoom,
                             max_zoom=cfg.max_zoom,
@@ -223,33 +231,41 @@ def encode_image_to_canvases(
                         polygons=grp_polys,
                         masks=grp_masks,
                         bottom_reserve=footer_res,
+                        insets=cfg.bezel_insets,
                     )
                 )
         elif cfg.layout_mode == "landscape_halves":
             land_w, land_h = cfg.height, cfg.width
-            land_res = _footer_reserve_px(cfg, land_h)
-            land_pack_h = max(1, land_h - land_res)
+            l_rot = cfg.landscape_rotation if cfg.width != cfg.height else None
+            l_insets = rotate_insets_for_landscape(cfg.bezel_insets, l_rot)
+            l_it, l_ir, l_ib, l_il = l_insets
+            land_vis_w = max(1, land_w - l_il - l_ir)
+            land_vis_h = max(1, land_h - l_it - l_ib)
+            land_res = _footer_reserve_px(cfg, land_vis_h)
+            land_pack_h = max(1, land_vis_h - land_res)
             slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
             for sl in slices:
                 sw, sh = sl.size
                 bg_val = infer_canvas_bg(np.asarray(sl, dtype=np.uint8))
-                sc = min(land_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
+                sc = min(land_vis_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
                 canvases.append(
                     compose_screen(
                         sl, [[0, 0, sw, sh]], [sc], "whole",
                         rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=bg_val,
                         bottom_reserve=land_res,
+                        insets=l_insets,
                     )
                 )
         else:  # "whole"
             gw, gh = bp.size
             bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
-            sc = min(cfg.width / float(max(1, gw)), pack_h / float(max(1, gh)))
+            sc = min(vis_w / float(max(1, gw)), pack_h / float(max(1, gh)))
             canvases.append(
                 compose_screen(
                     bp, [[0, 0, gw, gh]], [sc], "whole",
                     rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
                     bottom_reserve=footer_res,
+                    insets=cfg.bezel_insets,
                 )
             )
     return canvases
@@ -475,6 +491,8 @@ def build_xtc_volume(
                 landscape_rotation=rot_arg,
                 show_progress_bar=eff_bar,
                 show_page_numbers=eff_page_nums,
+                insets=cfg.bezel_insets,
+                corner_pad=cfg.footer_corner_pad,
             )
             for idx, blob in enumerate(all_pages)
         ]

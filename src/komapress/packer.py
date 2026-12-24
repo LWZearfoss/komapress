@@ -7,8 +7,23 @@ from collections.abc import Sequence
 import numpy as np
 from PIL import Image, ImageDraw
 
-from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, WEBTOON_ASPECT_RATIO
+from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, WEBTOON_ASPECT_RATIO, LandscapeRotation
 from komapress.image_ops import trim_margins
+
+
+def rotate_insets_for_landscape(
+    insets: tuple[int, int, int, int],
+    landscape_rotation: LandscapeRotation | None,
+) -> tuple[int, int, int, int]:
+    """Map native portrait bezel insets `(top, right, bottom, left)` into logical viewing coordinates."""
+    it, ir, ib, il = insets
+    if landscape_rotation == "cw":
+        # Visual (vx, vy) -> physical (x=w-1-vy, y=vx): top=right, right=bottom, bottom=left, left=top
+        return (ir, ib, il, it)
+    if landscape_rotation == "ccw":
+        # Visual (vx, vy) -> physical (x=vy, y=h-1-vx): top=left, right=top, bottom=right, left=bottom
+        return (il, it, ir, ib)
+    return (it, ir, ib, il)
 
 
 def _solve_vstack_scales(
@@ -268,10 +283,18 @@ def compose_screen(
     polygons: Sequence[Sequence[tuple[int, int]] | None] | None = None,
     masks: Sequence[np.ndarray | None] | None = None,
     bottom_reserve: int = 0,
+    insets: tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> Image.Image:
-    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with optional polygon, pixel masking & footer reserve."""
+    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with polygon/pixel masks, bezel insets & footer reserve."""
     canvas = Image.new("L", (target_w, target_h), bg)
-    avail_h = max(1, target_h - max(0, min(bottom_reserve, target_h // 6)))
+    it, ir, ib, il = (max(0, int(v)) for v in insets)
+    if il + ir >= target_w:
+        il = ir = 0
+    if it + ib >= target_h:
+        it = ib = 0
+    avail_w = max(1, target_w - il - ir)
+    vis_h = max(1, target_h - it - ib)
+    avail_h = max(1, vis_h - max(0, min(bottom_reserve, vis_h // 6)))
     dims: list[tuple[Image.Image, int, int]] = []
     for idx, (b, sc) in enumerate(zip(grp, scales, strict=True)):
         c = gray.crop(tuple(b))
@@ -289,7 +312,7 @@ def compose_screen(
             masked = Image.new("L", c.size, bg)
             masked.paste(c, (0, 0), Image.fromarray(m_u8, mode="L"))
             c = masked
-        nw = max(1, min(target_w, int(round(c.width * sc))))
+        nw = max(1, min(avail_w, int(round(c.width * sc))))
         nh = max(1, min(avail_h, int(round(c.height * sc))))
         dims.append((c, nw, nh))
 
@@ -297,23 +320,23 @@ def compose_screen(
         ordered = [dims[1], dims[0]] if rtl else [dims[0], dims[1]]
         eff_gap = gap
         tot_w = ordered[0][1] + ordered[1][1] + eff_gap
-        if tot_w > target_w:
-            over = tot_w - target_w
+        if tot_w > avail_w:
+            over = tot_w - avail_w
             eff_gap = max(min(eff_gap, 2), eff_gap - over)
             tot_w = ordered[0][1] + ordered[1][1] + eff_gap
-            if tot_w > target_w:
+            if tot_w > avail_w:
                 idx_max = 0 if ordered[0][1] >= ordered[1][1] else 1
                 c, nw, nh = ordered[idx_max]
-                new_nw = max(1, nw - (tot_w - target_w))
+                new_nw = max(1, nw - (tot_w - avail_w))
                 new_nh = max(1, min(avail_h, int(round(nh * (new_nw / float(max(1, nw)))))))
                 ordered[idx_max] = (c, new_nw, new_nh)
                 tot_w = ordered[0][1] + ordered[1][1] + eff_gap
-        x = max(0, (target_w - tot_w) // 2)
+        x = il + max(0, (avail_w - tot_w) // 2)
         for c, nw, nh in ordered:
             sc_eff = nw / float(max(1, c.width))
             filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC
             rc = c.resize((nw, nh), filt)
-            y = max(0, (avail_h - nh) // 2)
+            y = it + max(0, (avail_h - nh) // 2)
             canvas.paste(rc, (x, y))
             x += nw + eff_gap
     else:
@@ -330,15 +353,15 @@ def compose_screen(
             idx_max = max(range(len(dims)), key=lambda idx: dims[idx][2])
             c, nw, nh = dims[idx_max]
             new_nh = max(1, nh - over)
-            new_nw = max(1, min(target_w, int(round(nw * (new_nh / float(max(1, nh)))))))
+            new_nw = max(1, min(avail_w, int(round(nw * (new_nh / float(max(1, nh)))))))
             dims[idx_max] = (c, new_nw, new_nh)
             tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
-        y = max(0, (avail_h - tot_h) // 2)
+        y = it + max(0, (avail_h - tot_h) // 2)
         for c, nw, nh in dims:
             sc_eff = nh / float(max(1, c.height))
             filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC
             rc = c.resize((nw, nh), filt)
-            x = max(0, (target_w - nw) // 2)
+            x = il + max(0, (avail_w - nw) // 2)
             canvas.paste(rc, (x, y))
             y += nh + eff_gap
     return canvas

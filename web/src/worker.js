@@ -113,7 +113,9 @@ async function handleRender(config) {
   const chapStarts = [];
   let globalIdx = 0;
 
-  const landRot = config.layoutMode === "landscape_halves" ? (config.landscapeRotation || "cw") : null;
+  const landRot = (config.layoutMode === "landscape_halves" && config.width !== config.height)
+    ? (config.landscapeRotation || "cw")
+    : null;
 
   for (const ch of _loadedChapters) {
     const chScreens = [];
@@ -157,6 +159,8 @@ async function handleRender(config) {
   }
 
   // Apply overlay preview stamping to blobs so the live preview matches the exported file bit-for-bit!
+  const activeInsets = config.bezelSafeArea ? (config.bezelInsets || [0, 0, 0, 0]) : [0, 0, 0, 0];
+  const activeCornerPad = config.bezelSafeArea ? (config.footerCornerPad || 0) : 0;
   const previewBlobs = (config.progressBar || config.pageNumbers)
     ? allScreensMeta.map((m, idx) =>
         stampOverlayOnBlob(m.blob, idx, totalScreens, chapStarts, {
@@ -165,6 +169,8 @@ async function handleRender(config) {
           barHeight: config.progressBarHeight ?? 4,
           skipCover: true,
           landscapeRotation: landRot,
+          insets: activeInsets,
+          cornerPad: activeCornerPad,
         })
       )
     : allScreensMeta.map((m) => m.blob);

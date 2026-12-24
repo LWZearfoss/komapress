@@ -17,10 +17,26 @@ class DevicePreset:
     height: int
     ppi: int
     notes: str = ""
+    bezel_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
+    footer_corner_pad: int = 0
 
     def to_config(self, **overrides: object) -> EncoderConfig:
-        """Build an EncoderConfig sized for this device."""
-        return EncoderConfig(width=self.width, height=self.height, **overrides)  # type: ignore[arg-type]
+        """Build an EncoderConfig sized and bezel-inset for this device."""
+        eff_w = overrides.get("width", self.width)
+        eff_h = overrides.get("height", self.height)
+        native_dims = (eff_w, eff_h) == (self.width, self.height)
+        default_insets = self.bezel_insets if native_dims else (0, 0, 0, 0)
+        default_corner = self.footer_corner_pad if native_dims else 0
+        if "bezel_insets" in overrides and overrides["bezel_insets"] == (0, 0, 0, 0) and "footer_corner_pad" not in overrides:
+            default_corner = 0
+        defaults: dict[str, object] = {
+            "width": self.width,
+            "height": self.height,
+            "bezel_insets": default_insets,
+            "footer_corner_pad": default_corner,
+        }
+        defaults.update(overrides)
+        return EncoderConfig(**defaults)  # type: ignore[arg-type]
 
 
 DEVICE_PRESETS: dict[str, DevicePreset] = {
@@ -30,15 +46,28 @@ DEVICE_PRESETS: dict[str, DevicePreset] = {
         width=552,
         height=768,
         ppi=238,
-        notes='3.98" CrossPoint / Eegoread micro e-reader',
+        notes='3.98" CrossPoint / Eegoread micro e-reader (recessed bezel + rounded corners)',
+        # CrossPoint/Free-Ink BoardConfig viewableInsets={24, 8, 16, 8} + optical glass clearance,
+        # bottomCornerRadius=40 -> 32px footer horizontal clearance keeps bar & page number 100% visible.
+        bezel_insets=(26, 12, 18, 12),
+        footer_corner_pad=32,
     ),
     "xteink-x4": DevicePreset(
         slug="xteink-x4",
-        name="Xteink X4 / X4 Pro",
+        name="Xteink X4",
         width=480,
         height=800,
         ppi=219,
-        notes='4.3" CrossPoint / Xteink X4 series',
+        notes='4.3" CrossPoint / Xteink X4',
+    ),
+    "xteink-x4-pro": DevicePreset(
+        slug="xteink-x4-pro",
+        name="Xteink X4 Pro / X4 Classic",
+        width=480,
+        height=800,
+        ppi=219,
+        notes='4.3" CrossPoint / Xteink X4 Pro (recessed bezel)',
+        bezel_insets=(10, 8, 4, 8),
     ),
     "xteink-x3": DevicePreset(
         slug="xteink-x3",

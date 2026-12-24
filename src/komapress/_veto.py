@@ -188,15 +188,18 @@ def _is_wide_foreground_bridge(
 
 
 def _is_local_dust_sealed(
-    patch: np.ndarray, bs: int, be: int, depth: int, x0: int, x1: int, L: int, edge_d: int
+    patch: np.ndarray, bs: int, be: int, depth: int, x0: int, x1: int, L: int, edge_d: int, dpi_scale: float
 ) -> bool:
-    """Return True if a tiny gutter speck sits between continuous sealed flanking panel borders."""
+    """Return True if a gutter speck sits between sealed panel borders (single-side only for tiny <=4px specks)."""
     sx0, sx1 = max(0, x0 - 2), min(L, x1 + 2)
     ea_loc = patch[max(0, bs - edge_d) : max(1, bs), sx0:sx1] < DARK_BORDER_THR
     eb_loc = patch[min(depth - 1, be) : min(depth, be + edge_d), sx0:sx1] < DARK_BORDER_THR
     ea_max = max((float(ea_loc[r].mean()) for r in range(ea_loc.shape[0])), default=0.0)
     eb_max = max((float(eb_loc[r].mean()) for r in range(eb_loc.shape[0])), default=0.0)
-    return (ea_max >= 0.60 and eb_max >= 0.60) or ea_max >= 0.90 or eb_max >= 0.90
+    if ea_max >= 0.60 and eb_max >= 0.60:
+        return True
+    thin_speck = (x1 - x0) <= max(4, int(round(4 * dpi_scale)))
+    return thin_speck and (ea_max >= 0.90 or eb_max >= 0.90)
 
 
 def _veto_direct_or_vertical_note_crossing(
@@ -253,14 +256,7 @@ def _veto_continuous_perpendicular_frame(
     L: int,
     dpi_scale: float,
 ) -> bool:
-    """Veto a noisy Pass-2/3 cut that saws perpendicularly straight through an unbroken panel frame wall.
-
-    A genuine horizontal gutter between two stacked panels breaks the vertical panel borders cleanly
-    at the edges. Inside a single tall panel containing horizontal beams/bars (e.g. prison bars or
-    window frames), a solid >=3px-thick outer frame wall stays 100% dark straight across `[v0 : v1]`.
-    """
-    if (be - bs) < max(4, int(round(4 * dpi_scale))):
-        return False
+    """Veto cuts sawing perpendicularly straight through an unbroken panel frame wall (thick single or dual outer)."""
     frame_flank = max(10, int(round(16 * dpi_scale)))
     v0, v1 = max(0, bs - frame_flank), min(depth, be + frame_flank)
     if (v1 - v0) < (be - bs) + max(16, int(round(24 * dpi_scale))):
@@ -269,26 +265,31 @@ def _veto_continuous_perpendicular_frame(
     min_wall = max(3, int(round(3 * dpi_scale)))
     if edge_w < min_wall:
         return False
+    thick_ok = (be - bs) >= max(4, int(round(4 * dpi_scale)))
+    in_s, in_e = bs - v0, max(bs + 1, be) - v0
+    thin_sides = 0
 
     for side, (c0, c1) in enumerate(((0, edge_w), (L - edge_w, L))):
-        wall_cols = (patch[v0:v1, c0:c1] < DARK_BORDER_THR).all(axis=0)
-        if not wall_cols.any():
-            continue
-        for ws, we in cluster_indices(wall_cols, max_gap=1):
-            if (we - ws) < min_wall:
-                continue
-            # Require inward-facing panel artwork/borders attached directly to the wall on BOTH flanks
-            # of the cut so detached outer scanner spine lines in white page margins never trigger!
-            abs_s, abs_e = c0 + ws, c0 + we
-            if side == 0:
-                in_a = patch[v0:bs, abs_e : min(L, abs_e + 4)] < WHITE_GUTTER_THR
-                in_b = patch[be:v1, abs_e : min(L, abs_e + 4)] < WHITE_GUTTER_THR
-            else:
-                in_a = patch[v0:bs, max(0, abs_s - 4) : abs_s] < WHITE_GUTTER_THR
-                in_b = patch[be:v1, max(0, abs_s - 4) : abs_s] < WHITE_GUTTER_THR
-            if in_a.any() and in_b.any():
-                return True
-    return False
+        sub_edge = patch[v0:v1, c0:c1] < DARK_BORDER_THR
+        if thick_ok:
+            wall_cols = sub_edge.all(axis=0)
+            for ws, we in (cluster_indices(wall_cols, max_gap=1) if wall_cols.any() else ()):
+                if (we - ws) < min_wall:
+                    continue
+                abs_s, abs_e = c0 + ws, c0 + we
+                in_c0, in_c1 = (abs_e, min(L, abs_e + 4)) if side == 0 else (max(0, abs_s - 4), abs_s)
+                if (patch[v0:bs, in_c0:in_c1] < WHITE_GUTTER_THR).any() and (patch[be:v1, in_c0:in_c1] < WHITE_GUTTER_THR).any():
+                    return True
+        sw = c1 - c0
+        if any(
+            (band := sub_edge[:, k : min(sw, k + 3)].any(axis=1))[in_s:in_e].all() and float(band.mean()) >= 0.92
+            for k in range(max(1, sw - 2))
+        ):
+            thin_sides += 1
+    return thin_sides >= 2 and (
+        (patch[v0:bs, edge_w : L - edge_w] < WHITE_GUTTER_THR).any()
+        or (patch[be:v1, edge_w : L - edge_w] < WHITE_GUTTER_THR).any()
+    )
 
 
 def _veto_white_gutter_ink_crossing(
@@ -296,21 +297,45 @@ def _veto_white_gutter_ink_crossing(
     dark_cols: np.ndarray, bs: int, be: int, depth: int, L: int,
     dpi_scale: float, flank_d: int, veto_wide_bridge: bool,
 ) -> bool:
-    """Veto cuts crossing ink strokes inside white bubbles (Mode 1/1b), enclosed bubbles (Mode 2),
-    or wide shaded foreground bridges on Pass 3."""
+    """Veto cuts crossing ink inside white bubbles (Mode 1/1b), enclosed bubbles (Mode 2), or Pass-3 bridges."""
     c_gap = max(8, int(round(18 * dpi_scale)))
     pad_x = max(6, int(round(16 * dpi_scale)))
     edge_d = max(5, int(round(5 * dpi_scale)))
     sealed_max_cw = max(8, int(round(16 * dpi_scale)))
-    mode1b_min_cw = max(8, int(round(12 * dpi_scale)))
-    mode1b_max_cw = max(64, int(round(140 * dpi_scale)))
-    min_gap_m2 = max(11, int(round(22 * dpi_scale)))
-    max_gap_m2 = max(180, int(0.60 * L))
+    mode1b_min_cw, mode1b_max_cw = max(8, int(round(12 * dpi_scale))), max(64, int(round(140 * dpi_scale)))
+    min_gap_m2, max_gap_m2 = max(11, int(round(22 * dpi_scale))), max(180, int(0.60 * L))
     tr_src = in_cut_core if (be - bs) >= 5 else band
-
     clusters = cluster_indices(dark_cols, max_gap=c_gap)
-    # Hoist loop-invariant full-span panel-border check out of Mode 2's cluster-pair loop (O(L) once!)
-    full_border_checked: bool | None = None
+
+    def _has_spanning_border(eb: np.ndarray) -> bool:
+        return any(
+            line_is_continuous_border(eb[r], 0.50) and bool(eb[r, :4].any() and eb[r, -4:].any())
+            for r in range(eb.shape[0])
+        )
+
+    def _span_is_straddling_bubble(a: int, b: int, min_white: float, boundary: bool = False) -> bool:
+        gw = b - a
+        if not (min_gap_m2 <= gw <= max_gap_m2 and float((in_cut[:, a:b] >= PAPER_WHITE_THR).mean()) >= min_white):
+            return False
+        ea_loc = patch[max(0, bs - edge_d) : max(1, bs), a:b] < DARK_BORDER_THR
+        eb_loc = patch[min(depth - 1, be) : min(depth, be + edge_d), a:b] < DARK_BORDER_THR
+        if _has_spanning_border(ea_loc) or _has_spanning_border(eb_loc):
+            return False
+        sa = patch[max(0, bs - flank_d) : max(1, bs), a:b]
+        sb = patch[min(depth - 1, be) : min(depth, be + flank_d), a:b]
+        if sa.size == 0 or sb.size == 0:
+            return False
+        swa, swb = float((sa >= PAPER_WHITE_THR).mean()), float((sb >= PAPER_WHITE_THR).mean())
+        sda, sdb = float((sa < BUBBLE_INK_THR).mean()), float((sb < BUBBLE_INK_THR).mean())
+        if boundary:
+            return swa >= 0.65 and swb >= 0.65 and sda >= 0.035 and sdb >= 0.035
+        if swa >= 0.45 and swb >= 0.45 and (
+            (sda >= 0.025 and sdb >= 0.025)
+            or (min(swa, swb) >= 0.80 and max(swa, swb) >= 0.85 and min(sda, sdb) >= 0.015 and max(sda, sdb) >= 0.08)
+        ):
+            return True
+        # Connected double-bubble white neck: pure white channel between curved walls on BOTH flanks
+        return swa >= 0.85 and swb >= 0.85 and max(sda, sdb) >= 0.012 and gw <= max(80, int(0.18 * L))
 
     for idx_c, (x0, x1) in enumerate(clusters):
         cw = x1 - x0
@@ -319,41 +344,27 @@ def _veto_white_gutter_ink_crossing(
         side_b = patch[min(depth - 1, be) : min(depth, be + flank_d), lx0:lx1]
         if side_a.size == 0 or side_b.size == 0:
             continue
-
         if veto_wide_bridge and _is_wide_foreground_bridge(patch, bs, be, depth, x0, x1, L, dpi_scale):
             return True
-
-        loc_sealed = cw <= sealed_max_cw and _is_local_dust_sealed(patch, bs, be, depth, x0, x1, L, edge_d)
+        loc_sealed = cw <= sealed_max_cw and _is_local_dust_sealed(patch, bs, be, depth, x0, x1, L, edge_d, dpi_scale)
         if not loc_sealed and _veto_direct_or_vertical_note_crossing(
             patch, tr_src, side_a, side_b, bs, be, depth, L, x0, x1, lx0, lx1, pad_x, flank_d,
             mode1b_min_cw, mode1b_max_cw,
         ):
             return True
-
-        # Mode 2: Between-word / between-line (or single-letter crossing) cut inside an enclosed white bubble
         for step in (1, 2):
             if idx_c + step >= len(clusters):
                 break
             nx0, _nx1 = clusters[idx_c + step]
-            gap_w = nx0 - x1
-            min_white = 0.90 if step == 1 else 0.78
-            if not (min_gap_m2 <= gap_w <= max_gap_m2 and float((in_cut[:, x1:nx0] >= PAPER_WHITE_THR).mean()) >= min_white):
-                continue
-            if full_border_checked is None:
-                ea_full = patch[max(0, bs - edge_d) : max(1, bs), :] < DARK_BORDER_THR
-                eb_full = patch[min(depth - 1, be) : min(depth, be + edge_d), :] < DARK_BORDER_THR
-                full_border_checked = has_continuous_border_in_band(ea_full, 0.50) or has_continuous_border_in_band(
-                    eb_full, 0.50
-                )
-            if full_border_checked:
-                continue
-            sa = patch[max(0, bs - flank_d) : max(1, bs), x1:nx0]
-            sb = patch[min(depth - 1, be) : min(depth, be + flank_d), x1:nx0]
-            if sa.size > 0 and sb.size > 0:
-                swa, swb = float((sa >= PAPER_WHITE_THR).mean()), float((sb >= PAPER_WHITE_THR).mean())
-                sda, sdb = float((sa < BUBBLE_INK_THR).mean()), float((sb < BUBBLE_INK_THR).mean())
-                if swa >= 0.45 and swb >= 0.45 and sda >= 0.035 and sdb >= 0.035:
-                    return True
+            if _span_is_straddling_bubble(x1, nx0, 0.90 if step == 1 else 0.78):
+                return True
+
+    if clusters:
+        for cs, ce, a, b in ((clusters[0][0], clusters[0][1], 0, clusters[0][0]), (clusters[-1][0], clusters[-1][1], clusters[-1][1], L)):
+            if (patch[max(0, bs - flank_d) : max(1, bs), cs:ce] < DARK_BORDER_THR).any() and (
+                patch[min(depth - 1, be) : min(depth, be + flank_d), cs:ce] < DARK_BORDER_THR
+            ).any() and _span_is_straddling_bubble(a, b, 0.92, boundary=True):
+                return True
     return False
 
 

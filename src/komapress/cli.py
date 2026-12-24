@@ -58,12 +58,21 @@ def _discover_inputs(inputs: list[Path]) -> list[tuple[str, Path]]:
     return out
 
 
+def _parse_bezel_insets(raw: str) -> tuple[int, int, int, int]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"--bezel-insets must be 4 comma-separated ints 'top,right,bottom,left', got {raw!r}")
+    vals = tuple(int(p) for p in parts)
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
 def _cmd_devices(_args: argparse.Namespace) -> int:
     print(f"Native C11 accelerator: {'active' if is_native_available() else 'pure-NumPy fallback'}\n")
-    print(f"{'Preset':14s} {'Resolution':11s} {'PPI':>4s}  {'Device'}")
-    print("-" * 64)
+    print(f"{'Preset':14s} {'Resolution':11s} {'PPI':>4s}  {'Bezel TRBL':13s} {'Device'}")
+    print("-" * 78)
     for d in list_device_presets():
-        print(f"{d.slug:14s} {d.width:4d}x{d.height:<6d} {d.ppi:4d}  {d.name} — {d.notes}")
+        ins = ",".join(str(v) for v in d.bezel_insets) if any(d.bezel_insets) else "none"
+        print(f"{d.slug:14s} {d.width:4d}x{d.height:<6d} {d.ppi:4d}  {ins:13s} {d.name} — {d.notes}")
     return 0
 
 
@@ -92,13 +101,26 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
+    custom_dims = args.width is not None or args.height is not None
     if args.device:
         preset = get_device_preset(args.device)
         width = args.width if args.width is not None else preset.width
         height = args.height if args.height is not None else preset.height
+        # Only inherit hardware bezel insets when targeting the preset's native display dimensions
+        default_insets = (0, 0, 0, 0) if custom_dims else preset.bezel_insets
+        default_corner_pad = 0 if custom_dims else preset.footer_corner_pad
     else:
         width = args.width if args.width is not None else 552
         height = args.height if args.height is not None else 768
+        default_insets = (0, 0, 0, 0)
+        default_corner_pad = 0
+    bezel_insets = _parse_bezel_insets(args.bezel_insets) if args.bezel_insets is not None else default_insets
+    if args.footer_corner_pad is not None:
+        footer_corner_pad = args.footer_corner_pad
+    elif args.bezel_insets is not None and bezel_insets == (0, 0, 0, 0):
+        footer_corner_pad = 0
+    else:
+        footer_corner_pad = default_corner_pad
 
     sources = _discover_inputs([Path(x) for x in args.inputs])
     if not sources:
@@ -141,6 +163,8 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         detector=args.detector,
         detector_model=args.model,
         pdf_target_height=args.pdf_height,
+        bezel_insets=bezel_insets,
+        footer_corner_pad=footer_corner_pad,
     )
 
     out_path = Path(args.output)
@@ -302,6 +326,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--device", default="eego-a4", help="Device preset slug (default: eego-a4).")
     p_conv.add_argument("--width", type=int, default=None, help="Override screen width in pixels.")
     p_conv.add_argument("--height", type=int, default=None, help="Override screen height in pixels.")
+    p_conv.add_argument(
+        "--bezel-insets",
+        default=None,
+        help="Hardware bezel safe insets 'top,right,bottom,left' in portrait px (default from --device; '0,0,0,0' disables).",
+    )
+    p_conv.add_argument(
+        "--footer-corner-pad",
+        type=int,
+        default=None,
+        help="Extra horizontal corner clearance in px for bottom progress bar/page counter (default from --device).",
+    )
     p_conv.add_argument("--ltr", action="store_true", help="Left-to-right Western comic reading order.")
     p_conv.add_argument(
         "--auto-direction",

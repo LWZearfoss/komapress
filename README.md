@@ -19,10 +19,13 @@
   - Closed-form uniform relative magnification solver (`_solve_vstack_scales` / `_solve_hstack_scales`) with strict original-page row-affinity (`hstack` only for genuine side-by-side panels, including narrow vertical divider slivers up to 5.5× ratio beside height-aligned partners) and quadratic low-fill orphan avoidance.
   - Exact RTL manga & LTR Western comic reading order, including automatic **dual-column 4-koma (yonkoma)** column-first recognition.
   - Zero-zoom & orphan low-fill collapse (never wastes page turns when splitting gives negligible magnification).
-  - Handles both continuous ultra-tall webtoons (full-width Suri strips) and multi-panel short-strip webtoons.
+  - Handles both continuous ultra-tall webtoons (full-width Suri strips) and guttered long-form webtoons/notes via **content-aware horizontal gutter snapping** (zero duplicate overlap ink & zero sliced text lines).
   - Optional `whole` and `landscape_halves` (`cw`/`ccw`) layout modes.
+- **Hardware Bezel & Rounded-Corner Safe Areas (`--bezel-insets`, `--footer-corner-pad`)**
+  - Many micro e-ink panels physically recess the outer pixel rows/columns behind the plastic bezel and rounded screen corners while raw XTC viewers render 1:1 to `(0, 0)` (for example, CrossPoint/Free-Ink `BoardConfig` measures `{24, 8, 16, 8}` + `40px` bottom corner radius on the **EEGO A4** and `{9, 7, 3, 7}` on the **Xteink X4 Pro**).
+  - `komapress v2.2.0` embeds hardware-verified safe insets directly into device presets (`eego-a4` `{26, 12, 18, 12}` + `+32px` footer corner clearance; `xteink-x4-pro` `{10, 8, 4, 8}`), rotates insets accurately across `landscape_halves` (`cw`/`ccw`), keeps the native framebuffer exact (`552×768` / `480×800`), and exposes `--bezel-insets T,R,B,L` / `--footer-corner-pad N` (plus a **Hardware bezel safe area** toggle in Web Studio).
 - **Unified Multi-Gutter Panel Detection & Scan Rescue**
-  - **White gutters & scale-invariant geometry:** 3-pass border-validated XY-cut with unbroken perpendicular frame-wall veto (never slices empty panel lintels), panel-scoped gutter footnote attribution (preserves detached asterisk notes beside bleeding artwork), and C-accelerated 8-connected component splitting with continuous resolution-invariant geometry across 450px–4000px scans.
+  - **White gutters & scale-invariant geometry:** 3-pass border-validated XY-cut with **local-span Mode 2 speech-bubble & double-bubble neck veto**, **dual-edge unbroken box-frame veto** (never splits interior white doorways or bubbles inside a single boxed panel), **stepped-panel AA-resilient gutter footnote transfer**, **iterative closest-first floating diagram/orphan absorption**, and C-accelerated 8-connected component splitting with continuous resolution-invariant geometry across 450px–4000px scans.
   - **Discrete Jordan-curve 2D CC overlap masking:** Full-resolution C11 `cc_label_u8` + `flood_fill_exterior_u8` exclusion masks cleanly separate overlapping stepped, L-shaped, slanted, and protruding-speech-bubble panels with **zero** cross-panel bleed and **zero** lost ink.
   - **Slanted / diagonal-gutter polygon masking:** Fast Sparse-Radon slanted-gutter detection with dual straight-border & parallelism verification (rejecting diagonal swords, speedlines, and splashes) + Sutherland-Hodgman polygon masking (`--no-diagonal-panels` to disable) so slanted panels zoom cleanly with **zero** neighbor triangle bleed.
   - **Wide panoramic panel sub-splitting (`--split-wide-panels`):** Optional bubble-safe sub-splitting of ultra-wide panoramic panels (`2.2:1–5:1`) into zoomed RTL/LTR halves.
@@ -36,9 +39,10 @@
 - **Multi-Format Comic Inputs, Auto-Metadata & E-Reader Exporters**
   - **Inputs:** Reads **CBZ/ZIP**, **image-based EPUB comics** (exact OPF spine reading order + SVG `<image>` support, zero extra dependencies), **image folders**, **single images**, plus optional **PDF** (`pip install 'komapress[pdf]'` or `pdftoppm`) and **CBR/RAR** (`pip install 'komapress[cbr]'` or `bsdtar`/`7z`/`unrar`). Auto-reads **`ComicInfo.xml`**, **EPUB OPF**, and **PDF** metadata (`--auto-direction`).
   - **Outputs (`--format xtc|cbz|epub`):** Native CrossPoint **`.xtc`/`.xtch`** (with optional `--embed-thumbnail` 1-bit cover thumbnail at `thumbOffset`), **`.cbz`** (with embedded `ComicInfo.xml` & chapter bookmarks), and **Fixed-Layout Pre-Paginated EPUB 3.0** (`rendition:layout=pre-paginated`, `page-progression-direction="rtl"|"ltr"`, `nav.xhtml` + `toc.ncx` for Kindle, Kobo, Boox, KOReader, and Apple Books).
-- **Strict CrossPoint v2.1.0 Binary Codec, Progress Bar & Synthetic Page Numbers**
+- **Strict CrossPoint v2.1.0 Binary Codec, Progress Bar, Synthetic Page Numbers & Automated QA Audit (`komapress.audit`)**
   - Byte-for-byte compliant `.xtc`/`.xtch` writer and spec-verifying inspector (`komapress inspect`) with explicit RTL/LTR `readDirection`, 1-based chapter TOC records, full 256-byte metadata, and atomic writes.
-  - Optional **stamped reading progress bar** (`--progress-bar`) and **crisp 5×7 pixel-font page numbers** (`--page-numbers`, e.g. `42/635` with white contrast halo) patched directly onto XTG/XTH bitplanes (zero cache invalidation!) across portrait and rotated `landscape_halves` (`cw`/`ccw`).
+  - Optional **stamped reading progress bar** (`--progress-bar`) and **crisp 5×7 pixel-font page numbers** (`--page-numbers`, e.g. `42/635` with white contrast halo) patched directly onto XTG/XTH bitplanes (zero cache invalidation!) across portrait and rotated `landscape_halves` (`cw`/`ccw`), respecting hardware bezel & rounded-corner safe areas.
+  - Built-in 10-metric automated layout & decoded-XTC QA engine (`komapress.audit` + `benchmarks/audit_corpus.py`) verifying zero bisected bubbles, zero unmasked duplicate overlap, ink conservation, reading-order mirror symmetry, 1-bit stroke survival, centering, and footer clearance.
 - **Fast C11 Core + Bit-Exact Pure-NumPy Fallback**
   - Compiles cleanly with `-O3 -std=c11 -Wall -Wextra -Werror` and passes AddressSanitizer + UndefinedBehaviorSanitizer with zero leaks or UB.
   - Automatically falls back to a bit-identical pure-NumPy implementation if no C compiler is present.
@@ -63,30 +67,32 @@ flowchart LR
 
 ## Built-in Device Presets
 
-| Preset | Resolution | PPI | Device |
-| :--- | :--- | ---: | :--- |
-| `eego-a4` *(default)* | `552 × 768` | 238 | EEGO A4 / A4 Lite (3.98" CrossPoint) |
-| `xteink-x4` | `480 × 800` | 219 | Xteink X4 / X4 Pro (4.3" CrossPoint) |
-| `xteink-x3` | `528 × 792` | 259 | Xteink X3 (3.7" CrossPoint) |
-| `kindle-basic` | `1072 × 1448` | 300 | Kindle 6" 300 PPI |
-| `kobo-clara` | `1072 × 1448` | 300 | Kobo Clara 6" 300 PPI |
+| Preset | Resolution | PPI | Bezel Safe Insets (T,R,B,L) | Device |
+| :--- | :--- | ---: | :--- | :--- |
+| `eego-a4` *(default)* | `552 × 768` | 238 | `26, 12, 18, 12` (+32px corner) | EEGO A4 / A4 Lite (3.98" CrossPoint) |
+| `xteink-x4` | `480 × 800` | 219 | `none` | Xteink X4 (4.3" CrossPoint) |
+| `xteink-x4-pro` | `480 × 800` | 219 | `10, 8, 4, 8` | Xteink X4 Pro / Classic (4.3" CrossPoint) |
+| `xteink-x3` | `528 × 792` | 259 | `none` | Xteink X3 (3.7" CrossPoint) |
+| `kindle-basic` | `1072 × 1448` | 300 | `none` | Kindle 6" 300 PPI |
+| `kobo-clara` | `1072 × 1448` | 300 | `none` | Kobo Clara 6" 300 PPI |
 
-Custom dimensions (`--width W --height H`, including non-divisible-by-8 widths) are supported directly.
+Custom dimensions (`--width W --height H`, including non-divisible-by-8 widths) automatically reset preset bezel insets to `0,0,0,0` unless explicitly set via `--bezel-insets T,R,B,L`.
 
 ---
 
-## Performance & Manga109 Benchmarks
+## Performance & Quality Benchmarks
 
 Enforced in CI via `make bench` (`benchmarks/bench_ci.py --check`) and reproducible against academic datasets (Manga109, PopManga, COCO, eBDtheque) via `benchmarks/eval_datasets.py`:
 
-| Metric | Measured (`komapress v2.1.0` C11) | Notes |
+| Metric | Measured (`komapress v2.2.0` C11) | Notes |
 | :--- | ---: | :--- |
 | 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~2.0 ms / screen** | Register-carried 2-row L1 sliding buffer |
 | 1-bit Hybrid Ostromoukhov + Bubble-Clean (`552×768`) | **~3.2 ms / screen** | L1-streaming 20 KB arena; **5.3 ms** in browser WASM (`14.2 KB`) |
 | Full-resolution C11 `cc_label_u8` / `flood_fill_exterior_u8` (`1000×1400`) | **~9.4 ms / ~0.3 ms** | Exact discrete Jordan-curve 2D CC overlap masking |
 | End-to-end 1-bit Smart-Panel page encode (`1000×1400`) | **~29.6 ms / page** | **5.35 MB** peak Python heap, zero GPU / ML weights required |
 | Reading-order DAG (`1,842` Manga109 test layouts, `10,791` panels) | **~62 µs / page** | **0 hangs** (vs 32 infinite-loop triggers in Magi `sort_panels`), **100% RTL↔LTR mirror symmetry**, `0.98+` Kendall-τ |
-| Full synthetic, metamorphic & fuzz test suite (264 tests) | **~6.5 s** | Native C11 + bit-exact pure-NumPy + WASM parity verified |
+| Large-scale library QA audit (`40` series, `6,225` pages, `13,027` screens) | **0 bisected bubbles · 0 dup overlaps** | `1.000` p01 stroke survival, `0` order inversions, `0` footer text collisions |
+| Full synthetic, metamorphic & fuzz test suite (278 tests) | **~7.0 s** | Native C11 + bit-exact pure-NumPy + WASM parity verified |
 
 ---
 
@@ -125,8 +131,11 @@ make lint          # Run ruff linter
 # List built-in device presets and accelerator status
 komapress devices
 
-# Convert CBZ/EPUB/PDF/CBR chapters with Ostromoukhov hybrid dithering, progress bar & crisp page numbers
-komapress convert ch01.cbz ch02.cbz -o volume01.xtc --dither hybrid_ostro --auto-direction --progress-bar --page-numbers
+# Convert CBZ/EPUB/PDF/CBR chapters with Ostromoukhov hybrid dithering, EEGO A4 bezel safe area, progress bar & page numbers
+komapress convert ch01.cbz ch02.cbz -o volume01.xtc --device eego-a4 --dither hybrid_ostro --auto-direction --progress-bar --page-numbers
+
+# Override or disable hardware bezel safe insets explicitly
+komapress convert ch01.cbz -o volume01.xtc --device eego-a4 --bezel-insets 0,0,0,0 --footer-corner-pad 0
 
 # Export smart-panel Fixed-Layout EPUB 3.0 (Kindle / Kobo / Boox / KOReader) or CBZ
 komapress convert ch01.cbz ch02.cbz -o volume01.epub --device kobo-clara

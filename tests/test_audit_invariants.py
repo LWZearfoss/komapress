@@ -662,3 +662,260 @@ def test_eval_datasets_coco_and_ebdtheque_harness(tmp_path: Path) -> None:
     assert res_svg["pages"] == 1
     assert float(res_svg["exact_match_pct"]) == 100.0
     assert float(res_svg["mean_kendall_tau"]) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# 10. v2.2.0 Hardware bezel safe insets & remaining tail-defect regressions
+# ---------------------------------------------------------------------------
+
+
+def test_hardware_bezel_safe_insets_and_corner_footer_clearance() -> None:
+    """EEGO A4 / recessed-bezel presets must keep ALL artwork & footers clear of bezel + rounded corners."""
+    import pytest
+
+    from komapress.devices import get_device_preset
+    from komapress.xtc import build_xtc_volume, encode_image_bytes, read_xtc_page
+
+    # Config validation guards
+    with pytest.raises(ValueError, match="bezel_insets"):
+        EncoderConfig(width=200, height=300, bezel_insets=(-1, 0, 0, 0))
+    with pytest.raises(ValueError, match="bezel_insets"):
+        EncoderConfig(width=200, height=300, bezel_insets=(0, 60, 0, 60))
+    with pytest.raises(ValueError, match="footer_corner_pad"):
+        EncoderConfig(width=200, height=300, footer_corner_pad=80)
+
+    preset = get_device_preset("eego-a4")
+    assert preset.bezel_insets == (26, 12, 18, 12)
+    assert preset.footer_corner_pad == 32
+    cfg = preset.to_config(
+        bit_depth=1,
+        layout_mode="whole",
+        dither_mode="hybrid_ostro",
+        progress_bar=True,
+        page_numbers=True,
+        prune_page_numbers=False,
+    )
+
+    # Full-bleed dark-bordered manga page with text flush against all 4 edges (e.g. edge margin note)
+    im = Image.new("L", (600, 840), 255)
+    dr = ImageDraw.Draw(im)
+    dr.rectangle([0, 0, 599, 839], fill=255, outline=10, width=6)
+    _draw_fake_text_block(dr, 12, 60, cols=1, rows=20)
+    _draw_fake_text_block(dr, 520, 40, cols=4, rows=4)
+    raw = _png_bytes(im)
+
+    blobs = encode_image_bytes(raw, cfg)
+    assert len(blobs) == 1
+    pre = decode_page_blob(blobs[0])
+    # Artwork MUST stay strictly inside physical bezel bounds [left=12..540), [top=26..738)
+    assert (pre[:26, :] == 255).all(), "Artwork leaked under top 26px EEGO A4 bezel!"
+    assert (pre[:, :12] == 255).all(), "Artwork leaked under left 12px EEGO A4 bezel!"
+    assert (pre[:, 540:] == 255).all(), "Artwork leaked under right 12px EEGO A4 bezel!"
+    assert (pre[738:, :] == 255).all(), "Artwork leaked into bottom bezel/footer reserve!"
+
+    # Stamp progress bar + page number via build_xtc_volume -> MUST land in y=[738..750), x=[32..520)
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        out_xtc = Path(td) / "eego_safe.xtc"
+        build_xtc_volume(out_xtc, "Test", "Author", [("Ch 1", [blobs[0], blobs[0]])], config=cfg)
+        p2 = read_xtc_page(out_xtc, 1)
+        assert (p2[750:, :] == 255).all(), "Footer leaked under bottom 18px EEGO A4 bezel!"
+        assert (p2[738:750, :32] == 255).all(), "Footer leaked into bottom-left 32px corner clearance!"
+        assert (p2[738:750, 520:] == 255).all(), "Footer leaked into bottom-right 32px corner clearance!"
+        assert (p2[738:750, 32:520] == 0).any(), "Footer bar & page counter missing inside visible safe band!"
+
+    # Landscape halves (both CW and CCW) must rotate physical portrait insets cleanly
+    for rot in ("cw", "ccw"):
+        lcfg = preset.to_config(layout_mode="landscape_halves", landscape_rotation=rot, progress_bar=True, page_numbers=True)
+        lblobs = encode_image_bytes(raw, lcfg)
+        assert len(lblobs) >= 1
+        for lb in lblobs:
+            dec = decode_page_blob(lb)
+            assert (dec[:26, :] == 255).all(), f"landscape({rot}) leaked into physical top 26px bezel!"
+            assert (dec[750:, :] == 255).all(), f"landscape({rot}) leaked into physical bottom 18px bezel!"
+            assert (dec[:, :12] == 255).all(), f"landscape({rot}) leaked into physical left 12px bezel!"
+            assert (dec[:, 540:] == 255).all(), f"landscape({rot}) leaked into physical right 12px bezel!"
+
+    # End-to-end audit on EEGO A4 preset confirms zero footer collision & high legibility
+    reps = audit_image_bytes(raw, cfg, label="eego_bezel.png")
+    assert len(reps) == 1
+    assert reps[0].max_footer_collision_px == 0
+    assert reps[0].all_footers_legible is True
+
+
+    # Square-screen landscape_halves with asymmetric insets MUST NOT rotate insets (dither does not rotate squares)
+    sq_cfg = EncoderConfig(
+        width=500, height=500, layout_mode="landscape_halves", landscape_rotation="cw",
+        bezel_insets=(26, 12, 18, 12), progress_bar=True, page_numbers=True,
+    )
+    sq_blobs = encode_image_bytes(raw, sq_cfg)
+    for b in sq_blobs:
+        sq_dec = decode_page_blob(b)
+        assert (sq_dec[:26, :] == 255).all(), "Square landscape_halves leaked into top 26px bezel!"
+        assert (sq_dec[:, :12] == 255).all(), "Square landscape_halves leaked into left 12px bezel!"
+        assert (sq_dec[:, 488:] == 255).all(), "Square landscape_halves leaked into right 12px bezel!"
+        assert (sq_dec[482:, :] == 255).all(), "Square landscape_halves leaked into bottom 18px bezel!"
+
+    # Tiny valid bezel/corner configs with <16px safe width or <8px safe height MUST NOT stamp inside hidden bezels!
+    for tiny_cfg in (
+        EncoderConfig(width=28, height=28, bezel_insets=(0, 6, 0, 7), progress_bar=True, page_numbers=True),
+        EncoderConfig(width=39, height=39, footer_corner_pad=12, progress_bar=True, page_numbers=True),
+        EncoderConfig(width=40, height=12, bezel_insets=(3, 0, 2, 0), progress_bar=True, page_numbers=True),
+    ):
+        tiny_blank = encode_image_bytes(_png_bytes(Image.new("L", (40, 40), 255)), tiny_cfg)[0]
+        from komapress.overlay import stamp_progress_bar_on_page
+
+        stamped_tiny = stamp_progress_bar_on_page(
+            tiny_blank, 1, 4, chapter_starts=[0], show_progress_bar=True, show_page_numbers=True,
+            insets=tiny_cfg.bezel_insets, corner_pad=tiny_cfg.footer_corner_pad,
+        )
+        assert stamped_tiny == tiny_blank, f"Tiny valid config stamped overlay into hidden bezel zone: {tiny_cfg}"
+
+    # Tiny dimensions with zero insets & custom DevicePreset.to_config(width=..., height=...) MUST succeed cleanly
+    assert EncoderConfig(width=1, height=1).bezel_insets == (0, 0, 0, 0)
+    assert EncoderConfig(width=2, height=2).footer_corner_pad == 0
+    custom_preset_cfg = preset.to_config(width=400, height=600)
+    assert custom_preset_cfg.bezel_insets == (0, 0, 0, 0) and custom_preset_cfg.footer_corner_pad == 0
+    zeroed_preset_cfg = preset.to_config(bezel_insets=(0, 0, 0, 0))
+    assert zeroed_preset_cfg.footer_corner_pad == 0
+
+
+def test_v220_tail_defect_regressions_veto_webtoon_stepped_footnotes_and_orphans() -> None:
+    """First-principles regression suite for all v2.2.0 worst-tail engine fixes."""
+    from komapress._masking import reattribute_gutter_footnotes
+    from komapress._veto import cut_slices_speech_bubble
+    from komapress.panels import detect_panels
+
+    # 1) Mode 2 local border check: overhanging speech bubble across vertical gutter while a closed
+    # panel border spans 75% of the rest of the column MUST still be vetoed!
+    g_m2 = np.full((800, 600), 255, dtype=np.uint8)
+    # Closed panel borders spanning y=240..780 (68% of height > 50% global threshold!)
+    g_m2[240:780, 290:294] = 15
+    g_m2[240:780, 306:310] = 15
+    # Speech bubble straddling x=294..306 at y=40..200 with curved top/bottom walls & text on both sides
+    g_m2[40:44, 240:360] = 15
+    g_m2[196:200, 240:360] = 15
+    for y in range(70, 170, 14):
+        g_m2[y : y + 6, 260:288] = 15
+        g_m2[y : y + 6, 312:340] = 15
+    assert cut_slices_speech_bubble(g_m2, 1, 294, 306, 0, 800) is True
+
+    # 2) Dual-edge unbroken box-frame veto: single boxed panel (2px top & bottom borders) with bright
+    # white doorway / speech bubble beside dark scene MUST NOT falsely split vertically!
+    im_box = Image.new("L", (900, 420), 255)
+    db = ImageDraw.Draw(im_box)
+    db.rectangle([40, 40, 860, 380], fill=255, outline=10, width=2)
+    db.rectangle([280, 42, 858, 378], fill=50)  # dark scene on right
+    db.ellipse([60, 70, 240, 340], fill=255, outline=15, width=2)
+    _draw_fake_text_block(db, 90, 130, cols=5, rows=4)
+    g_box = np.asarray(im_box, dtype=np.uint8)
+    assert cut_slices_speech_bubble(g_box, 1, 252, 274, 40, 381) is True
+
+    # 3) Content-aware gutter-snapping webtoon slicer -> 0 duplicate ink & clean gutter splits!
+    wt = Image.new("L", (560, 2350), 255)
+    dw = ImageDraw.Draw(wt)
+    for idx in range(18):
+        y0 = 30 + idx * 125
+        _draw_fake_text_block(dw, 40, y0, cols=22, rows=3)
+    wt_boxes, _ = detect_panels(wt, rtl=True, target_w=552, target_h=768)
+    assert len(wt_boxes) >= 3
+    for i in range(len(wt_boxes) - 1):
+        assert wt_boxes[i][3] <= wt_boxes[i + 1][1], f"Guttered webtoon overlapped: {wt_boxes[i]} vs {wt_boxes[i + 1]}"
+
+    # 4) Stepped-panel overlapping footnote transfer with 2px AA fringe on L's top border -> 0 dup ink!
+    g_st = np.full((1000, 900), 255, dtype=np.uint8)
+    g_st[20:444, 20:520] = 210
+    g_st[441:445, 20:520] = 15  # U's bottom border (left column panel)
+    # Detached footnote at y=450..463 inside overlap band under U
+    for x in range(120, 420, 16):
+        g_st[450:463, x : x + 8] = 15
+    # L's top border on left (below footnote) with 2px AA fringe at y=467..468, and stepped-up art on right!
+    g_st[467:469, 20:520] = 175
+    g_st[469:473, 20:520] = 15
+    g_st[473:940, 20:880] = 200
+    g_st[450:940, 560:880] = 120  # stepped-up lower panel on right (y0=450!)
+    regs_in = [PanelRegion(box=(20, 20, 520, 465)), PanelRegion(box=(20, 450, 880, 940))]
+    regs_out = reattribute_gutter_footnotes(g_st, regs_in, 255)
+    ov_m = measure_overlap_and_conservation(g_st, regs_out, 255)
+    assert ov_m["duplicate_ink_px"] == 0, f"Stepped footnote still duplicated: {ov_m}"
+
+    # 4b) Stepped-panel overlap with pre-existing mask where uy1 > y_bot MUST NOT shrink U or crash broadcast!
+    u_mask_st = np.full((460, 500), 255, dtype=np.uint8)
+    regs_masked = [PanelRegion(box=(20, 20, 520, 480), mask=u_mask_st), PanelRegion(box=(20, 450, 880, 940))]
+    regs_masked_out = reattribute_gutter_footnotes(g_st, regs_masked, 255)
+    assert regs_masked_out[0].box[3] >= 480, "Stepped panel U was truncated below original uy1!"
+    assert regs_masked_out[0].mask is None or regs_masked_out[0].mask.shape == (
+        regs_masked_out[0].box[3] - regs_masked_out[0].box[1],
+        regs_masked_out[0].box[2] - regs_masked_out[0].box[0],
+    )
+
+    # 4b2) Protruding-bubble U over L (normal 5px gutter + open-sided narration banner) MUST NOT skip L's real
+    # top border or steal L's interior narration text; plus E2E detect_panel_regions on open-sided narration L!
+    g_pb = np.full((1400, 900), 255, dtype=np.uint8)
+    g_pb[20:460, 20:880] = 210
+    g_pb[456:460, 20:880] = 15  # U's real bottom border (5px above L!)
+    g_pb[456:490, 740:840] = 15  # protruding speech bubble outline on right
+    g_pb[460:486, 744:836] = 255
+    g_pb[465:469, 24:735] = 15  # L's real top border broken around U's bubble
+    g_pb[494:498, 20:880] = 15  # bottom divider of L's interior top narration box
+    for x in range(100, 620, 14):
+        g_pb[474:488, x : x + 8] = 15  # L's interior narration text!
+    g_pb[498:1360, 20:880] = 205
+    u_pb_mask = np.full((470, 860), 255, dtype=np.uint8)
+    u_pb_mask[445:470, :715] = 0
+    regs_pb = [PanelRegion(box=(20, 20, 880, 490), mask=u_pb_mask), PanelRegion(box=(20, 465, 880, 1360))]
+    regs_pb_out = reattribute_gutter_footnotes(g_pb, regs_pb, 255)
+    l_out = regs_pb_out[1]
+    assert l_out.box[1] == 465, f"L's top narration box was stripped: {l_out.box}"
+    if l_out.mask is not None:
+        narr_slice = l_out.mask[474 - 465 : 488 - 465, 100 - 20 : 620 - 20]
+        assert bool((narr_slice == 255).all()), "L's interior top narration text was erased!"
+
+    # E2E detect_panel_regions on open-sided lower panel with top narration banner (8px gutter)
+    from komapress.panels import detect_panel_regions
+
+    g_narr = np.full((1400, 900), 255, dtype=np.uint8)
+    g_narr[40:500, 40:860] = 210
+    g_narr[40:44, 40:860] = 15
+    g_narr[496:500, 40:860] = 15
+    g_narr[40:500, 40:44] = 15
+    g_narr[40:500, 856:860] = 15
+    g_narr[508:512, 40:860] = 15  # open-sided L top border
+    g_narr[538:542, 40:860] = 15  # interior narration divider
+    for x in range(120, 740, 14):
+        g_narr[518:532, x : x + 8] = 15
+    g_narr[542:1360, 40:860] = 205
+    g_narr[1356:1360, 40:860] = 15
+    e2e_regs, _ = detect_panel_regions(Image.fromarray(g_narr, mode="L"), rtl=True)
+    l_e2e = [r for r in e2e_regs if r.box[3] > 1000][0]
+    assert l_e2e.box[1] <= 512, f"E2E detect_panel_regions stole L's top narration banner: {l_e2e.box}"
+
+    # Stepped mid-border: ly0 clips inside U's 4px bottom border -> footnote below still transfers cleanly!
+    g_mid = g_st.copy()
+    regs_mid = [PanelRegion(box=(20, 20, 520, 465)), PanelRegion(box=(20, 443, 880, 940))]
+    regs_mid_out = reattribute_gutter_footnotes(g_mid, regs_mid, 255)
+    ov_mid = measure_overlap_and_conservation(g_mid, regs_mid_out, 255)
+    assert ov_mid["duplicate_ink_px"] == 0, f"Mid-border stepped footnote duplicated: {ov_mid}"
+
+    # 4c) Vertical-cut speech-bubble veto MUST be 100% mirror-symmetric under horizontal flip (asymmetric swa/swb)
+    g_sym = np.full((300, 300), 255, dtype=np.uint8)
+    g_sym[40:44, 90:210] = 15
+    g_sym[180:184, 90:210] = 15
+    g_sym[60:170, 120:144] = 15  # dense ink block on left flank -> lower white fraction on left
+    g_sym[70:110, 160:166] = 15  # light ink stroke on right flank -> higher white fraction on right
+    v_orig = cut_slices_speech_bubble(g_sym, 1, 146, 154, 0, 300)
+    v_flip = cut_slices_speech_bubble(np.ascontiguousarray(g_sym[:, ::-1]), 1, 146, 154, 0, 300)
+    assert v_orig == v_flip, f"Vertical speech-bubble veto broke horizontal mirror symmetry: {v_orig} != {v_flip}"
+
+    # 5) Iterative closest-first orphan absorption -> chained floating diagram boxes absorb with 0 drops!
+    im_or = Image.new("L", (1000, 1500), 255)
+    dor = ImageDraw.Draw(im_or)
+    dor.rectangle([60, 120, 320, 460], fill=190, outline=10, width=4)  # main left panel
+    dor.rectangle([350, 240, 465, 430], fill=170, outline=10, width=3)  # orphan 1 (near left panel)
+    dor.rectangle([490, 290, 595, 380], fill=150, outline=10, width=3)  # orphan 2 (chained off orphan 1!)
+    dor.rectangle([650, 120, 940, 460], fill=190, outline=10, width=4)  # right panel
+    dor.rectangle([60, 520, 940, 1440], fill=195, outline=10, width=4)  # bottom panel
+    or_boxes, or_bg = detect_panels(im_or, rtl=True)
+    drop_or = measure_detached_dropped_ink(np.asarray(im_or, dtype=np.uint8), or_boxes, or_bg)
+    assert drop_or["detached_px"] == 0, f"Chained floating diagram orphan dropped: {drop_or}"

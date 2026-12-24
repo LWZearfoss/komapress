@@ -477,60 +477,48 @@ def measure_rendered_screen_quality(
     bg_val: int,
     *,
     footer_rows: int = 16,
+    insets: tuple[int, int, int, int] = (0, 0, 0, 0),
 ) -> dict[str, float | int | bool]:
-    """Audit the ACTUAL decoded 1-bit/2-bit XTC pixels for stroke survival, dither health, centering & footer."""
+    """Audit the decoded 1-bit/2-bit XTC pixels for stroke survival, dither health, centering & footer."""
     h, w = rendered_gray.shape
+    it, ir, ib, il = (max(0, int(v)) for v in insets)
     canvas_std = float(canvas_gray.std())
     rend_fg = (rendered_gray < 128) if bg_val == 255 else (rendered_gray >= 128)
     rend_fg_frac = float(rend_fg.mean())
-
-    # 1. Text/micro-stroke survival in bright bubble pockets (high-contrast dark strokes on white)
     local_mean = _box_mean_2d(canvas_gray, radius=5)
-    # Candidate crisp dark stroke pixels sitting inside bright surroundings (speech bubbles / captions)
     stroke_seeds = (canvas_gray < 105) & (local_mean >= 185.0)
     n_seeds = int(stroke_seeds.sum())
-    if n_seeds >= 20:
-        # Allow 1px subpixel shift tolerance via 3x3 min-pool on decoded output
-        survived = (_min_pool_3x3(rendered_gray) < 128) & stroke_seeds
-        stroke_survival = float(survived.sum()) / float(n_seeds)
-    else:
-        stroke_survival = 1.0
-
-    # 2. Crushed / washed-out / near-empty detection on decoded output
+    stroke_survival = (
+        float(((_min_pool_3x3(rendered_gray) < 128) & stroke_seeds).sum()) / float(n_seeds) if n_seeds >= 20 else 1.0
+    )
     is_washed_out = (canvas_std >= 22.0) and (rend_fg_frac < 0.008)
     is_crushed = (canvas_std >= 22.0) and (rend_fg_frac > 0.96)
     is_near_empty = rend_fg_frac < 0.004
 
-    # 3. Rendered centering asymmetry (excluding bottom footer band and 1-2px outer scan hairlines)
-    body_h = max(1, h - footer_rows)
-    body_fg = rend_fg[:body_h, :]
-    off_x = 0.0
-    off_y = 0.0
+    vis_w = max(1, w - il - ir)
+    y_bot = max(it + 1, h - ib)
+    body_h = max(1, y_bot - it - footer_rows)
+    body_fg = rend_fg[it : it + body_h, il : w - ir]
+    off_x = off_y = 0.0
     if body_fg.any():
         col_has = body_fg.sum(axis=0) >= max(2, int(round(0.005 * body_h)))
-        row_has = body_fg.sum(axis=1) >= max(2, int(round(0.005 * w)))
+        row_has = body_fg.sum(axis=1) >= max(2, int(round(0.005 * vis_w)))
         xs = np.flatnonzero(col_has) if col_has.any() else np.where(body_fg)[1]
         ys = np.flatnonzero(row_has) if row_has.any() else np.where(body_fg)[0]
-        lm = int(xs[0])
-        rm = w - 1 - int(xs[-1])
-        tm = int(ys[0])
-        bm = body_h - 1 - int(ys[-1])
-        off_x = abs(lm - rm) / float(max(1, w))
-        off_y = abs(tm - bm) / float(max(1, body_h))
+        off_x = abs(int(xs[0]) - (vis_w - 1 - int(xs[-1]))) / float(vis_w)
+        off_y = abs(int(ys[0]) - (body_h - 1 - int(ys[-1]))) / float(body_h)
 
-    # 4. Stamped footer collision (both raw artwork overlap and text-stroke collision) & contrast legibility
-    footer_collision_px = 0
-    footer_text_collision_px = 0
+    footer_collision_px = footer_text_collision_px = 0
     footer_legible = True
-    if stamped_gray is not None and h > footer_rows:
-        pre_strip = rendered_gray[-footer_rows:, :]
-        post_strip = stamped_gray[-footer_rows:, :]
+    f_y0 = max(it, y_bot - footer_rows)
+    if stamped_gray is not None and y_bot > f_y0:
+        pre_strip = rendered_gray[f_y0:y_bot, :]
+        post_strip = stamped_gray[f_y0:y_bot, :]
         changed = pre_strip != post_strip
         pre_fg = (pre_strip < 128) if bg_val == 255 else (pre_strip >= 128)
         footer_collision_px = int((changed & pre_fg).sum())
-        footer_text_collision_px = int((changed & stroke_seeds[-footer_rows:, :]).sum())
+        footer_text_collision_px = int((changed & stroke_seeds[f_y0:y_bot, :]).sum())
         if changed.any():
-            # Verify the footer strip maintains both dark and bright pixels for visibility
             footer_legible = bool((post_strip < 64).any() and (post_strip > 192).any())
 
     return {

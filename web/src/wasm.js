@@ -9,7 +9,7 @@ const _gammaCache = new Map();
 
 export async function initWasm(wasmUrl) {
   if (_wasmExports) return _wasmExports;
-  const url = wasmUrl || new URL("../wasm/eink_fast.wasm?v=2.1.0", import.meta.url);
+  const url = wasmUrl || new URL("../wasm/eink_fast.wasm?v=2.2.0", import.meta.url);
   let instance;
   if (typeof WebAssembly.instantiateStreaming === "function") {
     try {

@@ -206,6 +206,8 @@ def stamp_progress_bar_on_page(
     landscape_rotation: LandscapeRotation | None = None,
     show_progress_bar: bool = True,
     show_page_numbers: bool = False,
+    insets: tuple[int, int, int, int] = (0, 0, 0, 0),
+    corner_pad: int = 0,
 ) -> bytes:
     """Stamp a sleek reading progress bar and/or crisp 5×7 synthetic page number (`N/Total`)
     directly onto an encoded XTG (1-bit) or XTH (2-bit) page blob.
@@ -214,6 +216,8 @@ def stamp_progress_bar_on_page(
     - `chapter_starts`: 0-based page indices where chapters begin (drawn as contrasting 1px ticks).
     - `landscape_rotation`: `None` for upright portrait pages, or `"cw"`/`"ccw"` for rotated
       `landscape_halves` pages so the overlay lands along the reader's visual bottom edge.
+    - `insets`: native portrait bezel insets `(top, right, bottom, left)` rotated automatically.
+    - `corner_pad`: extra horizontal corner clearance keeping the footer inside rounded glass corners.
     """
     if not show_progress_bar and not show_page_numbers:
         return page_blob
@@ -242,42 +246,57 @@ def stamp_progress_bar_on_page(
         raise ValueError(f"Page payload size mismatch: declared={dsz}, expected={expected}")
 
     lw, lh = (h, w) if landscape_rotation is not None else (w, h)
+    it, ir, ib, il = (max(0, int(v)) for v in insets)
+    if landscape_rotation == "cw":
+        l_it, l_ir, l_ib, l_il = ir, ib, il, it
+    elif landscape_rotation == "ccw":
+        l_it, l_ir, l_ib, l_il = il, it, ir, ib
+    else:
+        l_it, l_ir, l_ib, l_il = it, ir, ib, il
+    cp = max(0, int(corner_pad))
+    x_left = max(l_il, cp)
+    x_right = lw - max(l_ir, cp)
+    avail_lw = x_right - x_left
+    y_bot = lh - l_ib
+    avail_lh = y_bot - l_it
+    if avail_lw < 16 or avail_lh < 8:
+        return page_blob
 
     # Case 1: Progress bar ONLY (bit-exact fast path)
     if show_progress_bar and not show_page_numbers:
         total_h = bar_height + 1
-        if lw < 16 or lh < total_h + 4:
+        if avail_lw < 16 or avail_lh < total_h + 4:
             return page_blob
-        strip = _build_visual_bar_strip(lw, page_index, total_pages, chapter_starts, bar_height, bit_depth)
-        return _patch_visual_rect_on_blob(page_blob, bit_depth, w, h, strip, lh - total_h, 0, landscape_rotation)
+        strip = _build_visual_bar_strip(avail_lw, page_index, total_pages, chapter_starts, bar_height, bit_depth)
+        return _patch_visual_rect_on_blob(page_blob, bit_depth, w, h, strip, y_bot - total_h, x_left, landscape_rotation)
 
     chip = render_page_number_chip(page_index, total_pages)
     ch_h, ch_w = chip.shape
 
     # Case 2: Synthetic page numbers ONLY (compact bottom-right badge, zero full-width footprint!)
     if show_page_numbers and not show_progress_bar:
-        if lw < ch_w + 4 or lh < ch_h + 4:
+        if avail_lw < ch_w + 4 or avail_lh < ch_h + 4:
             return page_blob
         return _patch_visual_rect_on_blob(
-            page_blob, bit_depth, w, h, chip, lh - ch_h, lw - ch_w, landscape_rotation
+            page_blob, bit_depth, w, h, chip, y_bot - ch_h, x_right - ch_w, landscape_rotation
         )
 
     # Case 3: Progress bar + synthetic page number combined on the bottom edge (zero overlap!)
     bar_total_h = bar_height + 1
-    if lw < ch_w + 20 or lh < max(bar_total_h, ch_h) + 4:
-        if lw >= 16 and lh >= bar_total_h + 4:
-            strip = _build_visual_bar_strip(lw, page_index, total_pages, chapter_starts, bar_height, bit_depth)
+    if avail_lw < ch_w + 20 or avail_lh < max(bar_total_h, ch_h) + 4:
+        if avail_lw >= 16 and avail_lh >= bar_total_h + 4:
+            strip = _build_visual_bar_strip(avail_lw, page_index, total_pages, chapter_starts, bar_height, bit_depth)
             return _patch_visual_rect_on_blob(
-                page_blob, bit_depth, w, h, strip, lh - bar_total_h, 0, landscape_rotation
+                page_blob, bit_depth, w, h, strip, y_bot - bar_total_h, x_left, landscape_rotation
             )
         return page_blob
 
-    bar_w = lw - ch_w
+    bar_w = avail_lw - ch_w
     bar_strip = _build_visual_bar_strip(bar_w, page_index, total_pages, chapter_starts, bar_height, bit_depth)
-    # Stamp progress bar on bottom-left [0..bar_w) and crisp page-number badge on bottom-right [lw-ch_w..lw)
+    # Stamp progress bar on bottom-left [x_left..x_left+bar_w) and page-number badge on bottom-right [x_right-ch_w..x_right)
     out_blob = _patch_visual_rect_on_blob(
-        page_blob, bit_depth, w, h, bar_strip, lh - bar_total_h, 0, landscape_rotation
+        page_blob, bit_depth, w, h, bar_strip, y_bot - bar_total_h, x_left, landscape_rotation
     )
     return _patch_visual_rect_on_blob(
-        out_blob, bit_depth, w, h, chip, lh - ch_h, lw - ch_w, landscape_rotation
+        out_blob, bit_depth, w, h, chip, y_bot - ch_h, x_right - ch_w, landscape_rotation
     )
