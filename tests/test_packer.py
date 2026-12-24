@@ -165,3 +165,47 @@ def test_landscape_halves_slicer_normal_and_ultra_tall_webtoon():
     wt = make_continuous_webtoon()
     wt_slices = smart_split_landscape_halves(wt)
     assert len(wt_slices) >= 8
+
+
+def test_compose_screen_oversized_multipanel_and_non_uint8_safe():
+    """Oversized multi-panel stacks and non-uint8 ndarrays must never crash or leak outside bezel safe bounds."""
+    import numpy as np
+
+    gray_im = Image.new("L", (100, 100), 60)
+    # 3 oversized panels whose combined scaled height (324px) exceeds target_h (120px)
+    out = compose_screen(
+        gray_im,
+        [[0, 0, 100, 100]] * 3,
+        [1.0, 1.0, 1.0],
+        "vstack",
+        target_w=100,
+        target_h=120,
+        gap=12,
+        insets=(10, 6, 10, 6),
+    )
+    assert out.size == (100, 120)
+    arr = np.asarray(out)
+    assert (arr[:10, :] == 255).all() and (arr[-10:, :] == 255).all()
+    assert (arr[:, :6] == 255).all() and (arr[:, -6:] == 255).all()
+
+    # Oversized hstack pair
+    out_h = compose_screen(
+        gray_im,
+        [[0, 0, 100, 100], [0, 0, 100, 100]],
+        [1.0, 1.0],
+        "hstack",
+        target_w=110,
+        target_h=100,
+        gap=12,
+        insets=(4, 8, 4, 8),
+    )
+    assert out_h.size == (110, 100)
+    arr_h = np.asarray(out_h)
+    assert (arr_h[:, :8] == 255).all() and (arr_h[:, -8:] == 255).all()
+
+    # Non-uint8 ndarray passed to compose_screen_u8 / compose_screen must coerce cleanly
+    from komapress.packer import compose_screen_u8
+
+    arr_i32 = np.full((100, 100), 120, dtype=np.int32)
+    c_u8 = compose_screen_u8(arr_i32, [[0, 0, 100, 100]], [0.5], "solo", target_w=80, target_h=80)
+    assert c_u8.dtype == np.uint8 and c_u8.shape == (80, 80)

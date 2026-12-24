@@ -882,13 +882,13 @@ def _try_gray_gutter(
 
 
 def detect_panels(
-    gray: Image.Image,
+    gray: Image.Image | np.ndarray,
     rtl: bool = True,
     target_w: int = DEFAULT_WIDTH,
     target_h: int = DEFAULT_HEIGHT,
 ) -> tuple[list[list[int]], int]:
     """Detect ordered manga/comic panels; returns `(boxes, canvas_bg_gray)`."""
-    g = np.asarray(gray, dtype=np.uint8)
+    g = gray if (isinstance(gray, np.ndarray) and gray.dtype == np.uint8) else np.asarray(gray, dtype=np.uint8)
     H, W = g.shape
     if W < 64 or H < 64:
         return [[0, 0, W, H]], infer_canvas_bg(g)
@@ -902,23 +902,27 @@ def detect_panels(
     dark_u8 = np.ascontiguousarray(g < DARK_BORDER_THR, dtype=np.uint8)
     base_scale = min(target_w / float(W), target_h / float(H))
 
-    # Precompute inner content bounds & perimeter rings for dark/gray flashback detection
-    inner = _trim_box_u8(np.ascontiguousarray(g < 230, dtype=np.uint8), [0, 0, W, H])
-    perim: np.ndarray | None = None
-    outer_ring: np.ndarray | None = None
-    sub_inner: np.ndarray | None = None
-    if inner is not None:
-        ix0, iy0, ix1, iy1 = inner
-        sub_inner = g[iy0:iy1, ix0:ix1]
-        t_p = max(3, int(round(min(ix1 - ix0, iy1 - iy0) * 0.018)))
-        outer_t = max(2, int(round(2 * max(0.45, max(H, W) / REF_PAGE_DIM))))
-        perim = sample_border_ring(sub_inner, inset=0, thickness=t_p)
-        outer_ring = sample_border_ring(sub_inner, inset=0, thickness=outer_t)
+    # Lazily compute inner bounds & perimeter rings ONLY when dark/gray gutter fallback is needed
+    inner_cache: list[tuple[list[int] | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]] = []
+
+    def _get_inner_rings() -> tuple[list[int] | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        if not inner_cache:
+            inn = _trim_box_u8(np.ascontiguousarray(g < 230, dtype=np.uint8), [0, 0, W, H])
+            if inn is None:
+                inner_cache.append((None, None, None, None))
+            else:
+                ix0, iy0, ix1, iy1 = inn
+                sub_in = g[iy0:iy1, ix0:ix1]
+                t_p = max(3, int(round(min(ix1 - ix0, iy1 - iy0) * 0.018)))
+                outer_t = max(2, int(round(2 * max(0.45, max(H, W) / REF_PAGE_DIM))))
+                inner_cache.append((inn, sample_border_ring(sub_in, 0, t_p), sample_border_ring(sub_in, 0, outer_t), sub_in))
+        return inner_cache[0]
 
     is_dark_canvas = infer_canvas_bg(g) == 0
 
     # --- 1) DARK-CANVAS BLACK-GUTTER PRIORITY (with seamless fallback to WHITE-GUTTER!) ---
     if is_dark_canvas:
+        inner, perim, outer_ring, sub_inner = _get_inner_rings()
         dark_first = _try_black_gutter(
             g, dark_u8, inner, perim, outer_ring, sub_inner,
             is_dark_canvas=True, rtl=rtl, gh=gh, gv=gv, min_piece=min_piece, stop_w=stop_w, stop_h=stop_h, tol=tol,
@@ -946,6 +950,7 @@ def detect_panels(
         return white_res
 
     # --- 3) BLACK-GUTTER (non-dark outer border) & GRAY-GUTTER FLASHBACK PAGES ---
+    inner, perim, outer_ring, sub_inner = _get_inner_rings()
     if white_res is None and not is_dark_canvas:
         dark_res = _try_black_gutter(
             g, dark_u8, inner, perim, outer_ring, sub_inner,
@@ -978,7 +983,7 @@ def detect_panels(
 
 
 def detect_panel_regions(
-    gray: Image.Image,
+    gray: Image.Image | np.ndarray,
     rtl: bool = True,
     target_w: int = DEFAULT_WIDTH,
     target_h: int = DEFAULT_HEIGHT,
@@ -987,8 +992,8 @@ def detect_panel_regions(
     split_wide_panels: bool = False,
 ) -> tuple[list[PanelRegion], int]:
     """Detect ordered manga/comic panels with optional diagonal polygon masks & wide-panel sub-splits."""
-    boxes, bg_val = detect_panels(gray, rtl=rtl, target_w=target_w, target_h=target_h)
-    g = np.asarray(gray, dtype=np.uint8)
+    g = gray if (isinstance(gray, np.ndarray) and gray.dtype == np.uint8) else np.asarray(gray, dtype=np.uint8)
+    boxes, bg_val = detect_panels(g, rtl=rtl, target_w=target_w, target_h=target_h)
     H, W = g.shape
     page_area = W * H
 

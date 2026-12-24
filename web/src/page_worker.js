@@ -1,0 +1,61 @@
+/** Lightweight Web Worker pool helper running C11 WASM Smart-Panel + dithering per page in parallel. */
+
+import { processSourceImageToCanvases } from "./packer.js";
+import { initWasm, renderCanvasToPageWasm } from "./wasm.js";
+
+let _readyPromise = null;
+
+function ensureReady() {
+  if (!_readyPromise) _readyPromise = initWasm();
+  return _readyPromise;
+}
+
+self.onmessage = async (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.type !== "render_page") return;
+  try {
+    await ensureReady();
+    const { jobId, flatIdx, chapterIdx, name, gray, w, h, config } = msg;
+    const { screens, debugPages, blanksPruned } = processSourceImageToCanvases(gray, w, h, config);
+    const blobs = [];
+    let wasmMs = 0;
+    const transfers = [];
+    for (const scr of screens) {
+      const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
+      wasmMs += elapsedMs;
+      blobs.push(blob);
+      transfers.push(blob.buffer, scr.gray.buffer);
+      if (scr.visualGray && scr.visualGray.buffer !== scr.gray.buffer) {
+        transfers.push(scr.visualGray.buffer);
+      }
+    }
+    for (const dp of debugPages) {
+      if (dp.gray && dp.gray.buffer !== gray.buffer) {
+        transfers.push(dp.gray.buffer);
+      }
+    }
+    const uniqueTransfers = Array.from(new Set(transfers));
+    self.postMessage(
+      {
+        type: "page_done",
+        jobId,
+        flatIdx,
+        chapterIdx,
+        name,
+        blanksPruned: blanksPruned || 0,
+        screens,
+        blobs,
+        debugPages,
+        wasmMs,
+      },
+      uniqueTransfers
+    );
+  } catch (err) {
+    self.postMessage({
+      type: "page_error",
+      jobId: msg.jobId,
+      flatIdx: msg.flatIdx,
+      message: err?.message || String(err),
+    });
+  }
+};

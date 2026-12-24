@@ -5,31 +5,39 @@ export const XTG_MAGIC = [0x58, 0x54, 0x47, 0x00]; // "XTG\0"
 export const XTH_MAGIC = [0x58, 0x54, 0x48, 0x00]; // "XTH\0"
 
 let _wasmExports = null;
+let _initPromise = null;
 const _gammaCache = new Map();
 
 export async function initWasm(wasmUrl) {
   if (_wasmExports) return _wasmExports;
-  const url = wasmUrl || new URL("../wasm/eink_fast.wasm?v=2.2.0", import.meta.url);
-  let instance;
-  if (typeof WebAssembly.instantiateStreaming === "function") {
-    try {
-      const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
-      ({ instance } = await WebAssembly.instantiateStreaming(resp));
-    } catch {
+  if (_initPromise) return _initPromise;
+  const url = wasmUrl || new URL("../wasm/eink_fast.wasm?v=2.3.0", import.meta.url);
+  _initPromise = (async () => {
+    let instance;
+    if (typeof WebAssembly.instantiateStreaming === "function") {
+      try {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
+        ({ instance } = await WebAssembly.instantiateStreaming(resp));
+      } catch {
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
+        const bytes = await resp.arrayBuffer();
+        ({ instance } = await WebAssembly.instantiate(bytes));
+      }
+    } else {
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
       const bytes = await resp.arrayBuffer();
       ({ instance } = await WebAssembly.instantiate(bytes));
     }
-  } else {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ${url}`);
-    const bytes = await resp.arrayBuffer();
-    ({ instance } = await WebAssembly.instantiate(bytes));
-  }
-  _wasmExports = instance.exports;
-  return _wasmExports;
+    _wasmExports = instance.exports;
+    return _wasmExports;
+  })().catch((err) => {
+    _initPromise = null;
+    throw err;
+  });
+  return _initPromise;
 }
 
 export function isWasmReady() {
@@ -45,14 +53,6 @@ export function gammaLut(gamma) {
   }
   _gammaCache.set(key, lut);
   return lut;
-}
-
-function applyGamma(raw, gamma) {
-  if (Math.abs(gamma - 1.0) < 1e-4) return raw;
-  const lut = gammaLut(gamma);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = lut[raw[i]];
-  return out;
 }
 
 function writePageHeader(buf, magic, w, h, dataSize) {
@@ -71,6 +71,7 @@ function writePageHeader(buf, magic, w, h, dataSize) {
 
 /**
  * Dither a grayscale WxH canvas into an XTG (1-bit) or XTH (2-bit) page blob using C11 WASM.
+ * Uses fused gamma-LUT C11 kernels (zero JS gamma allocation/copy for 1-bit modes).
  * Returns { blob: Uint8Array, elapsedMs: number }.
  */
 export function renderCanvasToPageWasm(rawGray, w, h, config) {
@@ -80,51 +81,53 @@ export function renderCanvasToPageWasm(rawGray, w, h, config) {
   const mode = config.ditherMode || "hybrid_ostro";
   const strength = Math.fround(config.ditherStrength ?? 0.94);
   const thr = Math.fround(config.ditherThreshold ?? 128.0);
-  const gam = applyGamma(rawGray, config.gamma ?? 1.06);
+  const gamma = config.gamma ?? 1.06;
+  const lut = gammaLut(gamma);
 
   const dataSize = bitDepth === 2 ? w * ((h + 7) >> 3) * 2 : ((w + 7) >> 3) * h;
   const blob = new Uint8Array(XTG_HEADER_SIZE + dataSize);
   writePageHeader(blob, bitDepth === 2 ? XTH_MAGIC : XTG_MAGIC, w, h, dataSize);
 
-  const pGam = ex.wasm_alloc(gam.length);
+  const pRaw = ex.wasm_alloc(rawGray.length);
+  const pLut = ex.wasm_alloc(256);
   const pOut = ex.wasm_alloc(dataSize);
-  const needsRaw = bitDepth === 1 && (mode === "hybrid" || mode === "hybrid_ostro");
-  const pRaw = needsRaw ? ex.wasm_alloc(rawGray.length) : 0;
 
-  if (!pGam || !pOut || (needsRaw && !pRaw)) {
+  if (!pRaw || !pLut || !pOut) {
     if (pRaw) ex.wasm_free(pRaw);
-    if (pGam) ex.wasm_free(pGam);
+    if (pLut) ex.wasm_free(pLut);
     if (pOut) ex.wasm_free(pOut);
     throw new Error("WASM out of memory");
   }
 
   const t0 = performance.now();
   try {
-    new Uint8Array(ex.memory.buffer, pGam, gam.length).set(gam);
-    if (needsRaw) {
-      new Uint8Array(ex.memory.buffer, pRaw, rawGray.length).set(rawGray);
-    }
+    new Uint8Array(ex.memory.buffer, pRaw, rawGray.length).set(rawGray);
+    new Uint8Array(ex.memory.buffer, pLut, 256).set(lut);
 
     let rc;
     if (bitDepth === 2) {
-      rc = ex.floyd_serp_to_xth(pGam, pOut, w, h, strength);
+      if (Math.abs(gamma - 1.0) >= 1e-4) {
+        rc = ex.lut_apply_u8(pRaw, pLut, pRaw, rawGray.length);
+        if (rc !== 0) throw new Error(`lut_apply_u8 failed (rc=${rc})`);
+      }
+      rc = ex.floyd_serp_to_xth(pRaw, pOut, w, h, strength);
     } else if (mode === "hybrid_ostro") {
-      rc = ex.hybrid_ostromoukhov_bubble_clean_to_xtg(pRaw, pGam, pOut, w, h, strength, thr);
+      rc = ex.hybrid_ostro_lut_to_xtg(pRaw, pLut, pOut, w, h, strength, thr);
     } else if (mode === "hybrid") {
-      rc = ex.hybrid_bubble_clean_to_xtg(pRaw, pGam, pOut, w, h, strength, thr);
+      rc = ex.hybrid_floyd_lut_to_xtg(pRaw, pLut, pOut, w, h, strength, thr);
     } else if (mode === "ostromoukhov") {
-      rc = ex.ostromoukhov_serp_to_xtg(pGam, pOut, w, h, strength, thr);
+      rc = ex.ostromoukhov_lut_to_xtg(pRaw, pLut, pOut, w, h, strength, thr);
     } else if (mode === "atkinson") {
-      rc = ex.atkinson_serp_to_xtg(pGam, pOut, w, h, strength, thr);
+      rc = ex.atkinson_lut_to_xtg(pRaw, pLut, pOut, w, h, strength, thr);
     } else {
-      rc = ex.floyd_serp_to_xtg(pGam, pOut, w, h, strength, thr);
+      rc = ex.floyd_lut_to_xtg(pRaw, pLut, pOut, w, h, strength, thr);
     }
 
     if (rc !== 0) throw new Error(`C11 WASM kernel failed (rc=${rc}) for ${w}x${h} mode=${mode}`);
     blob.set(new Uint8Array(ex.memory.buffer, pOut, dataSize), XTG_HEADER_SIZE);
   } finally {
-    if (pRaw) ex.wasm_free(pRaw);
-    ex.wasm_free(pGam);
+    ex.wasm_free(pRaw);
+    ex.wasm_free(pLut);
     ex.wasm_free(pOut);
   }
 
@@ -280,6 +283,61 @@ export function floodFillExteriorU8Wasm(barrier, seeds, w, h) {
   } finally {
     ex.wasm_free(pBar);
     if (pSeeds) ex.wasm_free(pSeeds);
+    ex.wasm_free(pOut);
+  }
+}
+
+/**
+ * Freestanding C11-WASM separable Lanczos-3 (isLanczos=true) / Keys-Bicubic (isLanczos=false) u8 resizer.
+ * Eliminates browser OffscreenCanvas RGBA expansion & GPU readback stalls while matching Python quality 1:1.
+ */
+export function resizeU8Wasm(src, sw, sh, dw, dh, isLanczos = true) {
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  const ex = _wasmExports;
+  const srcLen = sw * sh;
+  const dstLen = dw * dh;
+  if (srcLen <= 0 || dstLen <= 0) return new Uint8Array(0);
+  const pSrc = ex.wasm_alloc(srcLen);
+  const pDst = ex.wasm_alloc(dstLen);
+  if (!pSrc || !pDst) {
+    if (pSrc) ex.wasm_free(pSrc);
+    if (pDst) ex.wasm_free(pDst);
+    throw new Error("WASM out of memory in resizeU8Wasm");
+  }
+  try {
+    new Uint8Array(ex.memory.buffer, pSrc, srcLen).set(src.subarray(0, srcLen));
+    const rc = ex.resize_u8_separable(pSrc, sw, sw, sh, pDst, dw, dw, dh, isLanczos ? 1 : 0);
+    if (rc !== 0) throw new Error(`resize_u8_separable failed (rc=${rc})`);
+    return new Uint8Array(new Uint8Array(ex.memory.buffer, pDst, dstLen));
+  } finally {
+    ex.wasm_free(pSrc);
+    ex.wasm_free(pDst);
+  }
+}
+
+/**
+ * Exact O(N log N) sweep-line union-find folio clustering in C11-WASM.
+ * `bboxes5` is an Int32Array of length `5 * n` sorted by `x0`. Returns Int32Array root indices.
+ */
+export function folioClusterBboxesWasm(bboxes5, maxFh) {
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  const ex = _wasmExports;
+  const n = Math.floor(bboxes5.length / 5);
+  if (n <= 0) return new Int32Array(0);
+  const pBoxes = ex.wasm_alloc(n * 20);
+  const pOut = ex.wasm_alloc(n * 4);
+  if (!pBoxes || !pOut) {
+    if (pBoxes) ex.wasm_free(pBoxes);
+    if (pOut) ex.wasm_free(pOut);
+    throw new Error("WASM out of memory in folioClusterBboxesWasm");
+  }
+  try {
+    new Int32Array(ex.memory.buffer, pBoxes, n * 5).set(bboxes5.subarray(0, n * 5));
+    const rc = ex.folio_cluster_bboxes(pBoxes, n, maxFh | 0, pOut);
+    if (rc !== 0) throw new Error(`folio_cluster_bboxes failed (rc=${rc})`);
+    return new Int32Array(new Int32Array(ex.memory.buffer, pOut, n));
+  } finally {
+    ex.wasm_free(pBoxes);
     ex.wasm_free(pOut);
   }
 }

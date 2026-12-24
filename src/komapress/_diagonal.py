@@ -8,6 +8,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from komapress._geom import REF_PAGE_DIM, WHITE_GUTTER_THR, PanelRegion, find_runs, line_is_continuous_border
+from komapress._native_vision import radon_coarse_u8, radon_downsample_u8, radon_sample_strip_u8
 from komapress._veto import cut_slices_speech_bubble
 from komapress.image_ops import _bubble_flank_half, _find_best_vertical_seam, _shift_seam_off_bubble
 
@@ -111,72 +112,37 @@ def find_best_diagonal_cut(
     if gut_ratio < 0.005:
         return None
 
-    pmask = _rasterize_local_poly(poly, x0, y0, bw, bh)
+    is_full_rect = (
+        len(poly) == 4
+        and abs(poly[0][0] - x0) <= 0.5 and abs(poly[0][1] - y0) <= 0.5
+        and abs(poly[1][0] - x1) <= 0.5 and abs(poly[1][1] - y0) <= 0.5
+        and abs(poly[2][0] - x1) <= 0.5 and abs(poly[2][1] - y1) <= 0.5
+        and abs(poly[3][0] - x0) <= 0.5 and abs(poly[3][1] - y1) <= 0.5
+    )
+    pmask = None if is_full_rect else _rasterize_local_poly(poly, x0, y0, bw, bh)
     ds = max(2, min(bw, bh) // 160)
     sw, sh = bw // ds, bh // ds
     if sw < 28 or sh < 28:
         return None
 
-    sub_ds = sub[: sh * ds, : sw * ds].reshape(sh, ds, sw, ds)
-    if is_white_bg:
-        gut_ds = (sub_ds >= 215).mean(axis=(1, 3)) >= 0.62
-    else:
-        gut_ds = (sub_ds <= 28).mean(axis=(1, 3)) >= 0.65
-    pm_ds = pmask[: sh * ds, : sw * ds].reshape(sh, ds, sw, ds).any(axis=(1, 3))
+    gut_ds = radon_downsample_u8(sub, ds, is_white_bg)
+    pm_ds = None if pmask is None else pmask[: sh * ds, : sw * ds].reshape(sh, ds, sw, ds).any(axis=(1, 3))
 
     best: tuple[float, list[tuple[float, float]], list[tuple[float, float]], int] | None = None
     coarse_degs = list(range(-45, -5, 3)) + list(range(6, 46, 3))
 
     for fam in (0, 1):
         gd = gut_ds if fam == 0 else gut_ds.T
-        md = pm_ds if fam == 0 else pm_ds.T
+        md = None if pm_ds is None else (pm_ds if fam == 0 else pm_ds.T)
         H_d, W_d = gd.shape
-        cx_d = W_d * 0.5
-        xs_d = np.arange(W_d, dtype=np.float32)
-        cols_d = np.arange(W_d, dtype=np.int32)
         y_lo = int(0.14 * H_d)
         y_hi = int(0.86 * H_d)
         if y_hi <= y_lo:
             continue
         min_span = int(0.62 * W_d)
         min_votes = int(0.84 * min_span)
-
-        # Sparse Radon Transform: only active (gutter & inside-polygon) pixels vote via 1D bincount
-        py_g, px_g = np.nonzero(gd & md)
-        if py_g.size < min_votes:
-            continue
-        pad_r = W_d + H_d + 4
-        n_bins = 2 * pad_r + H_d
-
-        cands: list[tuple[float, int, int]] = []
-        for deg in coarse_degs:
-            m = math.tan(math.radians(deg))
-            dy = np.round(m * (xs_d - cx_d)).astype(np.int32)
-            votes = np.bincount(py_g - dy[px_g] + pad_r, minlength=n_bins)
-            slice_v = votes[pad_r + y_lo : pad_r + y_hi + 1]
-            cand_offs = np.flatnonzero(slice_v >= min_votes)
-            if cand_offs.size == 0:
-                continue
-            cand_ycs = y_lo + cand_offs
-            ys = cand_ycs[:, None] + dy[None, :]
-            valid = (ys >= 0) & (ys < H_d)
-            ys_c = np.clip(ys, 0, H_d - 1)
-            span_cnt = (valid & md[ys_c, cols_d[None, :]]).sum(axis=1)
-            ok = span_cnt >= min_span
-            if not ok.any():
-                continue
-            frac = slice_v[cand_offs] / np.maximum(1, span_cnt)
-            good_mask = np.zeros(y_hi - y_lo + 1, dtype=bool)
-            good_mask[cand_offs[ok & (frac >= 0.85)]] = True
-            for rs, re in find_runs(good_mask, 1):
-                rw = re - rs
-                if rw > max(18, int(0.16 * H_d)):
-                    continue
-                yc_mid = y_lo + (rs + re - 1) // 2
-                c_pos = np.clip(np.searchsorted(cand_offs, np.arange(rs, re)), 0, len(frac) - 1)
-                f_peak = float(frac[c_pos].max())
-                cands.append((f_peak - 0.008 * max(0, rw - 6), deg, int(yc_mid)))
-
+        max_rw = max(18, int(0.16 * H_d))
+        cands = radon_coarse_u8(gd, md, coarse_degs, y_lo, y_hi, min_span, min_votes, max_rw)
         if not cands:
             continue
 
@@ -189,6 +155,8 @@ def find_best_diagonal_cut(
                 break
 
         img_f = sub if fam == 0 else sub.T
+        if pmask is None:
+            pmask = np.ones((bh, bw), dtype=bool)
         pm_f = pmask if fam == 0 else pmask.T
         Hf, Wf = img_f.shape
         cxf = Wf * 0.5
@@ -215,10 +183,7 @@ def find_best_diagonal_cut(
                 y_in = y_line[xs_in]
 
                 half_s = int(math.ceil(max(44.0, 3.0 * ds) * inv_cos))
-                offs = np.arange(-half_s, half_s + 1, dtype=np.int32)
-                yy_grid = np.clip(y_in[None, :] + offs[:, None], 0, Hf - 1)
-                strip = img_f[yy_grid, xs_in[None, :]]
-                row_gut = ((strip >= 212) if is_white_bg else (strip <= 26)).mean(axis=1)
+                strip, row_gut = radon_sample_strip_u8(img_f, xs_in, y_in, half_s, is_white_bg)
 
                 min_row_gut = 0.86 if is_white_bg else 0.90
                 runs = find_runs(row_gut >= min_row_gut, 4)

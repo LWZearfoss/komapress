@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 _LIB: ctypes.CDLL | None = None
 _TRIED_LOAD = False
+_LOAD_LOCK = threading.Lock()
 
 
 def _discover_library_paths() -> list[Path]:
@@ -25,21 +27,26 @@ def _load_native() -> ctypes.CDLL | None:
     global _LIB, _TRIED_LOAD
     if _TRIED_LOAD:
         return _LIB
-    _TRIED_LOAD = True
-    if os.environ.get("KOMAPRESS_DISABLE_NATIVE", "0") == "1":
-        _LIB = None
-        return None
+    with _LOAD_LOCK:
+        if _TRIED_LOAD:
+            return _LIB
+        if os.environ.get("KOMAPRESS_DISABLE_NATIVE", "0") == "1":
+            _LIB = None
+            _TRIED_LOAD = True
+            return None
 
-    for path in _discover_library_paths():
-        try:
-            lib = ctypes.CDLL(str(path))
-            _bind_signatures(lib)
-            _LIB = lib
-            return lib
-        except OSError:
-            continue
-    _LIB = None
-    return None
+        loaded: ctypes.CDLL | None = None
+        for path in _discover_library_paths():
+            try:
+                lib = ctypes.CDLL(str(path))
+                _bind_signatures(lib)
+                loaded = lib
+                break
+            except OSError:
+                continue
+        _LIB = loaded
+        _TRIED_LOAD = True
+        return _LIB
 
 
 def _bind_signatures(lib: ctypes.CDLL) -> None:
@@ -107,8 +114,9 @@ def get_native_lib() -> ctypes.CDLL | None:
 def _reset_native_cache() -> None:
     """Internal helper for tests switching KOMAPRESS_DISABLE_NATIVE at runtime."""
     global _LIB, _TRIED_LOAD
-    _LIB = None
-    _TRIED_LOAD = False
+    with _LOAD_LOCK:
+        _LIB = None
+        _TRIED_LOAD = False
 
 
 # ---------------------------------------------------------------------------
@@ -255,60 +263,62 @@ _OSTRO_COEFF: tuple[tuple[int, int, int, int], ...] = (
     (385, 112, 103, 600), (65, 18, 17, 100), (395, 104, 101, 600), (4, 1, 1, 6),
 )
 
-_OSTRO_W: np.ndarray = np.array(
-    [[np.float32(a) / np.float32(d), np.float32(b) / np.float32(d), np.float32(c) / np.float32(d)]
-     for a, b, c, d in _OSTRO_COEFF],
-    dtype=np.float32,
-)
+def _q16_trunc_div(prod: int) -> int:
+    q = abs(prod) >> 16
+    return -q if prod < 0 else q
 
 
 def _ostromoukhov_serp_to_xtg_py(gray: np.ndarray, strength: float, thr: float) -> np.ndarray:
     h, w = gray.shape
     rb = (w + 7) // 8
-    cur = np.zeros(w + 2, dtype=np.float32)
-    nxt = np.zeros(w + 2, dtype=np.float32)
+    cur = [0] * (w + 2)
+    nxt = [0] * (w + 2)
     bits = np.zeros((h, w), dtype=np.uint8)
-    s_f = np.float32(strength)
-    thr_f = np.float32(thr)
-    c255 = np.float32(255.0)
-    c0 = np.float32(0.0)
-    w0 = _OSTRO_W[:, 0]
-    w1 = _OSTRO_W[:, 1]
-    w2 = _OSTRO_W[:, 2]
+    s_q16 = float(np.float32(strength)) * 65536.0
+    w0 = [0] * 256
+    w1 = [0] * 256
+    w2 = [0] * 256
+    for i in range(256):
+        ti = i if i <= 127 else 255 - i
+        a, b, c, d = _OSTRO_COEFF[ti]
+        sc = s_q16 / float(d)
+        v0, v1, v2 = a * sc, b * sc, c * sc
+        w0[i] = int(v0 + 0.5) if v0 >= 0.0 else int(v0 - 0.5)
+        w1[i] = int(v1 + 0.5) if v1 >= 0.0 else int(v1 - 0.5)
+        w2[i] = int(v2 + 0.5) if v2 >= 0.0 else int(v2 - 0.5)
+    thr_d = float(np.float32(thr)) * 65536.0
+    thr_fp = int(thr_d + 0.5) if thr_d >= 0.0 else int(thr_d - 0.5)
+    c255_fp = 255 * 65536
 
     for y in range(h):
-        src_row = gray[y]
-        carry = c0
-        e_cur = c0
+        src_row = gray[y].tolist()
+        carry = 0
+        e_cur = 0
         if (y & 1) == 0:
             for x in range(w):
-                iv = int(src_row[x])
-                ti = iv if iv <= 127 else 255 - iv
-                old_p = np.float32(np.float32(iv) + cur[x + 1] + carry)
-                if old_p >= thr_f:
-                    new_p = c255
+                iv = src_row[x]
+                old_p = (iv << 16) + cur[x + 1] + carry
+                if old_p >= thr_fp:
+                    err = old_p - c255_fp
                     bits[y, x] = 1
                 else:
-                    new_p = c0
-                err = np.float32((old_p - new_p) * s_f)
-                carry = np.float32(err * w0[ti])
-                nxt[x] = np.float32(e_cur + np.float32(err * w1[ti]))
-                e_cur = np.float32(err * w2[ti])
+                    err = old_p
+                carry = _q16_trunc_div(err * w0[iv])
+                nxt[x] = e_cur + _q16_trunc_div(err * w1[iv])
+                e_cur = _q16_trunc_div(err * w2[iv])
             nxt[w] = e_cur
         else:
             for x in range(w - 1, -1, -1):
-                iv = int(src_row[x])
-                ti = iv if iv <= 127 else 255 - iv
-                old_p = np.float32(np.float32(iv) + cur[x + 1] + carry)
-                if old_p >= thr_f:
-                    new_p = c255
+                iv = src_row[x]
+                old_p = (iv << 16) + cur[x + 1] + carry
+                if old_p >= thr_fp:
+                    err = old_p - c255_fp
                     bits[y, x] = 1
                 else:
-                    new_p = c0
-                err = np.float32((old_p - new_p) * s_f)
-                carry = np.float32(err * w0[ti])
-                nxt[x + 2] = np.float32(e_cur + np.float32(err * w1[ti]))
-                e_cur = np.float32(err * w2[ti])
+                    err = old_p
+                carry = _q16_trunc_div(err * w0[iv])
+                nxt[x + 2] = e_cur + _q16_trunc_div(err * w1[iv])
+                e_cur = _q16_trunc_div(err * w2[iv])
             nxt[1] = e_cur
         cur, nxt = nxt, cur
 

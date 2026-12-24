@@ -3,16 +3,27 @@
 from __future__ import annotations
 
 import ctypes
+import io
 import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
 from komapress import _native as nat
+from komapress import _native_vision as nv
 from komapress.config import EncoderConfig
 from komapress.dither import gamma_lut, render_canvas_to_page
-from komapress.xtc import decode_xtg_page, decode_xth_page
+from komapress.xtc import (
+    decode_xtg_page,
+    decode_xth_page,
+    encode_chapter_canvases,
+    encode_chapter_source,
+)
 
 
 def _require_native_unless_disabled() -> None:
@@ -365,3 +376,260 @@ def test_cc_label_and_flood_fill_native_fallback_bit_exact(monkeypatch: pytest.M
     assert np.array_equal(b_c, b_py)
     assert np.array_equal(f0_c, f0_py)
     assert np.array_equal(fs_c, fs_py)
+
+
+def _bruteforce_folio_groups(boxes: np.ndarray) -> set[frozenset[int]]:
+    """Independent O(N^2) reference specification for bottom-margin folio glyph clustering."""
+    n = boxes.shape[0]
+    parent = list(range(n))
+
+    def _find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(n):
+        ax0, ay0, ax1, ay1, _ = (int(v) for v in boxes[i])
+        ah = ay1 - ay0
+        for j in range(i + 1, n):
+            bx0, by0, bx1, by1, _ = (int(v) for v in boxes[j])
+            bh = by1 - by0
+            mh = max(ah, bh)
+            v_ov = min(ay1, by1) - max(ay0, by0)
+            if v_ov < 0.4 * min(ah, bh) and abs(ay1 - by1) > max(3, int(round(0.25 * mh))):
+                continue
+            gap_x = max(0, max(ax0, bx0) - min(ax1, bx1))
+            if gap_x <= max(6, int(round(0.60 * mh))):
+                ri, rj = _find(i), _find(j)
+                if ri != rj:
+                    parent[rj] = ri
+
+    groups: dict[int, set[int]] = {}
+    for i in range(n):
+        groups.setdefault(_find(i), set()).add(i)
+    return {frozenset(g) for g in groups.values()}
+
+
+def _roots_to_groups(roots: np.ndarray) -> set[frozenset[int]]:
+    groups: dict[int, set[int]] = {}
+    for i, r in enumerate(roots.tolist()):
+        groups.setdefault(int(r), set()).add(i)
+    return {frozenset(g) for g in groups.values()}
+
+
+def test_folio_cluster_bboxes_matches_bruteforce_n2_randomized_fuzz(monkeypatch: pytest.MonkeyPatch):
+    """50-trial randomized fuzz proving O(N log N) C11 & Python sweep-line match brute-force O(N^2) exactly."""
+    rng = np.random.default_rng(20260230)
+    for trial in range(50):
+        n = int(rng.integers(5, 110))
+        max_fh = int(rng.integers(14, 36))
+        x0s = rng.integers(0, 600, size=n, dtype=np.int32)
+        ws = rng.integers(4, 24, size=n, dtype=np.int32)
+        y0s = rng.integers(900, 960, size=n, dtype=np.int32)
+        hs = rng.integers(5, max_fh + 1, size=n, dtype=np.int32)
+        areas = np.maximum(1, (ws * hs) // 2).astype(np.int32)
+        boxes = np.stack([x0s, y0s, x0s + ws, y0s + hs, areas], axis=1)
+        order = np.argsort(boxes[:, 0], kind="mergesort")
+        boxes = np.ascontiguousarray(boxes[order], dtype=np.int32)
+
+        ref = _bruteforce_folio_groups(boxes)
+        got_active = _roots_to_groups(nv.folio_cluster_bboxes(boxes, max_fh))
+        assert got_active == ref, f"folio_cluster_bboxes diverged from O(N^2) ref on trial {trial}"
+
+        if trial < 10 and nat.is_native_available():
+            monkeypatch.setenv("KOMAPRESS_DISABLE_NATIVE", "1")
+            nat._reset_native_cache()
+            try:
+                got_py = _roots_to_groups(nv.folio_cluster_bboxes(boxes, max_fh))
+            finally:
+                monkeypatch.delenv("KOMAPRESS_DISABLE_NATIVE", raising=False)
+                nat._reset_native_cache()
+            assert got_py == ref, f"Python sweep-line folio_cluster_bboxes diverged on trial {trial}"
+
+
+@pytest.mark.parametrize("w,h", [(17, 19), (33, 265), (97, 73)])
+def test_v230_vision_kernels_and_avx2_flush_native_vs_fallback_bit_exact(
+    w: int, h: int, monkeypatch: pytest.MonkeyPatch
+):
+    """All v2.3.0 C11/AVX2 vision & fused-LUT kernels (including 255-row AVX2 flush!) match fallback bit-for-bit."""
+    _require_native_unless_disabled()
+    rng = np.random.default_rng(w * 997 + h)
+    raw = rng.integers(0, 256, size=(h, w), dtype=np.uint8)
+    lut = gamma_lut(1.08)
+
+    # 1. Fused LUT dithers vs native & fallback
+    d_c = {m: nv.dither_lut_to_xtg(m, raw, lut, 0.94, 128.0) for m in ("floyd", "atkinson", "ostromoukhov", "hybrid", "hybrid_ostro")}
+    hist_c = nv.hist_u8_rect(raw, 2, 3, w - 1, h - 2)
+    lut_c = nv.lut_apply_u8(raw, lut)
+    ds_c = nv.radon_downsample_u8(raw, 2, True)
+    ds_b_c = nv.radon_downsample_u8(raw, 2, False)
+    cm = np.ascontiguousarray(raw < 180, dtype=np.uint8)
+    dm = np.ascontiguousarray(raw < 95, dtype=np.uint8)
+    bp_c = nat.box_project_u8(cm, dm, 0, 0, w, h)
+
+    # Diagonal strip sampler (both normal and transposed strided view!)
+    xs_in = np.arange(2, max(3, w - 2), dtype=np.int32)
+    y_in = np.full(xs_in.size, h // 2, dtype=np.int32)
+    strip_c, rg_c = nv.radon_sample_strip_u8(raw, xs_in, y_in, 3, True)
+    raw_t = raw.T
+    xs_t = np.arange(1, max(2, h - 1), dtype=np.int32)
+    y_t = np.full(xs_t.size, w // 2, dtype=np.int32)
+    strip_t_c, rg_t_c = nv.radon_sample_strip_u8(raw_t, xs_t, y_t, 2, False)
+
+    # Non-vacuous slanted-gutter Radon coarse parity (both pm_ds=None and masked pm_ds!=None!)
+    rw_d, rh_d = 48, 64
+    gut_slanted = np.zeros((rh_d, rw_d), dtype=np.uint8)
+    for x in range(rw_d):
+        yc_line = int(round(32 + 0.25 * (x - rw_d * 0.5)))
+        for dy in (-1, 0, 1):
+            yy = yc_line + dy
+            if 0 <= yy < rh_d:
+                gut_slanted[yy, x] = 1
+    pm_masked = np.zeros((rh_d, rw_d), dtype=np.uint8)
+    pm_masked[4 : rh_d - 4, 4 : rw_d - 4] = 1
+    degs = [-20, -14, 14, 20]
+    rad_c = nv.radon_coarse_u8(gut_slanted, None, degs, 8, rh_d - 8, 20, 16, 12)
+    rad_m_c = nv.radon_coarse_u8(gut_slanted, pm_masked, degs, 8, rh_d - 8, 20, 16, 12)
+    assert len(rad_c) >= 1, "Slanted-gutter radon_coarse_u8 (unmasked) produced 0 candidates!"
+    assert len(rad_m_c) >= 1, "Slanted-gutter radon_coarse_u8 (masked) produced 0 candidates!"
+
+    # Bounds guard on out-of-range xs_in in radon_sample_strip_u8
+    with pytest.raises(ValueError, match="out of bounds"):
+        nv.radon_sample_strip_u8(raw, np.array([-1, 0], dtype=np.int32), np.array([1, 1], dtype=np.int32), 1, True)
+    with pytest.raises(ValueError, match="out of bounds"):
+        nv.radon_sample_strip_u8(raw, np.array([0, w], dtype=np.int32), np.array([1, 1], dtype=np.int32), 1, True)
+
+    monkeypatch.setenv("KOMAPRESS_DISABLE_NATIVE", "1")
+    nat._reset_native_cache()
+    try:
+        d_py = {m: nv.dither_lut_to_xtg(m, raw, lut, 0.94, 128.0) for m in d_c}
+        hist_py = nv.hist_u8_rect(raw, 2, 3, w - 1, h - 2)
+        lut_py = nv.lut_apply_u8(raw, lut)
+        ds_py = nv.radon_downsample_u8(raw, 2, True)
+        ds_b_py = nv.radon_downsample_u8(raw, 2, False)
+        bp_py = nat.box_project_u8(cm, dm, 0, 0, w, h)
+        strip_py, rg_py = nv.radon_sample_strip_u8(raw, xs_in, y_in, 3, True)
+        strip_t_py, rg_t_py = nv.radon_sample_strip_u8(raw_t, xs_t, y_t, 2, False)
+        rad_py = nv.radon_coarse_u8(gut_slanted, None, degs, 8, rh_d - 8, 20, 16, 12)
+        rad_m_py = nv.radon_coarse_u8(gut_slanted, pm_masked, degs, 8, rh_d - 8, 20, 16, 12)
+    finally:
+        monkeypatch.delenv("KOMAPRESS_DISABLE_NATIVE", raising=False)
+        nat._reset_native_cache()
+
+    for m in d_c:
+        assert np.array_equal(d_c[m], d_py[m]), f"Fused LUT dither mismatch for mode={m} ({w}x{h})"
+    assert np.array_equal(hist_c, hist_py)
+    assert np.array_equal(lut_c, lut_py)
+    assert np.array_equal(ds_c, ds_py) and np.array_equal(ds_b_c, ds_b_py)
+    assert bp_c[0] == bp_py[0]
+    assert np.array_equal(bp_c[1], bp_py[1]) and np.array_equal(bp_c[2], bp_py[2])
+    assert bp_c[3] is not None and bp_py[3] is not None and np.array_equal(bp_c[3], bp_py[3])
+    assert bp_c[4] is not None and bp_py[4] is not None and np.array_equal(bp_c[4], bp_py[4])
+    assert np.array_equal(strip_c, strip_py) and np.allclose(rg_c, rg_py, atol=1e-5)
+    assert np.array_equal(strip_t_c, strip_t_py) and np.allclose(rg_t_c, rg_t_py, atol=1e-5)
+    assert len(rad_c) == len(rad_py) >= 1
+    for (sc1, d1, y1), (sc2, d2, y2) in zip(rad_c, rad_py, strict=True):
+        assert d1 == d2 and y1 == y2 and abs(sc1 - sc2) < 1e-4
+    assert len(rad_m_c) == len(rad_m_py) >= 1
+    for (sc1, d1, y1), (sc2, d2, y2) in zip(rad_m_c, rad_m_py, strict=True):
+        assert d1 == d2 and y1 == y2 and abs(sc1 - sc2) < 1e-4
+
+
+@pytest.mark.parametrize(
+    "sw,sh,dw,dh,is_lanczos",
+    [
+        (400, 600, 220, 330, True),
+        (553, 769, 277, 385, True),
+        (200, 300, 380, 570, False),
+        (127, 93, 211, 155, False),
+    ],
+)
+def test_resize_u8_separable_accuracy_vs_pillow(sw: int, sh: int, dw: int, dh: int, is_lanczos: bool):
+    """Freestanding AVX2 separable Lanczos-3 / Keys-Bicubic matches Pillow within <= 2 LSB with zero border corruption."""
+    _require_native_unless_disabled()
+    rng = np.random.default_rng(sw * 31 + dw)
+    src = rng.integers(0, 256, size=(sh, sw), dtype=np.uint8)
+    # Add sharp manga frame + speech bubble region
+    src[10 : sh - 10, 10 : sw - 10] = np.clip(
+        np.linspace(20, 240, sw - 20, dtype=np.float32)[None, :] + rng.integers(-12, 13, size=(sh - 20, sw - 20)),
+        0, 255,
+    ).astype(np.uint8)
+    src[20:40, 20 : sw - 20] = 10
+
+    canvas = np.full((dh + 16, dw + 14), 0xAB, dtype=np.uint8)
+    dst_view = canvas[7 : 7 + dh, 5 : 5 + dw]
+    assert nv.resize_u8_into(src, dst_view, is_lanczos=is_lanczos)
+
+    # Border sentinel around strided sub-canvas must stay 100% untouched
+    assert (canvas[:7, :] == 0xAB).all() and (canvas[7 + dh :, :] == 0xAB).all()
+    assert (canvas[:, :5] == 0xAB).all() and (canvas[:, 5 + dw :] == 0xAB).all()
+
+    filt = Image.Resampling.LANCZOS if is_lanczos else Image.Resampling.BICUBIC
+    ref = np.asarray(Image.fromarray(src, mode="L").resize((dw, dh), filt), dtype=np.uint8)
+    diff = np.abs(dst_view.astype(np.int16) - ref.astype(np.int16))
+    assert int(diff.max()) <= 2, f"resize_u8_separable max diff vs Pillow = {int(diff.max())}"
+    assert float(diff.mean()) <= 0.15, f"resize_u8_separable mean diff vs Pillow = {float(diff.mean()):.4f}"
+
+
+def test_page_parallel_workers_byte_exact_determinism(tmp_path: Path):
+    """Multi-threaded page-level chapter encoding (workers=4) is byte-identical to sequential (workers=1)."""
+    cbz_path = tmp_path / "chap_par.cbz"
+    with zipfile.ZipFile(cbz_path, "w") as zf:
+        for i in range(8):
+            w, h = (1200, 800) if i == 3 else (600, 900)
+            im = Image.new("L", (w, h), 255)
+            if i != 5:  # leave page 5 blank to test skip_blank_pages order parity
+                dr = ImageDraw.Draw(im)
+                dr.rectangle([30, 30, w // 2 - 15, h // 2 - 15], fill=170, outline=12, width=4)
+                dr.rectangle([w // 2 + 15, 30, w - 30, h // 2 - 15], fill=150, outline=12, width=4)
+                dr.rectangle([30, h // 2 + 15, w - 30, h - 30], fill=160, outline=12, width=4)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            zf.writestr(f"page_{i:02d}.png", buf.getvalue())
+
+    cfg = EncoderConfig(
+        width=552, height=768, bit_depth=1, dither_mode="hybrid_ostro",
+        skip_blank_pages=True, prune_page_numbers=True,
+    )
+    seq_blobs = encode_chapter_source(cbz_path, cfg, workers=1)
+    par_blobs = encode_chapter_source(cbz_path, cfg, workers=4)
+    assert len(seq_blobs) >= 8
+    assert seq_blobs == par_blobs, "encode_chapter_source(workers=4) differed from workers=1!"
+
+    seq_canv = encode_chapter_canvases(cbz_path, cfg, workers=1)
+    par_canv = encode_chapter_canvases(cbz_path, cfg, workers=4)
+    assert len(seq_canv) == len(par_canv)
+    for c1, c2 in zip(seq_canv, par_canv, strict=True):
+        assert np.array_equal(np.asarray(c1), np.asarray(c2))
+
+    # Cold-start fresh-subprocess multi-threaded determinism (catches _load_native/_get_vision_lib races!)
+    if nat.is_native_available():
+        import hashlib
+
+        expected_sha = hashlib.sha256(b"".join(seq_blobs)).hexdigest()
+        code = (
+            "import concurrent.futures, hashlib\n"
+            "from pathlib import Path\n"
+            "from komapress import _native_vision as nv\n"
+            "from komapress.config import EncoderConfig\n"
+            "from komapress.xtc import encode_chapter_source\n"
+            "cfg = EncoderConfig(width=552, height=768, bit_depth=1, dither_mode='hybrid_ostro', "
+            "skip_blank_pages=True, prune_page_numbers=True)\n"
+            f"blobs = encode_chapter_source(Path({str(cbz_path)!r}), cfg, workers=8)\n"
+            "assert nv._get_vision_lib() is not None\n"
+            "print(hashlib.sha256(b''.join(blobs)).hexdigest())\n"
+        )
+        race_code = (
+            "import concurrent.futures\n"
+            "from komapress import _native_vision as nv\n"
+            "with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:\n"
+            "    libs = list(pool.map(lambda _: nv._get_vision_lib() is not None, range(8)))\n"
+            "assert all(libs), f'Cold-start thread race returned None: {libs}'\n"
+        )
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
+        for _ in range(3):
+            subprocess.run([sys.executable, "-c", race_code], env=env, check=True)
+            out = subprocess.check_output([sys.executable, "-c", code], env=env, text=True).strip()
+            assert out == expected_sha, f"Cold-start workers=8 diverged: {out} != {expected_sha}"

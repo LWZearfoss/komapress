@@ -12,6 +12,7 @@ from PIL import Image, ImageFile, ImageOps
 
 from komapress._geom import REF_PAGE_DIM, cluster_indices, find_runs, sample_border_ring
 from komapress._native import box_project_u8, cc_label_u8
+from komapress._native_vision import folio_cluster_bboxes, hist_u8_rect, lut_apply_u8, skew_gutter_scores_u8
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
@@ -50,7 +51,8 @@ def decode_gray_image(img_bytes: bytes) -> Image.Image:
     with Image.open(io.BytesIO(img_bytes)) as im:
         if getattr(im, "n_frames", 1) > 1:
             im.seek(0)
-        im = ImageOps.exif_transpose(im)
+        if im.getexif().get(274, 1) in (2, 3, 4, 5, 6, 7, 8):
+            im = ImageOps.exif_transpose(im)
         mode = im.mode
 
         # Handle 16-bit modes BEFORE generic transparency compositing so I;16+tRNS never clips >=255!
@@ -85,8 +87,20 @@ def decode_gray_image(img_bytes: bytes) -> Image.Image:
             return bg.convert("L")
 
         if mode == "L":
+            im.load()
             return im.copy()
         return im.convert("L")
+
+
+def _as_u8(gray: Image.Image | np.ndarray) -> np.ndarray:
+    """Zero-copy uint8 2D view when passed a contiguous ndarray; single conversion for PIL Image."""
+    if isinstance(gray, np.ndarray):
+        return gray if (gray.dtype == np.uint8 and gray.flags.c_contiguous) else np.ascontiguousarray(gray, dtype=np.uint8)
+    return np.asarray(gray, dtype=np.uint8)
+
+
+def _gray_wh(gray: Image.Image | np.ndarray) -> tuple[int, int]:
+    return (int(gray.shape[1]), int(gray.shape[0])) if isinstance(gray, np.ndarray) else gray.size
 
 
 def _hist_percentile(cdf: np.ndarray, total: int, pct: float) -> float:
@@ -372,12 +386,12 @@ def _trim_opposite_polarity_edges(
     return nx0, ny0, nx1, ny1
 
 
-def trim_margins(gray: Image.Image, power: float = 1.5, pad: int = 2) -> Image.Image:
+def trim_margins(gray: Image.Image | np.ndarray, power: float = 1.5, pad: int = 2) -> Image.Image | np.ndarray:
     """Adaptive border margin crop (handles pure white, lifted black, yellowed scans, and thin side text)."""
-    w, h = gray.size
+    w, h = _gray_wh(gray)
     if w < 16 or h < 16:
         return gray
-    arr = np.asarray(gray, dtype=np.uint8)
+    arr = _as_u8(gray)
     t = int(max(1, min(254, 255.0 - 16.0 * power)))
     border = sample_border_ring(arr)
     b_med = float(np.median(border))
@@ -426,10 +440,12 @@ def trim_margins(gray: Image.Image, power: float = 1.5, pad: int = 2) -> Image.I
         return gray
     if x0 == 0 and y0 == 0 and x1 == w and y1 == h:
         return gray
+    if isinstance(gray, np.ndarray):
+        return np.ascontiguousarray(arr[y0:y1, x0:x1])
     return gray.crop((x0, y0, x1, y1))
 
 
-def normalize_levels(gray: Image.Image) -> Image.Image:
+def normalize_levels(gray: Image.Image | np.ndarray) -> Image.Image | np.ndarray:
     """Fast O(256) histogram-LUT clamped auto-levels + smooth lifted-black shadow-floor taper.
 
     - Standard / vintage scans: stretches clamped [0.5%, 97.2%] into [0, 255] when dynamic span >= 120
@@ -438,12 +454,13 @@ def normalize_levels(gray: Image.Image) -> Image.Image:
       smoothly anchors lifted near-black background toward pure black below gray=50, tapering linearly
       to zero by gray=90 so highlights, moons, and white titles remain 100% untouched.
     """
-    w, h = gray.size
+    w, h = _gray_wh(gray)
     total = w * h
     if total == 0:
         return gray
 
-    hist = np.asarray(gray.histogram()[:256], dtype=np.int64)
+    arr = _as_u8(gray)
+    hist = hist_u8_rect(arr, 0, 0, w, h)
     cdf = np.cumsum(hist)
     lo = _hist_percentile(cdf, total, 0.5)
     hi = _hist_percentile(cdf, total, 97.2)
@@ -480,7 +497,8 @@ def normalize_levels(gray: Image.Image) -> Image.Image:
     if not changed:
         return gray
     lut = lut_f.astype(np.uint8)
-    return gray.point(lut.tolist())
+    out = lut_apply_u8(arr, lut)
+    return out if isinstance(gray, np.ndarray) else Image.fromarray(out, mode="L")
 
 
 def _find_best_vertical_seam(arr: np.ndarray, target_x: float, lo: int, hi: int) -> tuple[int, bool]:
@@ -615,21 +633,25 @@ def _shift_seam_off_bubble(arr: np.ndarray, mid: int, lo_lim: int, hi_lim: int) 
     return mid, False, False
 
 
-def split_spread_smart(gray: Image.Image, rtl: bool = True) -> list[Image.Image]:
+def split_spread_smart(gray: Image.Image | np.ndarray, rtl: bool = True) -> list[Image.Image | np.ndarray]:
     """Split a double-page (or 3-page foldout) spread along the quietest binding seam(s).
 
     - Automatically shifts a binding seam off any straddling multi-line speech bubble (within 42%..58%)
       so dialogue near the center fold is never truncated mid-word — even across white center gutters.
     - Adds a subtle 1.2% overlap ONLY when continuous artwork (or an unshiftable wide bubble) crosses a fold.
     """
-    w, h = gray.size
+    is_arr = isinstance(gray, np.ndarray)
+    w, h = _gray_wh(gray)
+    arr = _as_u8(gray)
+
+    def _slice_x(a: int, b: int) -> Image.Image | np.ndarray:
+        return np.ascontiguousarray(arr[:, a:b]) if is_arr else gray.crop((a, 0, b, h))
+
     if w < 16 or h < 2:
         mid = max(1, w // 2)
-        left = gray.crop((0, 0, mid, h))
-        right = gray.crop((mid, 0, w, h)) if mid < w else left
+        left = _slice_x(0, mid)
+        right = _slice_x(mid, w) if mid < w else left
         return [right, left] if rtl else [left, right]
-
-    arr = np.asarray(gray, dtype=np.uint8)
 
     # 3-page panoramic foldout (w > 2.15 * h) -> split into 3 smart pages
     if w > h * 2.15 and w >= 48:
@@ -639,33 +661,34 @@ def split_spread_smart(gray: Image.Image, rtl: bool = True) -> list[Image.Image]
         c2, sh2, clr2 = _shift_seam_off_bubble(arr, c2, max(c1 + 4, int(w * 0.60)), min(w - 2, int(w * 0.73)))
         ov1 = 0 if (sh1 or (clean1 and clr1)) else int(round(w * 0.012))
         ov2 = 0 if (sh2 or (clean2 and clr2)) else int(round(w * 0.012))
-        p_left = gray.crop((0, 0, min(w, c1 + ov1), h))
-        p_mid = gray.crop((max(0, c1 - ov1), 0, min(w, c2 + ov2), h))
-        p_right = gray.crop((max(0, c2 - ov2), 0, w, h))
+        p_left = _slice_x(0, min(w, c1 + ov1))
+        p_mid = _slice_x(max(0, c1 - ov1), min(w, c2 + ov2))
+        p_right = _slice_x(max(0, c2 - ov2), w)
         return [p_right, p_mid, p_left] if rtl else [p_left, p_mid, p_right]
 
     mid, clean_seam = _find_best_vertical_seam(arr, w / 2.0, int(w * 0.47), int(w * 0.53))
     mid, shifted, mid_clear = _shift_seam_off_bubble(arr, mid, max(1, int(w * 0.42)), min(w - 2, int(w * 0.58)))
     # When shifted directly to a bubble's outer edge, use 0 overlap so the other half doesn't get a chopped edge
     ov = 0 if (shifted or (clean_seam and mid_clear)) else int(round(w * 0.012))
-    left = gray.crop((0, 0, min(w, mid + ov), h))
-    right = gray.crop((max(0, mid - ov), 0, w, h))
+    left = _slice_x(0, min(w, mid + ov))
+    right = _slice_x(max(0, mid - ov), w)
     return [right, left] if rtl else [left, right]
 
 
-def estimate_skew_angle(gray: Image.Image) -> float:
+def estimate_skew_angle(gray: Image.Image | np.ndarray) -> float:
     """Fast (~1–2 ms) small-angle skew detector for crooked book scans (±0.6°..±3.8°).
 
     Returns a non-zero correction angle ONLY when a global rotation produces a dramatic jump in
     clean orthogonal horizontal gutters (preventing false triggers on intentionally slanted art
     or continuous ultra-tall webtoon strips).
     """
-    w, h = gray.size
+    w, h = _gray_wh(gray)
     if w < 180 or h < 220 or h < w * 1.15 or h > w * 2.5:
         return 0.0
     tw = 320
     th = max(1, int(round(tw * h / float(w))))
-    sm = gray.resize((tw, th), Image.Resampling.BILINEAR)
+    src_im = gray if isinstance(gray, Image.Image) else Image.fromarray(_as_u8(gray), mode="L")
+    sm = src_im.resize((tw, th), Image.Resampling.BILINEAR)
     sm_a = np.asarray(sm, dtype=np.uint8)
 
     # Determine page gutter background first so content-density check works on BOTH white & black gutters
@@ -688,13 +711,20 @@ def estimate_skew_angle(gray: Image.Image) -> float:
     best_ang = 0.0
     best_score = base_score
     # Dense 0.4-degree coarse sweep removes half-grid blind spots on 3-row pages
-    for step in (-9, -8, -7, -6, -5, -4, -3, -2, 2, 3, 4, 5, 6, 7, 8, 9):
-        ang = step * 0.4
-        rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
-        sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
-        if sc > best_score:
-            best_score = sc
-            best_ang = ang
+    coarse_angles = [step * 0.4 for step in (-9, -8, -7, -6, -5, -4, -3, -2, 2, 3, 4, 5, 6, 7, 8, 9)]
+    c_scores = skew_gutter_scores_u8(sm_a, y_lo, y_hi, fill_bg, coarse_angles)
+    if c_scores is not None:
+        for ang, sc in zip(coarse_angles, c_scores, strict=True):
+            if sc > best_score:
+                best_score = sc
+                best_ang = ang
+    else:
+        for ang in coarse_angles:
+            rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
+            sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
+            if sc > best_score:
+                best_score = sc
+                best_ang = ang
 
     if best_ang == 0.0 or best_score <= base_score + 2:
         return 0.0
@@ -702,20 +732,27 @@ def estimate_skew_angle(gray: Image.Image) -> float:
     # Fine-tune within ±0.2° around best coarse angle BEFORE applying the strict acceptance gate
     refined_ang = best_ang
     refined_score = best_score
-    for delta in (-0.2, -0.1, 0.1, 0.2):
-        ang = round(best_ang + delta, 2)
-        rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
-        sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
-        if sc > refined_score:
-            refined_score = sc
-            refined_ang = ang
+    fine_angles = [round(best_ang + delta, 2) for delta in (-0.2, -0.1, 0.1, 0.2)]
+    f_scores = skew_gutter_scores_u8(sm_a, y_lo, y_hi, fill_bg, fine_angles)
+    if f_scores is not None:
+        for ang, sc in zip(fine_angles, f_scores, strict=True):
+            if sc > refined_score:
+                refined_score = sc
+                refined_ang = ang
+    else:
+        for ang in fine_angles:
+            rot = sm.rotate(ang, resample=Image.Resampling.BILINEAR, fillcolor=fill_bg)
+            sc = _gutter_score(np.asarray(rot, dtype=np.uint8))
+            if sc > refined_score:
+                refined_score = sc
+                refined_ang = ang
 
     if refined_score < base_score + 10 or refined_score < int(round(2.2 * max(4, base_score))):
         return 0.0
     return refined_ang
 
 
-def is_blank_page(gray: Image.Image) -> bool:
+def is_blank_page(gray: Image.Image | np.ndarray) -> bool:
     """Return True ONLY when a page is effectively uniform blank paper or solid black (scanner separator).
 
     Samples an inset interior via a single-pass C histogram (ignoring outer 2.5% scanner spine
@@ -723,15 +760,16 @@ def is_blank_page(gray: Image.Image) -> bool:
     p995 <= p50 + 20), AND fewer than 64 crisp ink pixels so real scanned blank flyleaves are
     skipped while pale embossed covers, starry dark skies, and minimalist title pages are preserved.
     """
-    w, h = gray.size
+    w, h = _gray_wh(gray)
     if w <= 0 or h <= 0:
         return True
+    arr = _as_u8(gray)
     if min(w, h) >= 120:
         m = min(28, int(round(0.025 * min(w, h))))
-        hist = np.asarray(gray.crop((m, m, w - m, h - m)).histogram()[:256], dtype=np.int64)
+        hist = hist_u8_rect(arr, m, m, w - m, h - m)
         total = (w - 2 * m) * (h - 2 * m)
     else:
-        hist = np.asarray(gray.histogram()[:256], dtype=np.int64)
+        hist = hist_u8_rect(arr, 0, 0, w, h)
         total = w * h
     if total <= 0:
         return True
@@ -876,63 +914,58 @@ def _find_folios_in_bottom_margin(
     if total_cc == 0 or bboxes.shape[0] == 0:
         return []
 
-    # Collect compact glyph-sized CCs whose horizontal center falls in left/right/center folio zones
-    glyphs: list[tuple[int, int, int, int, int]] = []
-    for k in range(bboxes.shape[0]):
-        gx0 = spec.cx0 + int(bboxes[k, 0])
-        gy0 = spec.zy0 + int(bboxes[k, 1])
-        gx1 = spec.cx0 + int(bboxes[k, 2])
-        gy1 = spec.zy0 + int(bboxes[k, 3])
-        area = int(bboxes[k, 4])
-        gw, gh = gx1 - gx0, gy1 - gy0
-        if gh > spec.max_fh or gw > spec.max_fw or area < 3:
-            continue
-        mid_x = 0.5 * (gx0 + gx1)
-        if any(zx0 <= mid_x <= zx1 for zx0, zx1 in spec.x_zones):
-            glyphs.append((gx0, gy0, gx1, gy1, area))
-
-    if not glyphs:
+    # Vectorized compact glyph filtering inside left/right/center folio zones (exact integer midpoints)
+    bw_a = bboxes[:, 2] - bboxes[:, 0]
+    bh_a = bboxes[:, 3] - bboxes[:, 1]
+    keep = (bh_a <= spec.max_fh) & (bw_a <= spec.max_fw) & (bboxes[:, 4] >= 3)
+    if not keep.any():
+        return []
+    mid_x2 = 2 * spec.cx0 + bboxes[:, 0] + bboxes[:, 2]
+    zmask = np.zeros(bboxes.shape[0], dtype=np.bool_)
+    for zx0, zx1 in spec.x_zones:
+        zmask |= (mid_x2 >= 2 * zx0) & (mid_x2 <= 2 * zx1)
+    cand = bboxes[keep & zmask]
+    if cand.shape[0] == 0:
         return []
 
-    # Merge horizontally adjacent & vertically aligned digit glyphs via union-find
-    n_g = len(glyphs)
-    parent = list(range(n_g))
-
-    def _find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i in range(n_g):
-        ax0, ay0, ax1, ay1, _ = glyphs[i]
-        ah = ay1 - ay0
-        for j in range(i + 1, n_g):
-            bx0, by0, bx1, by1, _ = glyphs[j]
-            bh = by1 - by0
-            mh = max(ah, bh)
-            v_ov = min(ay1, by1) - max(ay0, by0)
-            if v_ov < 0.40 * min(ah, bh) and abs(ay1 - by1) > max(3, int(round(0.25 * mh))):
-                continue
-            gap_x = max(0, max(ax0 - bx1, bx0 - ax1))
-            max_kern = max(6, int(round(0.60 * mh)))
-            if gap_x <= max_kern:
-                ra, rb = _find(i), _find(j)
-                if ra != rb:
-                    parent[rb] = ra
-
-    clusters: dict[int, list[tuple[int, int, int, int, int]]] = {}
-    for i, g_box in enumerate(glyphs):
-        clusters.setdefault(_find(i), []).append(g_box)
+    # Sort by gx0 ascending for exact O(N log N) sweep-line union-find (C11 fast path + bit-exact Python fallback!)
+    order = np.argsort(cand[:, 0], kind="mergesort")
+    cand = cand[order]
+    cx0_off, zy0_off = spec.cx0, spec.zy0
+    roots = folio_cluster_bboxes(cand, spec.max_fh)
+    uniq_roots, inv = np.unique(roots, return_inverse=True)
+    n_cl = uniq_roots.size
+    c_x0 = np.full(n_cl, 1 << 30, dtype=np.int32)
+    c_y0 = np.full(n_cl, 1 << 30, dtype=np.int32)
+    c_x1 = np.zeros(n_cl, dtype=np.int32)
+    c_y1 = np.zeros(n_cl, dtype=np.int32)
+    c_area = np.zeros(n_cl, dtype=np.int64)
+    np.minimum.at(c_x0, inv, cand[:, 0])
+    np.minimum.at(c_y0, inv, cand[:, 1])
+    np.maximum.at(c_x1, inv, cand[:, 2])
+    np.maximum.at(c_y1, inv, cand[:, 3])
+    np.add.at(c_area, inv, cand[:, 4])
+    c_fw = c_x1 - c_x0
+    c_fh = c_y1 - c_y0
+    plausible = np.flatnonzero(
+        (c_fh >= spec.min_fh) & (c_fh <= spec.max_fh)
+        & (c_fw >= 4) & (c_fw <= spec.max_fw)
+        & (c_fw <= 3.2 * c_fh)
+    )
+    cluster_boxes = [
+        (
+            cx0_off + int(c_x0[k]),
+            zy0_off + int(c_y0[k]),
+            cx0_off + int(c_x1[k]),
+            zy0_off + int(c_y1[k]),
+            int(c_area[k]),
+        )
+        for k in plausible.tolist()
+    ]
 
     erase_boxes: list[tuple[int, int, int, int]] = []
-    for grp in clusters.values():
-        fx0 = min(c[0] for c in grp)
-        fy0 = min(c[1] for c in grp)
-        fx1 = max(c[2] for c in grp)
-        fy1 = max(c[3] for c in grp)
+    for fx0, fy0, fx1, fy1, tot_area in cluster_boxes:
         fw, fh = fx1 - fx0, fy1 - fy0
-        tot_area = sum(c[4] for c in grp)
         if not (spec.min_fh <= fh <= spec.max_fh) or not (4 <= fw <= spec.max_fw) or fw > 3.2 * fh:
             continue
         if tot_area < spec.dust_px and fw <= 4:
@@ -978,7 +1011,7 @@ def _find_folios_in_bottom_margin(
     return erase_boxes
 
 
-def prune_page_numbers(gray: Image.Image) -> Image.Image:
+def prune_page_numbers(gray: Image.Image | np.ndarray) -> Image.Image | np.ndarray:
     """Cleanly erase floating print folio / page numbers in the outer bottom margin before cropping.
 
     Uses 2D connected components inside the bottom margin strip to isolate compact print folios
@@ -987,11 +1020,11 @@ def prune_page_numbers(gray: Image.Image) -> Image.Image:
     black margins (`b_med < 40`), 1-4px scanner edge lines, protruding speech bubbles beside a
     corner folio, and stray 1px dust specks while preserving kanji, credits, headers, and art.
     """
-    W, H = gray.size
+    W, H = _gray_wh(gray)
     if W < 200 or H < 280 or H > W * 2.5:
         return gray
 
-    arr = np.asarray(gray, dtype=np.uint8)
+    arr = _as_u8(gray)
     b_med = float(np.median(sample_border_ring(arr, inset=0, thickness=4)))
     dark_bg = b_med < 40.0
     if dark_bg:
@@ -1004,18 +1037,17 @@ def prune_page_numbers(gray: Image.Image) -> Image.Image:
     else:
         return gray
 
-    # Surgically ignore detached scanner edge/spine lines so they cannot hide a corner folio
-    scan_ink = _strip_scanner_edge_lines(ink)
-
-    ys_all = np.flatnonzero(scan_ink.any(axis=1))
-    xs_all = np.flatnonzero(scan_ink.any(axis=0))
-    if ys_all.size == 0 or xs_all.size == 0:
+    # Surgically ignore detached scanner edge/spine lines & project bounds in one single C11 pass!
+    ink_u8 = np.ascontiguousarray(ink, dtype=np.uint8)
+    _strip_scanner_edge_lines(ink_u8, inplace=True)
+    tbox, row_sums, _, _, _ = box_project_u8(ink_u8, None, 0, 0, W, H)
+    if tbox is None:
         return gray
-    cy0, cy1 = int(ys_all[0]), int(ys_all[-1]) + 1
-    cx0, cx1 = int(xs_all[0]), int(xs_all[-1]) + 1
+    cx0, cy0, cx1, cy1 = tbox
     cw, ch = cx1 - cx0, cy1 - cy0
-    if cw < 140 or ch < 200 or float(scan_ink[cy0:cy1, cx0:cx1].mean()) < 0.04:
+    if cw < 140 or ch < 200 or (float(row_sums[cy0:cy1].sum()) / float(cw * ch)) < 0.04:
         return gray
+    scan_ink = ink_u8 != 0
 
     dpi_scale = max(0.45, max(W, H) / REF_PAGE_DIM)
     moat_h = max(2, int(round(0.0020 * ch)))
@@ -1067,4 +1099,4 @@ def prune_page_numbers(gray: Image.Image) -> Image.Image:
     out = arr.copy()
     for ex0, ey0, ex1, ey1 in erase_boxes:
         out[ey0:ey1, ex0:ex1] = bg_fill
-    return Image.fromarray(out, mode="L")
+    return out if isinstance(gray, np.ndarray) else Image.fromarray(out, mode="L")

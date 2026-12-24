@@ -7,6 +7,7 @@ from collections.abc import Sequence
 import numpy as np
 from PIL import Image, ImageDraw
 
+from komapress._native_vision import resize_u8_into
 from komapress.config import DEFAULT_HEIGHT, DEFAULT_WIDTH, WEBTOON_ASPECT_RATIO, LandscapeRotation
 from komapress.image_ops import trim_margins
 
@@ -138,7 +139,7 @@ def _can_hstack_pair(b0: list[int], b1: list[int], rtl: bool) -> bool:
 
 
 def pack_upright_dp(
-    gray: Image.Image,
+    gray: Image.Image | np.ndarray,
     boxes: list[list[int]],
     rtl: bool = True,
     target_w: int = DEFAULT_WIDTH,
@@ -149,7 +150,7 @@ def pack_upright_dp(
     gap: int = 12,
 ) -> list[tuple[list[list[int]], list[float], str]]:
     """Optimal Global Dynamic Programming packer (1-4 consecutive panels per upright screen)."""
-    W, H = gray.size
+    W, H = (int(gray.shape[1]), int(gray.shape[0])) if isinstance(gray, np.ndarray) else gray.size
     base_scale = min(target_w / float(W), target_h / float(H))
     n = len(boxes)
     if n <= 1:
@@ -270,8 +271,50 @@ def pack_upright_dp(
     return screens
 
 
-def compose_screen(
-    gray: Image.Image,
+def _resize_into_canvas(
+    crop_u8: np.ndarray,
+    canvas: np.ndarray,
+    x: int,
+    y: int,
+    nw: int,
+    nh: int,
+    *,
+    is_lanczos: bool,
+    clip_bounds: tuple[int, int, int, int] | None = None,
+) -> None:
+    """Resize `crop_u8` into `canvas` at `(x, y)` with exact PIL.Image.paste-equivalent clipping."""
+    ch_b, cw_b = crop_u8.shape
+    ch_c, cw_c = canvas.shape
+    min_x, min_y, max_x, max_y = clip_bounds if clip_bounds is not None else (0, 0, cw_c, ch_c)
+    dx0, dy0 = max(min_x, x), max(min_y, y)
+    dx1, dy1 = min(max_x, x + nw), min(max_y, y + nh)
+    if dx1 <= dx0 or dy1 <= dy0:
+        return
+    if dx0 == x and dy0 == y and (dx1 - dx0) == nw and (dy1 - dy0) == nh:
+        dst_view = canvas[dy0:dy1, dx0:dx1]
+        if cw_b == nw and ch_b == nh:
+            dst_view[:] = crop_u8
+            return
+        if resize_u8_into(crop_u8, dst_view, is_lanczos=is_lanczos):
+            return
+        filt = Image.Resampling.LANCZOS if is_lanczos else Image.Resampling.BICUBIC
+        rc = Image.fromarray(crop_u8, mode="L").resize((nw, nh), filt)
+        dst_view[:] = np.asarray(rc, dtype=np.uint8)
+        return
+    # Clipped paste: resize to true (nw, nh) first so aspect ratio is never distorted, then blit in-bounds slice
+    if cw_b == nw and ch_b == nh:
+        full = crop_u8
+    else:
+        full = np.empty((nh, nw), dtype=np.uint8)
+        if not resize_u8_into(crop_u8, full, is_lanczos=is_lanczos):
+            filt = Image.Resampling.LANCZOS if is_lanczos else Image.Resampling.BICUBIC
+            full = np.asarray(Image.fromarray(crop_u8, mode="L").resize((nw, nh), filt), dtype=np.uint8)
+    sx0, sy0 = dx0 - x, dy0 - y
+    canvas[dy0:dy1, dx0:dx1] = full[sy0 : sy0 + (dy1 - dy0), sx0 : sx0 + (dx1 - dx0)]
+
+
+def compose_screen_u8(
+    gray: Image.Image | np.ndarray,
     grp: list[list[int]],
     scales: list[float],
     layout: str,
@@ -284,9 +327,15 @@ def compose_screen(
     masks: Sequence[np.ndarray | None] | None = None,
     bottom_reserve: int = 0,
     insets: tuple[int, int, int, int] = (0, 0, 0, 0),
-) -> Image.Image:
-    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with polygon/pixel masks, bezel insets & footer reserve."""
-    canvas = Image.new("L", (target_w, target_h), bg)
+) -> np.ndarray:
+    """Compose 1-4 panels directly onto a `(target_h, target_w)` uint8 canvas (zero PIL round-trips)."""
+    gray_arr = (
+        gray
+        if (isinstance(gray, np.ndarray) and gray.dtype == np.uint8)
+        else np.asarray(gray, dtype=np.uint8)
+    )
+    gh, gw = gray_arr.shape
+    canvas = np.full((target_h, target_w), bg, dtype=np.uint8)
     it, ir, ib, il = (max(0, int(v)) for v in insets)
     if il + ir >= target_w:
         il = ir = 0
@@ -295,26 +344,27 @@ def compose_screen(
     avail_w = max(1, target_w - il - ir)
     vis_h = max(1, target_h - it - ib)
     avail_h = max(1, vis_h - max(0, min(bottom_reserve, vis_h // 6)))
-    dims: list[tuple[Image.Image, int, int]] = []
+    dims: list[tuple[np.ndarray, int, int]] = []
     for idx, (b, sc) in enumerate(zip(grp, scales, strict=True)):
-        c = gray.crop(tuple(b))
+        x0, y0, x1, y1 = int(b[0]), int(b[1]), int(b[2]), int(b[3])
+        if 0 <= x0 < x1 <= gw and 0 <= y0 < y1 <= gh:
+            crop_u8 = gray_arr[y0:y1, x0:x1]
+        else:
+            src_im = gray if isinstance(gray, Image.Image) else Image.fromarray(gray_arr, mode="L")
+            crop_u8 = np.asarray(src_im.crop((x0, y0, x1, y1)), dtype=np.uint8)
+        ch_b, cw_b = crop_u8.shape
         poly = polygons[idx] if (polygons is not None and idx < len(polygons)) else None
         if poly is not None and len(poly) >= 3:
-            local_poly = [(int(px) - b[0], int(py) - b[1]) for px, py in poly]
-            mask = Image.new("L", c.size, 0)
+            local_poly = [(int(px) - x0, int(py) - y0) for px, py in poly]
+            mask = Image.new("L", (cw_b, ch_b), 0)
             ImageDraw.Draw(mask).polygon(local_poly, fill=255)
-            masked = Image.new("L", c.size, bg)
-            masked.paste(c, (0, 0), mask)
-            c = masked
+            crop_u8 = np.where(np.asarray(mask, dtype=np.uint8) != 0, crop_u8, np.uint8(bg))
         pix_mask = masks[idx] if (masks is not None and idx < len(masks)) else None
-        if pix_mask is not None and pix_mask.shape == (c.height, c.width):
-            m_u8 = np.where(pix_mask != 0, np.uint8(255), np.uint8(0))
-            masked = Image.new("L", c.size, bg)
-            masked.paste(c, (0, 0), Image.fromarray(m_u8, mode="L"))
-            c = masked
-        nw = max(1, min(avail_w, int(round(c.width * sc))))
-        nh = max(1, min(avail_h, int(round(c.height * sc))))
-        dims.append((c, nw, nh))
+        if pix_mask is not None and pix_mask.shape == (ch_b, cw_b):
+            crop_u8 = np.where(pix_mask != 0, crop_u8, np.uint8(bg))
+        nw = max(1, min(avail_w, int(round(cw_b * sc))))
+        nh = max(1, min(avail_h, int(round(ch_b * sc))))
+        dims.append((crop_u8, nw, nh))
 
     if layout == "hstack" and len(dims) == 2:
         ordered = [dims[1], dims[0]] if rtl else [dims[0], dims[1]]
@@ -331,13 +381,21 @@ def compose_screen(
                 new_nh = max(1, min(avail_h, int(round(nh * (new_nw / float(max(1, nw)))))))
                 ordered[idx_max] = (c, new_nw, new_nh)
                 tot_w = ordered[0][1] + ordered[1][1] + eff_gap
+        clip_box = (il, it, il + avail_w, it + avail_h)
+        if tot_w > avail_w:
+            fit_w = max(1, avail_w - eff_gap * (len(ordered) - 1))
+            sum_w = max(1, sum(d[1] for d in ordered))
+            ratio = fit_w / float(sum_w)
+            ordered = [
+                (c, max(1, int(nw * ratio)), max(1, min(avail_h, int(round(nh * ratio)))))
+                for c, nw, nh in ordered
+            ]
+            tot_w = sum(d[1] for d in ordered) + eff_gap * (len(ordered) - 1)
         x = il + max(0, (avail_w - tot_w) // 2)
         for c, nw, nh in ordered:
-            sc_eff = nw / float(max(1, c.width))
-            filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC
-            rc = c.resize((nw, nh), filt)
+            sc_eff = nw / float(max(1, c.shape[1]))
             y = it + max(0, (avail_h - nh) // 2)
-            canvas.paste(rc, (x, y))
+            _resize_into_canvas(c, canvas, x, y, nw, nh, is_lanczos=(sc_eff <= 1.0), clip_bounds=clip_box)
             x += nw + eff_gap
     else:
         eff_gap = gap
@@ -352,19 +410,64 @@ def compose_screen(
             over = tot_h - avail_h
             idx_max = max(range(len(dims)), key=lambda idx: dims[idx][2])
             c, nw, nh = dims[idx_max]
-            new_nh = max(1, nh - over)
-            new_nw = max(1, min(avail_w, int(round(nw * (new_nh / float(max(1, nh)))))))
-            dims[idx_max] = (c, new_nw, new_nh)
+            if nh - over >= 1:
+                new_nh = nh - over
+                new_nw = max(1, min(avail_w, int(round(nw * (new_nh / float(max(1, nh)))))))
+                dims[idx_max] = (c, new_nw, new_nh)
+                tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
+        if tot_h > avail_h:
+            fit_h = max(1, avail_h - eff_gap * (len(dims) - 1))
+            sum_h = max(1, sum(d[2] for d in dims))
+            ratio = fit_h / float(sum_h)
+            dims = [
+                (c, max(1, min(avail_w, int(round(nw * ratio)))), max(1, int(nh * ratio)))
+                for c, nw, nh in dims
+            ]
             tot_h = sum(d[2] for d in dims) + eff_gap * (len(dims) - 1)
+        clip_box = (il, it, il + avail_w, it + avail_h)
         y = it + max(0, (avail_h - tot_h) // 2)
         for c, nw, nh in dims:
-            sc_eff = nh / float(max(1, c.height))
-            filt = Image.Resampling.LANCZOS if sc_eff <= 1.0 else Image.Resampling.BICUBIC
-            rc = c.resize((nw, nh), filt)
+            sc_eff = nh / float(max(1, c.shape[0]))
             x = il + max(0, (avail_w - nw) // 2)
-            canvas.paste(rc, (x, y))
+            _resize_into_canvas(c, canvas, x, y, nw, nh, is_lanczos=(sc_eff <= 1.0), clip_bounds=clip_box)
             y += nh + eff_gap
     return canvas
+
+
+def compose_screen(
+    gray: Image.Image,
+    grp: list[list[int]],
+    scales: list[float],
+    layout: str,
+    rtl: bool = True,
+    target_w: int = DEFAULT_WIDTH,
+    target_h: int = DEFAULT_HEIGHT,
+    gap: int = 12,
+    bg: int = 255,
+    polygons: Sequence[Sequence[tuple[int, int]] | None] | None = None,
+    masks: Sequence[np.ndarray | None] | None = None,
+    bottom_reserve: int = 0,
+    insets: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> Image.Image:
+    """Compose 1-4 panels onto a `(target_w, target_h)` canvas with polygon/pixel masks, bezel insets & footer reserve."""
+    return Image.fromarray(
+        compose_screen_u8(
+            gray,
+            grp,
+            scales,
+            layout,
+            rtl=rtl,
+            target_w=target_w,
+            target_h=target_h,
+            gap=gap,
+            bg=bg,
+            polygons=polygons,
+            masks=masks,
+            bottom_reserve=bottom_reserve,
+            insets=insets,
+        ),
+        mode="L",
+    )
 
 
 # ---- Optional Landscape Smart-Halves Mode ----
@@ -415,12 +518,19 @@ def _find_best_horizontal_cut(arr: np.ndarray, target_frac: float, window: float
     return y_lo + int(np.argmax(scores)), False
 
 
-def smart_split_landscape_halves(gray: Image.Image, pad: int = 2) -> list[Image.Image]:
+def smart_split_landscape_halves(
+    gray: Image.Image | np.ndarray, pad: int = 2
+) -> list[Image.Image | np.ndarray]:
     """Split a trimmed manga page cleanly into landscape-friendly halves (or thirds if ultra-tall)."""
-    w, h = gray.size
+    is_arr = isinstance(gray, np.ndarray)
+    w, h = (int(gray.shape[1]), int(gray.shape[0])) if is_arr else gray.size
     if w <= 0 or h <= 0 or (h / float(w)) <= 1.05:
         return [gray]
-    arr = np.asarray(gray, dtype=np.uint8)
+    arr = gray if is_arr else np.asarray(gray, dtype=np.uint8)
+
+    def _slice_y(a: int, b: int) -> Image.Image | np.ndarray:
+        return np.ascontiguousarray(arr[a:b, :]) if is_arr else gray.crop((0, a, w, b))
+
     aspect = h / float(w)
     if aspect > 2.15:
         # Scale strip count with page aspect ratio so ultra-tall webtoons never shrink into tiny strips
@@ -430,20 +540,20 @@ def smart_split_landscape_halves(gray: Image.Image, pad: int = 2) -> list[Image.
             frac = idx / float(n_slices)
             win = min(0.10, 0.35 / n_slices)
             cuts.append(_find_best_horizontal_cut(arr, frac, window=win))
-        parts: list[Image.Image] = []
+        parts: list[Image.Image | np.ndarray] = []
         y_prev = 0
         for idx, (cy, is_clean) in enumerate(cuts):
             ov = 0 if is_clean else max(1, int(h * (0.08 / n_slices)))
             y_end = min(h, cy + ov)
             if y_end > y_prev:
-                parts.append(gray.crop((0, y_prev, w, y_end)))
+                parts.append(_slice_y(y_prev, y_end))
             y_prev = max(0, cy - ov)
             if idx == len(cuts) - 1 and h > y_prev:
-                parts.append(gray.crop((0, y_prev, w, h)))
-        return [trim_margins(p, pad=pad) for p in parts if p.height > 20] or [gray]
+                parts.append(_slice_y(y_prev, h))
+        return [trim_margins(p, pad=pad) for p in parts if (p.shape[0] if isinstance(p, np.ndarray) else p.height) > 20] or [gray]
 
     cut_y, is_clean = _find_best_horizontal_cut(arr, 0.50, window=0.16)
     overlap = 0 if is_clean else int(h * 0.06)
-    top = trim_margins(gray.crop((0, 0, w, min(h, cut_y + overlap))), pad=pad)
-    bot = trim_margins(gray.crop((0, max(0, cut_y - overlap), w, h)), pad=pad)
+    top = trim_margins(_slice_y(0, min(h, cut_y + overlap)), pad=pad)
+    bot = trim_margins(_slice_y(max(0, cut_y - overlap), h), pad=pad)
     return [top, bot]

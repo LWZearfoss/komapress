@@ -22,12 +22,21 @@ wasm: csrc/eink_fast.c csrc/eink_fast.h csrc/wasm_runtime.c
 		-Wl,--export=ostromoukhov_serp_to_xtg \
 		-Wl,--export=hybrid_bubble_clean_to_xtg \
 		-Wl,--export=hybrid_ostromoukhov_bubble_clean_to_xtg \
+		-Wl,--export=floyd_lut_to_xtg \
+		-Wl,--export=atkinson_lut_to_xtg \
+		-Wl,--export=ostromoukhov_lut_to_xtg \
+		-Wl,--export=hybrid_floyd_lut_to_xtg \
+		-Wl,--export=hybrid_ostro_lut_to_xtg \
 		-Wl,--export=floyd_serp_to_xth \
 		-Wl,--export=box_project_u8 \
 		-Wl,--export=cc_find_bboxes \
 		-Wl,--export=cc_find_bboxes_subbox_ds \
 		-Wl,--export=cc_label_u8 \
 		-Wl,--export=flood_fill_exterior_u8 \
+		-Wl,--export=hist_u8_rect \
+		-Wl,--export=lut_apply_u8 \
+		-Wl,--export=folio_cluster_bboxes \
+		-Wl,--export=resize_u8_separable \
 		csrc/wasm_runtime.c csrc/eink_fast.c \
 		-o web/wasm/eink_fast.wasm
 

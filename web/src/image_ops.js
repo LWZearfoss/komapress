@@ -1,6 +1,6 @@
 /** Grayscale decoding, spread splitting, 2D CC folio pruning, margin trim, auto-levels, and resampling. */
 
-import { ccLabelU8Wasm } from "./wasm.js";
+import { ccLabelU8Wasm, folioClusterBboxesWasm, isWasmReady, resizeU8Wasm } from "./wasm.js";
 
 function makeCanvas(w, h) {
   if (typeof OffscreenCanvas !== "undefined") return new OffscreenCanvas(w, h);
@@ -125,9 +125,12 @@ export function rotateGray90(gray, w, h, dir = "cw") {
   return { gray: out, w: nw, h: nh };
 }
 
-/** High-quality grayscale resize using browser bicubic/Lanczos-grade canvas resampling. */
-export function resizeGray(gray, sw, sh, dw, dh) {
+/** High-quality grayscale resize: prefers freestanding C11-WASM Lanczos-3/Bicubic, falling back to OffscreenCanvas. */
+export function resizeGray(gray, sw, sh, dw, dh, { useWasm = true } = {}) {
   if (sw === dw && sh === dh) return new Uint8Array(gray);
+  if (useWasm && isWasmReady()) {
+    return resizeU8Wasm(gray, sw, sh, dw, dh, dw <= sw && dh <= sh);
+  }
   if (typeof OffscreenCanvas === "undefined" && typeof document === "undefined") {
     // Pure-JS bilinear fallback for headless Node.js / worker parity tests
     const out = new Uint8Array(dw * dh);
@@ -686,40 +689,63 @@ export function prunePageNumbers(gray, w, h) {
     }
 
     if (glyphs.length > 0) {
+      glyphs.sort((a, b) => a[0] - b[0]);
       const nG = glyphs.length;
-      const parent = new Int32Array(nG);
-      for (let i = 0; i < nG; i++) parent[i] = i;
-      const findRoot = (i) => {
-        while (parent[i] !== i) {
-          parent[i] = parent[parent[i]];
-          i = parent[i];
+      let roots;
+      if (isWasmReady()) {
+        const flat5 = new Int32Array(nG * 5);
+        for (let i = 0; i < nG; i++) {
+          const g = glyphs[i];
+          flat5[i * 5] = g[0];
+          flat5[i * 5 + 1] = g[1];
+          flat5[i * 5 + 2] = g[2];
+          flat5[i * 5 + 3] = g[3];
+          flat5[i * 5 + 4] = g[4];
         }
-        return i;
-      };
-      for (let i = 0; i < nG; i++) {
-        const [ax0, ay0, ax1, ay1] = glyphs[i];
-        const ah = ay1 - ay0;
-        for (let j = i + 1; j < nG; j++) {
-          const [bx0, by0, bx1, by1] = glyphs[j];
-          const bh = by1 - by0;
-          const mh = Math.max(ah, bh);
-          const vOv = Math.min(ay1, by1) - Math.max(ay0, by0);
-          if (vOv < 0.40 * Math.min(ah, bh) && Math.abs(ay1 - by1) > Math.max(3, Math.round(0.25 * mh))) {
-            continue;
+        roots = folioClusterBboxesWasm(flat5, maxFh);
+      } else {
+        const parent = new Int32Array(nG);
+        for (let i = 0; i < nG; i++) parent[i] = i;
+        const findRoot = (i) => {
+          while (parent[i] !== i) {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
           }
-          const gapX = Math.max(0, Math.max(ax0 - bx1, bx0 - ax1));
-          const maxKern = Math.max(6, Math.round(0.60 * mh));
-          if (gapX <= maxKern) {
-            const ra = findRoot(i);
+          return i;
+        };
+        const maxKernCap = Math.max(6, Math.round(0.60 * maxFh));
+        const vLim = Math.max(3, Math.round(0.25 * maxFh));
+        for (let i = 0; i < nG; i++) {
+          const [, ay0, ax1, ay1] = glyphs[i];
+          const ah = ay1 - ay0;
+          const xLim = ax1 + maxKernCap;
+          const yLoLim = ay0 - vLim;
+          const yHiLim = ay1 + vLim;
+          const ra = findRoot(i);
+          for (let j = i + 1; j < nG; j++) {
+            const [bx0, by0, , by1] = glyphs[j];
+            if (bx0 > xLim) break;
+            if (by0 > yHiLim || by1 < yLoLim) continue;
             const rb = findRoot(j);
-            if (ra !== rb) parent[rb] = ra;
+            if (ra === rb) continue;
+            const bh = by1 - by0;
+            const mh = ah >= bh ? ah : bh;
+            const vOv = (ay1 <= by1 ? ay1 : by1) - (ay0 >= by0 ? ay0 : by0);
+            if (vOv < 0.40 * (ah <= bh ? ah : bh) && Math.abs(ay1 - by1) > Math.max(3, Math.round(0.25 * mh))) {
+              continue;
+            }
+            const gapX = bx0 > ax1 ? bx0 - ax1 : 0;
+            const maxKern = Math.max(6, Math.round(0.60 * mh));
+            if (gapX <= maxKern) parent[rb] = ra;
           }
         }
+        roots = new Int32Array(nG);
+        for (let i = 0; i < nG; i++) roots[i] = findRoot(i);
       }
 
       const clusters = new Map();
       for (let i = 0; i < nG; i++) {
-        const root = findRoot(i);
+        const root = roots[i];
         if (!clusters.has(root)) clusters.set(root, []);
         clusters.get(root).push(glyphs[i]);
       }

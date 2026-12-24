@@ -13,29 +13,153 @@ let _detectedMeta = { title: "", author: "", publisher: "", language: "", rtlHin
 
 // Last rendered output (for fast preview fetch + instant download without re-encoding!)
 let _lastResult = null;
+let _renderPool = [];
+let _renderJobSeq = 0;
+let _renderGen = 0;
+let _nestedWorkersDisabled = false;
+let _abortActivePool = null;
+
+function destroyRenderPool() {
+  for (const w of _renderPool) {
+    try { w.terminate(); } catch { /* ignore */ }
+  }
+  _renderPool = [];
+}
+
+function cancelActiveJob() {
+  _renderGen++;
+  if (_abortActivePool) {
+    const abortFn = _abortActivePool;
+    _abortActivePool = null;
+    abortFn();
+  }
+  return _renderGen;
+}
+
+function getRenderPool(taskCount) {
+  if (_nestedWorkersDisabled || taskCount < 4 || typeof Worker === "undefined") return null;
+  const hw = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
+  const desired = Math.min(Math.max(2, hw - 1), 6, taskCount);
+  if (_renderPool.length < desired) {
+    try {
+      while (_renderPool.length < desired) {
+        _renderPool.push(new Worker(new URL("./page_worker.js", import.meta.url), { type: "module" }));
+      }
+    } catch {
+      _nestedWorkersDisabled = true;
+      destroyRenderPool();
+      return null;
+    }
+  }
+  return _renderPool.slice(0, desired);
+}
+
+async function renderPagesParallel(tasks, config, gen, onProgress) {
+  const pool = getRenderPool(tasks.length);
+  if (!pool) return null;
+  const jobId = ++_renderJobSeq;
+  const results = new Array(tasks.length);
+  let nextIdx = 0;
+  let doneCount = 0;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      if (_abortActivePool === abort) _abortActivePool = null;
+      for (const w of pool) {
+        w.onmessage = null;
+        w.onerror = null;
+      }
+    };
+    const abort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(null);
+    };
+    _abortActivePool = abort;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+    const dispatch = (worker) => {
+      if (settled || gen !== _renderGen || nextIdx >= tasks.length) return;
+      const t = tasks[nextIdx++];
+      worker.postMessage({
+        type: "render_page",
+        jobId,
+        flatIdx: t.flatIdx,
+        chapterIdx: t.chapterIdx,
+        name: t.page.name,
+        gray: t.page.gray,
+        w: t.page.w,
+        h: t.page.h,
+        config,
+      });
+    };
+
+    for (const worker of pool) {
+      worker.onmessage = (ev) => {
+        const msg = ev.data;
+        if (settled || gen !== _renderGen || !msg || msg.jobId !== jobId) return;
+        if (msg.type === "page_error") {
+          fail(new Error(msg.message || "Worker page render error"));
+          return;
+        }
+        if (msg.type === "page_done") {
+          results[msg.flatIdx] = msg;
+          doneCount++;
+          onProgress(doneCount, tasks.length);
+          if (doneCount === tasks.length) {
+            settled = true;
+            cleanup();
+            resolve(results);
+          } else {
+            dispatch(worker);
+          }
+        }
+      };
+      worker.onerror = (err) => {
+        // Nested worker not supported or crashed: disable nested pool permanently and fall back cleanly
+        _nestedWorkersDisabled = true;
+        destroyRenderPool();
+        fail(new Error(err?.message || "Parallel render worker error"));
+      };
+      dispatch(worker);
+    }
+  });
+}
 
 async function handleLoadFiles(files) {
+  const gen = cancelActiveJob();
   await initWasm();
-  _loadedChapters = [];
-  _detectedMeta = { title: "", author: "", publisher: "", language: "", rtlHint: null };
+  if (gen !== _renderGen) return;
+  const loadedChapters = [];
+  const detectedMeta = { title: "", author: "", publisher: "", language: "", rtlHint: null };
 
   const sorted = files.slice().sort((a, b) => naturalCompare(a.name, b.name));
   const looseImages = [];
   let totalPages = 0;
 
   for (const f of sorted) {
+    if (gen !== _renderGen) return;
     const lower = f.name.toLowerCase();
     if (lower.endsWith(".cbz") || lower.endsWith(".zip") || lower.endsWith(".epub")) {
       self.postMessage({ type: "status", text: `Unpacking ${f.name}...` });
       const { entries, meta } = await extractArchivePages(f.buffer, f.name);
-      if (meta.title && !_detectedMeta.title) _detectedMeta.title = meta.title;
-      if (meta.author && !_detectedMeta.author) _detectedMeta.author = meta.author;
-      if (meta.publisher && !_detectedMeta.publisher) _detectedMeta.publisher = meta.publisher;
-      if (meta.language && !_detectedMeta.language) _detectedMeta.language = meta.language;
-      if (meta.rtlHint !== null && _detectedMeta.rtlHint === null) _detectedMeta.rtlHint = meta.rtlHint;
+      if (gen !== _renderGen) return;
+      if (meta.title && !detectedMeta.title) detectedMeta.title = meta.title;
+      if (meta.author && !detectedMeta.author) detectedMeta.author = meta.author;
+      if (meta.publisher && !detectedMeta.publisher) detectedMeta.publisher = meta.publisher;
+      if (meta.language && !detectedMeta.language) detectedMeta.language = meta.language;
+      if (meta.rtlHint !== null && detectedMeta.rtlHint === null) detectedMeta.rtlHint = meta.rtlHint;
 
       const pages = [];
       for (let i = 0; i < entries.length; i++) {
+        if (gen !== _renderGen) return;
         const entry = entries[i];
         self.postMessage({
           type: "progress",
@@ -46,7 +170,9 @@ async function handleLoadFiles(files) {
         });
         try {
           const raw = await entry.readBytes();
+          if (gen !== _renderGen) return;
           const { gray, w, h } = await decodeImageBytesToGray(raw);
+          if (gen !== _renderGen) return;
           pages.push({ name: entry.name, gray, w, h });
           totalPages++;
         } catch {
@@ -55,7 +181,7 @@ async function handleLoadFiles(files) {
       }
       if (pages.length) {
         const stem = f.name.replace(/\.(cbz|zip|epub)$/i, "");
-        _loadedChapters.push({ name: stem, pages });
+        loadedChapters.push({ name: stem, pages });
       }
     } else if (/\.(png|jpe?g|webp|bmp|gif|avif)$/i.test(lower)) {
       looseImages.push(f);
@@ -65,6 +191,7 @@ async function handleLoadFiles(files) {
   if (looseImages.length) {
     const pages = [];
     for (let i = 0; i < looseImages.length; i++) {
+      if (gen !== _renderGen) return;
       const f = looseImages[i];
       self.postMessage({
         type: "progress",
@@ -74,18 +201,22 @@ async function handleLoadFiles(files) {
         text: `Decoding ${f.name} (${i + 1}/${looseImages.length})...`,
       });
       const { gray, w, h } = await decodeImageBytesToGray(f.buffer, f.type || "image/jpeg");
+      if (gen !== _renderGen) return;
       pages.push({ name: f.name, gray, w, h });
       totalPages++;
     }
     const baseName = looseImages.length === 1
       ? looseImages[0].name.replace(/\.[^.]+$/, "")
       : "Chapter 1";
-    _loadedChapters.push({ name: baseName, pages });
+    loadedChapters.push({ name: baseName, pages });
   }
 
-  if (!_detectedMeta.title && _loadedChapters.length) {
-    _detectedMeta.title = _loadedChapters[0].name;
+  if (gen !== _renderGen) return;
+  if (!detectedMeta.title && loadedChapters.length) {
+    detectedMeta.title = loadedChapters[0].name;
   }
+  _loadedChapters = loadedChapters;
+  _detectedMeta = detectedMeta;
 
   self.postMessage({
     type: "loaded",
@@ -96,19 +227,22 @@ async function handleLoadFiles(files) {
 }
 
 async function handleRender(config) {
+  const gen = cancelActiveJob();
   await initWasm();
+  if (gen !== _renderGen) return;
   if (!_loadedChapters.length) {
     self.postMessage({ type: "error", message: "Drop a CBZ, EPUB, or manga image first." });
     return;
   }
 
-  const totalSourcePages = _loadedChapters.reduce((a, c) => a + c.pages.length, 0);
+  const chaptersSnapshot = _loadedChapters;
+  const totalSourcePages = chaptersSnapshot.reduce((a, c) => a + c.pages.length, 0);
   const tStart = performance.now();
   let wasmTotalMs = 0;
   let processedPages = 0;
   let blanksPruned = 0;
 
-  const chaptersOut = [];
+  const chaptersOut = chaptersSnapshot.map((ch) => ({ name: ch.name, screens: [], blobs: [] }));
   const allScreensMeta = []; // { chapterName, blob, screen, debugPage }
   const chapStarts = [];
   let globalIdx = 0;
@@ -117,40 +251,97 @@ async function handleRender(config) {
     ? (config.landscapeRotation || "cw")
     : null;
 
-  for (const ch of _loadedChapters) {
-    const chScreens = [];
-    const chBlobs = [];
-    chapStarts.push(globalIdx);
+  // Build deterministic flat task list across chapters for optional multi-worker parallel render
+  const flatTasks = [];
+  for (let ci = 0; ci < chaptersSnapshot.length; ci++) {
+    for (const p of chaptersSnapshot[ci].pages) {
+      flatTasks.push({ flatIdx: flatTasks.length, chapterIdx: ci, page: p });
+    }
+  }
 
-    for (const p of ch.pages) {
-      processedPages++;
-      self.postMessage({
-        type: "progress",
-        phase: "render",
-        current: processedPages,
-        total: totalSourcePages,
-        text: `Smart-Panel + C11 WASM (${processedPages}/${totalSourcePages})...`,
+  let parallelResults = null;
+  if (flatTasks.length >= 4) {
+    try {
+      parallelResults = await renderPagesParallel(flatTasks, config, gen, (done, tot) => {
+        if (gen !== _renderGen) return;
+        self.postMessage({
+          type: "progress",
+          phase: "render",
+          current: done,
+          total: tot,
+          text: `Parallel C11 WASM (${done}/${tot})...`,
+        });
       });
+    } catch {
+      parallelResults = null;
+    }
+    if (gen !== _renderGen) return;
+  }
 
-      const { screens, debugPages, blanksPruned: bp } = processSourceImageToCanvases(p.gray, p.w, p.h, config);
-      blanksPruned += bp || 0;
-      for (const scr of screens) {
-        const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
-        wasmTotalMs += elapsedMs;
-        chScreens.push(scr);
-        chBlobs.push(blob);
+  if (parallelResults) {
+    let lastCi = -1;
+    for (const res of parallelResults) {
+      while (lastCi < res.chapterIdx) {
+        lastCi++;
+        chapStarts.push(globalIdx);
+      }
+      const chOut = chaptersOut[res.chapterIdx];
+      blanksPruned += res.blanksPruned || 0;
+      wasmTotalMs += res.wasmMs || 0;
+      for (let k = 0; k < res.screens.length; k++) {
+        const scr = res.screens[k];
+        const blob = res.blobs[k];
+        chOut.screens.push(scr);
+        chOut.blobs.push(blob);
         allScreensMeta.push({
-          chapterName: ch.name,
-          sourceName: p.name,
+          chapterName: chOut.name,
+          sourceName: res.name,
           blob,
           screen: scr,
-          debugPage: debugPages[scr.debugPageIdx],
+          debugPage: res.debugPages[scr.debugPageIdx],
         });
         globalIdx++;
       }
     }
-    chaptersOut.push({ name: ch.name, screens: chScreens, blobs: chBlobs });
+    while (chapStarts.length < chaptersSnapshot.length) chapStarts.push(globalIdx);
+  } else {
+    for (let ci = 0; ci < chaptersSnapshot.length; ci++) {
+      const ch = chaptersSnapshot[ci];
+      const chOut = chaptersOut[ci];
+      chapStarts.push(globalIdx);
+
+      for (const p of ch.pages) {
+        if (gen !== _renderGen) return;
+        processedPages++;
+        self.postMessage({
+          type: "progress",
+          phase: "render",
+          current: processedPages,
+          total: totalSourcePages,
+          text: `Smart-Panel + C11 WASM (${processedPages}/${totalSourcePages})...`,
+        });
+
+        const { screens, debugPages, blanksPruned: bp } = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+        blanksPruned += bp || 0;
+        for (const scr of screens) {
+          const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
+          wasmTotalMs += elapsedMs;
+          chOut.screens.push(scr);
+          chOut.blobs.push(blob);
+          allScreensMeta.push({
+            chapterName: ch.name,
+            sourceName: p.name,
+            blob,
+            screen: scr,
+            debugPage: debugPages[scr.debugPageIdx],
+          });
+          globalIdx++;
+        }
+      }
+    }
   }
+
+  if (gen !== _renderGen) return;
 
   const totalScreens = allScreensMeta.length;
   if (totalScreens === 0) {

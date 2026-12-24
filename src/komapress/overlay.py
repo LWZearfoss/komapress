@@ -14,6 +14,57 @@ XTH_MAGIC = b"XTH\x00"
 XTG_HEADER_FMT = "<4sHHBBIQ"
 XTC_PAGE_HEADER_SIZE = 22
 
+# CrossPoint XTH 2-bit LUT -> 8-bit grayscale for preview/decoding
+_XTH_TO_GRAY = np.array([255, 85, 170, 0], dtype=np.uint8)
+
+
+def decode_xtg_page(page_bytes: bytes) -> np.ndarray:
+    """Decode an XTG (1-bit) page blob into an `(H, W)` uint8 array (0=Black, 255=White)."""
+    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
+        raise ValueError("Truncated XTG page header")
+    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
+    if magic != XTG_MAGIC:
+        raise ValueError(f"Expected XTG magic, got {magic!r}")
+    rb = (w + 7) // 8
+    expected = rb * h
+    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
+        raise ValueError(f"XTG payload size mismatch: declared={dsz}, expected={expected}")
+    bits = np.unpackbits(
+        np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8).reshape(h, rb), axis=1
+    )[:, :w]
+    return (bits * 255).astype(np.uint8)
+
+
+def decode_xth_page(page_bytes: bytes) -> np.ndarray:
+    """Decode an XTH (2-bit) page blob into an `(H, W)` uint8 4-tone array matching CrossPoint's LUT."""
+    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
+        raise ValueError("Truncated XTH page header")
+    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
+    if magic != XTH_MAGIC:
+        raise ValueError(f"Expected XTH magic, got {magic!r}")
+    cb = (h + 7) // 8
+    plane_sz = w * cb
+    expected = plane_sz * 2
+    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
+        raise ValueError(f"XTH payload size mismatch: declared={dsz}, expected={expected}")
+    payload = np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8)
+    p1 = np.unpackbits(payload[:plane_sz].reshape(w, cb), axis=1)[:, :h]
+    p2 = np.unpackbits(payload[plane_sz:].reshape(w, cb), axis=1)[:, :h]
+    pv_rtl = ((p1 << 1) | p2).T  # shape (h, w), columns stored right-to-left
+    pv = pv_rtl[:, ::-1]
+    return _XTH_TO_GRAY[pv]
+
+
+def decode_page_blob(page_bytes: bytes) -> np.ndarray:
+    """Decode either an XTG (1-bit) or XTH (2-bit) page blob into an `(H, W)` uint8 array."""
+    if len(page_bytes) < 4:
+        raise ValueError("Empty page blob")
+    if page_bytes[:4] == XTG_MAGIC:
+        return decode_xtg_page(page_bytes)
+    if page_bytes[:4] == XTH_MAGIC:
+        return decode_xth_page(page_bytes)
+    raise ValueError(f"Unknown page magic: {page_bytes[:4]!r}")
+
 # Ultra-crisp 5x7 pixel-exact bitmap font (digits 0-9 and '/') — zero external font files required!
 _GLYPHS_5X7: dict[str, tuple[str, ...]] = {
     "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),

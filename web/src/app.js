@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v2.2.0 static WebAssembly studio. */
+/** Main UI controller for komapress v2.3.0 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,
@@ -532,7 +532,7 @@ function goToScreen(index) {
 worker.onmessage = (ev) => {
   const msg = ev.data;
   if (msg.type === "ready") {
-    els.wasmBadge.textContent = "C11 WASM · 14.2 KB";
+    els.wasmBadge.textContent = "C11 WASM · 23.7 KB";
     els.wasmBadge.className = "status-chip status-ok";
   } else if (msg.type === "init_error") {
     els.wasmBadge.textContent = "WASM unavailable";

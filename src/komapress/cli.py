@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
 from PIL import Image
@@ -56,6 +57,16 @@ def _discover_inputs(inputs: list[Path]) -> list[tuple[str, Path]]:
         else:
             raise FileNotFoundError(f"Input path does not exist: {p}")
     return out
+
+
+def _encode_chapter_proc(args: tuple[Path, EncoderConfig, int]) -> list[bytes]:
+    path, cfg, page_workers = args
+    return encode_chapter_source(path, cfg, workers=page_workers)
+
+
+def _encode_canvases_proc(args: tuple[Path, EncoderConfig, int]) -> list[Image.Image]:
+    path, cfg, page_workers = args
+    return encode_chapter_canvases(path, cfg, workers=page_workers)
 
 
 def _parse_bezel_insets(raw: str) -> tuple[int, int, int, int]:
@@ -181,19 +192,46 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     shared_detector = _resolve_detector(cfg, None)
 
     t0 = time.perf_counter()
-    workers = max(1, min(args.workers, len(sources)))
+    total_workers = max(1, int(args.workers))
+    chap_workers = min(total_workers, len(sources))
+    page_workers = max(1, total_workers // chap_workers)
     title = args.title or merged_meta.display_title(fallback=out_path.stem)
     author = args.author or merged_meta.author
     publisher = args.publisher or merged_meta.publisher
     language = args.language or merged_meta.language
 
     if out_fmt in ("cbz", "epub"):
-        if workers == 1:
-            encoded_c = [(lbl, encode_chapter_canvases(p, cfg, detector=shared_detector)) for lbl, p in sources]
+        if chap_workers == 1:
+            encoded_c = [
+                (lbl, encode_chapter_canvases(p, cfg, detector=shared_detector, workers=page_workers))
+                for lbl, p in sources
+            ]
+        elif shared_detector is None:
+            proc_pool: ProcessPoolExecutor | None = None
+            try:
+                proc_pool = ProcessPoolExecutor(max_workers=chap_workers)
+            except (OSError, PermissionError):
+                proc_pool = None
+            if proc_pool is not None:
+                with proc_pool:
+                    res_c = list(proc_pool.map(_encode_canvases_proc, [(p, cfg, page_workers) for _, p in sources]))
+                encoded_c = [(lbl, cs) for (lbl, _), cs in zip(sources, res_c, strict=True)]
+            else:
+                with ThreadPoolExecutor(max_workers=chap_workers) as pool:
+                    futs_c = [
+                        (lbl, pool.submit(encode_chapter_canvases, p, cfg, detector=None, workers=page_workers))
+                        for lbl, p in sources
+                    ]
+                    encoded_c = [(lbl, fut.result()) for lbl, fut in futs_c]
         else:
-            with ThreadPoolExecutor(max_workers=workers) as pool:
+            with ThreadPoolExecutor(max_workers=chap_workers) as pool:
                 futs_c = [
-                    (lbl, pool.submit(encode_chapter_canvases, p, cfg, detector=shared_detector))
+                    (
+                        lbl,
+                        pool.submit(
+                            encode_chapter_canvases, p, cfg, detector=shared_detector, workers=page_workers
+                        ),
+                    )
                     for lbl, p in sources
                 ]
                 encoded_c = [(lbl, fut.result()) for lbl, fut in futs_c]
@@ -242,12 +280,37 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             print(f"Exported {count} preview PNGs to {prev_dir}")
         return 0
 
-    if workers == 1:
-        encoded = [(lbl, encode_chapter_source(p, cfg, detector=shared_detector)) for lbl, p in sources]
+    if chap_workers == 1:
+        encoded = [
+            (lbl, encode_chapter_source(p, cfg, detector=shared_detector, workers=page_workers))
+            for lbl, p in sources
+        ]
+    elif shared_detector is None:
+        proc_pool_x: ProcessPoolExecutor | None = None
+        try:
+            proc_pool_x = ProcessPoolExecutor(max_workers=chap_workers)
+        except (OSError, PermissionError):
+            proc_pool_x = None
+        if proc_pool_x is not None:
+            with proc_pool_x:
+                res_p = list(proc_pool_x.map(_encode_chapter_proc, [(p, cfg, page_workers) for _, p in sources]))
+            encoded = [(lbl, pgs) for (lbl, _), pgs in zip(sources, res_p, strict=True)]
+        else:
+            with ThreadPoolExecutor(max_workers=chap_workers) as pool:
+                futs = [
+                    (lbl, pool.submit(encode_chapter_source, p, cfg, detector=None, workers=page_workers))
+                    for lbl, p in sources
+                ]
+                encoded = [(lbl, fut.result()) for lbl, fut in futs]
     else:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        with ThreadPoolExecutor(max_workers=chap_workers) as pool:
             futs = [
-                (lbl, pool.submit(encode_chapter_source, p, cfg, detector=shared_detector))
+                (
+                    lbl,
+                    pool.submit(
+                        encode_chapter_source, p, cfg, detector=shared_detector, workers=page_workers
+                    ),
+                )
                 for lbl, p in sources
             ]
             encoded = [(lbl, fut.result()) for lbl, fut in futs]
@@ -428,7 +491,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=1600,
         help="Target pixel height when rendering PDF comic pages (default: 1600).",
     )
-    p_conv.add_argument("-j", "--workers", type=int, default=4, help="Parallel worker threads (default: 4).")
+    default_workers = min(12, max(4, (os.cpu_count() or 4) // 2))
+    p_conv.add_argument(
+        "-j", "--workers", type=int, default=default_workers,
+        help=f"Parallel worker threads across chapters and pages (default: {default_workers}).",
+    )
     p_conv.add_argument("--preview-dir", default="", help="Optional directory to export decoded preview PNGs.")
     p_conv.add_argument("--preview-limit", type=int, default=0, help="Max preview PNGs to export (0=all).")
     p_conv.set_defaults(func=_cmd_convert)

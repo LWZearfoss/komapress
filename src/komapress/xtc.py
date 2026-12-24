@@ -7,9 +7,12 @@ import logging
 import os
 import struct
 import threading
-from collections.abc import Iterable
+from collections import deque
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 from PIL import Image
@@ -34,8 +37,11 @@ from komapress.overlay import (
     XTH_MAGIC,
     stamp_progress_bar_on_page,
 )
+from komapress.overlay import decode_page_blob as decode_page_blob
+from komapress.overlay import decode_xtg_page as decode_xtg_page
+from komapress.overlay import decode_xth_page as decode_xth_page
 from komapress.packer import (
-    compose_screen,
+    compose_screen_u8,
     pack_upright_dp,
     rotate_insets_for_landscape,
     smart_split_landscape_halves,
@@ -53,9 +59,6 @@ XTC_HEADER_SIZE = 56
 XTC_METADATA_SIZE = 256
 XTC_CHAPTER_SIZE = 96
 XTC_PAGE_ENTRY_SIZE = 16
-
-# CrossPoint XTH 2-bit LUT -> 8-bit grayscale for preview/decoding
-_XTH_TO_GRAY = np.array([255, 85, 170, 0], dtype=np.uint8)
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,10 +109,11 @@ def _resolve_detector(cfg: EncoderConfig, detector: PanelDetector | None) -> Pan
 
 
 def _detect_regions(
-    bp: Image.Image, cfg: EncoderConfig, detector: PanelDetector | None
+    bp: Image.Image | np.ndarray, cfg: EncoderConfig, detector: PanelDetector | None
 ) -> tuple[list[PanelRegion], int]:
     if detector is not None:
-        return detector.detect(bp, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height)
+        pil_bp = bp if isinstance(bp, Image.Image) else Image.fromarray(bp, mode="L")
+        return detector.detect(pil_bp, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height)
     return detect_panel_regions(
         bp,
         rtl=cfg.rtl,
@@ -128,35 +132,37 @@ def _footer_reserve_px(cfg: EncoderConfig, screen_h: int) -> int:
     return min(reserve, screen_h // 8) if reserve > 0 else 0
 
 
-def encode_image_to_canvases(
+def _encode_image_to_arrays(
     img_bytes: bytes,
     config: EncoderConfig | None = None,
     *,
     detector: PanelDetector | None = None,
-) -> list[Image.Image]:
+) -> list[np.ndarray]:
     """Run full decode -> spread split -> folio prune -> trim -> normalize -> panel/layout pipeline."""
     cfg = config or EncoderConfig()
     eff_det = _resolve_detector(cfg, detector)
-    gray = decode_gray_image(img_bytes)
-    w, h = gray.size
+    gray_arr = np.asarray(decode_gray_image(img_bytes), dtype=np.uint8)
+    h, w = gray_arr.shape
     if cfg.split_spreads and w > h * 1.15:
-        base_pages = split_spread_smart(gray, rtl=cfg.rtl)
+        base_pages = split_spread_smart(gray_arr, rtl=cfg.rtl)
     else:
-        base_pages = [gray]
+        base_pages = [gray_arr]
 
     it, ir, ib, il = cfg.bezel_insets
     vis_w = max(1, cfg.width - il - ir)
     vis_h = max(1, cfg.height - it - ib)
     footer_res = _footer_reserve_px(cfg, vis_h)
     pack_h = max(1, vis_h - footer_res)
-    canvases: list[Image.Image] = []
+    canvases: list[np.ndarray] = []
     for bp in base_pages:
         if cfg.skip_blank_pages and is_blank_page(bp):
             continue
+        bp_orig = bp
         if cfg.prune_page_numbers:
             bp = prune_page_numbers(bp)
-        bp = normalize_levels(trim_margins(bp, pad=cfg.margin_pad))
-        if cfg.skip_blank_pages and is_blank_page(bp):
+        bp_trimmed = trim_margins(bp, pad=cfg.margin_pad)
+        bp = normalize_levels(bp_trimmed)
+        if cfg.skip_blank_pages and (bp_trimmed is not bp_orig) and is_blank_page(bp):
             continue
         if cfg.layout_mode == "smart_panels":
             regions, bg_val = _detect_regions(bp, cfg, eff_det)
@@ -178,11 +184,16 @@ def encode_image_to_canvases(
             if cfg.auto_deskew and len(screens) == 1 and screens[0][2] == "whole":
                 ang = estimate_skew_angle(bp)
                 if ang != 0.0:
-                    rot_raw = bp.rotate(ang, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=bg_val)
+                    rot_raw = np.asarray(
+                        Image.fromarray(bp, mode="L").rotate(
+                            ang, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=bg_val
+                        ),
+                        dtype=np.uint8,
+                    )
                     # On black-gutter pages preserve enough outer black border so panel detection's
                     # perimeter black-gutter check succeeds after rotation.
                     rot_pad = (
-                        max(cfg.margin_pad, int(round(0.025 * min(rot_raw.size))))
+                        max(cfg.margin_pad, int(round(0.025 * min(rot_raw.shape))))
                         if bg_val == 0
                         else cfg.margin_pad
                     )
@@ -203,10 +214,11 @@ def encode_image_to_canvases(
                         )
                         if len(r_screens) >= 2:
                             bp, regions, boxes, bg_val, screens = rot, r_regions, r_boxes, r_bg, r_screens
+            bh_bp, bw_bp = bp.shape
             whole_fallback = (
                 len(screens) == 1
                 and screens[0][2] == "whole"
-                and screens[0][0] == [[0, 0, bp.width, bp.height]]
+                and screens[0][0] == [[0, 0, bw_bp, bh_bp]]
             )
             pos = 0
             for grp, scs, layout in screens:
@@ -218,7 +230,7 @@ def encode_image_to_canvases(
                     grp_masks = [regions[pos + m].mask for m in range(len(grp))]
                     pos += len(grp)
                 canvases.append(
-                    compose_screen(
+                    compose_screen_u8(
                         bp,
                         grp,
                         scs,
@@ -245,11 +257,11 @@ def encode_image_to_canvases(
             land_pack_h = max(1, land_vis_h - land_res)
             slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
             for sl in slices:
-                sw, sh = sl.size
-                bg_val = infer_canvas_bg(np.asarray(sl, dtype=np.uint8))
+                sh, sw = sl.shape
+                bg_val = infer_canvas_bg(sl)
                 sc = min(land_vis_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
                 canvases.append(
-                    compose_screen(
+                    compose_screen_u8(
                         sl, [[0, 0, sw, sh]], [sc], "whole",
                         rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=bg_val,
                         bottom_reserve=land_res,
@@ -257,11 +269,11 @@ def encode_image_to_canvases(
                     )
                 )
         else:  # "whole"
-            gw, gh = bp.size
-            bg_val = infer_canvas_bg(np.asarray(bp, dtype=np.uint8))
+            gh, gw = bp.shape
+            bg_val = infer_canvas_bg(bp)
             sc = min(vis_w / float(max(1, gw)), pack_h / float(max(1, gh)))
             canvases.append(
-                compose_screen(
+                compose_screen_u8(
                     bp, [[0, 0, gw, gh]], [sc], "whole",
                     rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
                     bottom_reserve=footer_res,
@@ -269,6 +281,16 @@ def encode_image_to_canvases(
                 )
             )
     return canvases
+
+
+def encode_image_to_canvases(
+    img_bytes: bytes,
+    config: EncoderConfig | None = None,
+    *,
+    detector: PanelDetector | None = None,
+) -> list[Image.Image]:
+    """Run full decode -> spread split -> folio prune -> trim -> normalize -> panel/layout pipeline."""
+    return [Image.fromarray(a, mode="L") for a in _encode_image_to_arrays(img_bytes, config, detector=detector)]
 
 
 def encode_image_bytes(
@@ -279,7 +301,46 @@ def encode_image_bytes(
 ) -> list[bytes]:
     """Convert raw comic/manga image bytes into 1+ CrossPoint XTG (1-bit) or XTH (2-bit) page blobs."""
     cfg = config or EncoderConfig()
-    return [render_canvas_to_page(c, cfg) for c in encode_image_to_canvases(img_bytes, cfg, detector=detector)]
+    return [render_canvas_to_page(a, cfg) for a in _encode_image_to_arrays(img_bytes, cfg, detector=detector)]
+
+
+_T = TypeVar("_T")
+
+
+def _encode_source_stream(
+    source_path: Path,
+    cfg: EncoderConfig,
+    workers: int,
+    fn: Callable[[bytes], list[_T]],
+) -> list[_T]:
+    """Stream-encode images from `source_path` with bounded sliding-window multi-threading."""
+    n_workers = max(1, int(workers))
+    items = iter_source_images(source_path, pdf_target_height=cfg.pdf_target_height)
+    out: list[_T] = []
+    if n_workers <= 1:
+        for label, raw_bytes in items:
+            try:
+                out.extend(fn(raw_bytes))
+            except Exception as exc:
+                log.warning("Skipping unreadable image %s in %s: %s", label, source_path.name, exc)
+        return out
+    pending: deque[tuple[str, Future[list[_T]]]] = deque()
+
+    def _drain_one() -> None:
+        p_lbl, fut = pending.popleft()
+        try:
+            out.extend(fut.result())
+        except Exception as exc:
+            log.warning("Skipping unreadable image %s in %s: %s", p_lbl, source_path.name, exc)
+
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for label, raw_bytes in items:
+            pending.append((label, pool.submit(fn, raw_bytes)))
+            if len(pending) >= n_workers * 2:
+                _drain_one()
+        while pending:
+            _drain_one()
+    return out
 
 
 def encode_chapter_canvases(
@@ -287,17 +348,14 @@ def encode_chapter_canvases(
     config: EncoderConfig | None = None,
     *,
     detector: PanelDetector | None = None,
+    workers: int = 1,
 ) -> list[Image.Image]:
     """Encode a directory, image, CBZ/ZIP, EPUB, PDF, or CBR archive into rendered grayscale canvases."""
     cfg = config or EncoderConfig()
     eff_det = _resolve_detector(cfg, detector)
-    canvases: list[Image.Image] = []
-    for label, raw_bytes in iter_source_images(source_path, pdf_target_height=cfg.pdf_target_height):
-        try:
-            canvases.extend(encode_image_to_canvases(raw_bytes, cfg, detector=eff_det))
-        except Exception as exc:
-            log.warning("Skipping unreadable image %s in %s: %s", label, source_path.name, exc)
-    return canvases
+    return _encode_source_stream(
+        source_path, cfg, workers, lambda b: encode_image_to_canvases(b, cfg, detector=eff_det)
+    )
 
 
 def encode_chapter_source(
@@ -305,17 +363,14 @@ def encode_chapter_source(
     config: EncoderConfig | None = None,
     *,
     detector: PanelDetector | None = None,
+    workers: int = 1,
 ) -> list[bytes]:
     """Encode a directory, single image, CBZ/ZIP, EPUB comic, PDF, or CBR/RAR archive into XTG/XTH pages."""
     cfg = config or EncoderConfig()
     eff_det = _resolve_detector(cfg, detector)
-    pages: list[bytes] = []
-    for label, raw_bytes in iter_source_images(source_path, pdf_target_height=cfg.pdf_target_height):
-        try:
-            pages.extend(encode_image_bytes(raw_bytes, cfg, detector=eff_det))
-        except Exception as exc:
-            log.warning("Skipping unreadable image %s in %s: %s", label, source_path.name, exc)
-    return pages
+    return _encode_source_stream(
+        source_path, cfg, workers, lambda b: encode_image_bytes(b, cfg, detector=eff_det)
+    )
 
 
 def get_or_encode_chapter_cached(
@@ -324,6 +379,7 @@ def get_or_encode_chapter_cached(
     config: EncoderConfig | None = None,
     *,
     detector: PanelDetector | None = None,
+    workers: int = 1,
 ) -> list[bytes]:
     """Encode a chapter with thread-safe, config-versioned atomic disk caching."""
     cfg = config or EncoderConfig()
@@ -351,7 +407,7 @@ def get_or_encode_chapter_cached(
             if len(raw) == 4 + count * page_sz:
                 return [raw[4 + i * page_sz : 4 + (i + 1) * page_sz] for i in range(count)]
 
-    pages = encode_chapter_source(source_path, cfg, detector=detector)
+    pages = encode_chapter_source(source_path, cfg, detector=detector, workers=workers)
     tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with tmp.open("wb") as f:
         f.write(struct.pack("<I", len(pages)))
@@ -558,55 +614,7 @@ def build_xtc_volume(
     return len(all_pages), len(chap_records)
 
 
-# ---- Strict CrossPoint XTC/XTCH Spec Reader & Pixel Decoders ----
-
-def decode_xtg_page(page_bytes: bytes) -> np.ndarray:
-    """Decode an XTG (1-bit) page blob into an `(H, W)` uint8 array (0=Black, 255=White)."""
-    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
-        raise ValueError("Truncated XTG page header")
-    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
-    if magic != XTG_MAGIC:
-        raise ValueError(f"Expected XTG magic, got {magic!r}")
-    rb = (w + 7) // 8
-    expected = rb * h
-    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
-        raise ValueError(f"XTG payload size mismatch: declared={dsz}, expected={expected}")
-    bits = np.unpackbits(
-        np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8).reshape(h, rb), axis=1
-    )[:, :w]
-    return (bits * 255).astype(np.uint8)
-
-
-def decode_xth_page(page_bytes: bytes) -> np.ndarray:
-    """Decode an XTH (2-bit) page blob into an `(H, W)` uint8 4-tone array matching CrossPoint's LUT."""
-    if len(page_bytes) < XTC_PAGE_HEADER_SIZE:
-        raise ValueError("Truncated XTH page header")
-    magic, w, h, _cm, _comp, dsz, _csum = struct.unpack(XTG_HEADER_FMT, page_bytes[:XTC_PAGE_HEADER_SIZE])
-    if magic != XTH_MAGIC:
-        raise ValueError(f"Expected XTH magic, got {magic!r}")
-    cb = (h + 7) // 8
-    plane_sz = w * cb
-    expected = plane_sz * 2
-    if dsz != expected or len(page_bytes) != XTC_PAGE_HEADER_SIZE + expected:
-        raise ValueError(f"XTH payload size mismatch: declared={dsz}, expected={expected}")
-    payload = np.frombuffer(page_bytes[XTC_PAGE_HEADER_SIZE:], dtype=np.uint8)
-    p1 = np.unpackbits(payload[:plane_sz].reshape(w, cb), axis=1)[:, :h]
-    p2 = np.unpackbits(payload[plane_sz:].reshape(w, cb), axis=1)[:, :h]
-    pv_rtl = ((p1 << 1) | p2).T  # shape (h, w), columns stored right-to-left
-    pv = pv_rtl[:, ::-1]
-    return _XTH_TO_GRAY[pv]
-
-
-def decode_page_blob(page_bytes: bytes) -> np.ndarray:
-    """Decode either an XTG (1-bit) or XTH (2-bit) page blob into an `(H, W)` uint8 array."""
-    if len(page_bytes) < 4:
-        raise ValueError("Empty page blob")
-    if page_bytes[:4] == XTG_MAGIC:
-        return decode_xtg_page(page_bytes)
-    if page_bytes[:4] == XTH_MAGIC:
-        return decode_xth_page(page_bytes)
-    raise ValueError(f"Unknown page magic: {page_bytes[:4]!r}")
-
+# ---- Strict CrossPoint XTC/XTCH Spec Reader ----
 
 def inspect_xtc(path: Path) -> XtcMetadata:
     """Parse and strictly validate a CrossPoint `.xtc`/`.xtch` container (mirrors XtcParser.cpp)."""

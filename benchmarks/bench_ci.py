@@ -30,6 +30,7 @@ from PIL import Image, ImageDraw
 from komapress import (
     EncoderConfig,
     detect_panel_regions,
+    encode_chapter_source,
     encode_image_bytes,
     is_native_available,
     order_panel_boxes,
@@ -38,6 +39,7 @@ from komapress import (
     trim_margins,
 )
 from komapress._native import cc_label_u8, flood_fill_exterior_u8
+from komapress._native_vision import folio_cluster_bboxes, resize_u8_into
 
 
 def _bench_median_ms(fn: Callable[[], object], *, warmup: int = 1, runs: int = 5) -> float:
@@ -105,6 +107,32 @@ def _make_dashed_stress_page(w: int, h: int) -> Image.Image:
     return Image.fromarray(arr, mode="L")
 
 
+def _make_halftone_folio_page(w: int, h: int) -> Image.Image:
+    """Pathological dense bottom-margin halftone dots (thousands of small CCs) catching O(N^2) folio regressions."""
+    arr = np.full((h, w), 255, dtype=np.uint8)
+    # Framed panel covering top 86% of page (continuous bottom border within border_search of corner folio)
+    py1 = int(h * 0.86)
+    arr[40:py1, 40 : w - 40] = 185
+    arr[40:45, 40 : w - 40] = 12
+    arr[py1 - 5 : py1, 40 : w - 40] = 12
+    arr[40:py1, 40:45] = 12
+    arr[40:py1, w - 45 : w - 40] = 12
+    # Dense 2x2 halftone dot grid across left/center bottom margin (~300+ CCs at 500x700, ~1,400+ CCs at 1000x1400)
+    hy0 = int(h * 0.88)
+    hy1 = int(h * 0.96)
+    ht_x1 = max(80, int(w * 0.72))
+    arr[hy0:hy1:6, 60:ht_x1:6] = 20
+    arr[hy0 + 1 : hy1 : 6, 60:ht_x1:6] = 20
+    arr[hy0:hy1:6, 61:ht_x1:6] = 20
+    arr[hy0 + 1 : hy1 : 6, 61:ht_x1:6] = 20
+    # Isolated right-corner two-digit folio (must be cleanly pruned!)
+    fy0 = int(h * 0.895)
+    fy1 = fy0 + max(10, int(h * 0.015))
+    arr[fy0:fy1, w - 88 : w - 78] = 15
+    arr[fy0:fy1, w - 73 : w - 63] = 15
+    return Image.fromarray(arr, mode="L")
+
+
 def _encode_png(im: Image.Image) -> bytes:
     buf = io.BytesIO()
     im.save(buf, format="PNG")
@@ -128,8 +156,12 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
     diagonal_im = _make_diagonal_page(1000, 1400)
     dashed_sm = _make_dashed_stress_page(500, 700)
     dashed_lg = _make_dashed_stress_page(1000, 1400)
+    ht_folio_sm = _make_halftone_folio_page(500, 700)
+    ht_folio_lg = _make_halftone_folio_page(1000, 1400)
 
     mask_1400 = np.ascontiguousarray(np.asarray(pinwheel_im, dtype=np.uint8) < 212, dtype=np.uint8)
+    manga_arr = np.ascontiguousarray(manga_im, dtype=np.uint8)
+    resize_dst = np.empty((768, 552), dtype=np.uint8)
 
     results: list[dict[str, object]] = []
 
@@ -144,23 +176,30 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
             }
         )
 
-    # 1. C11 Dither & Morphological Kernels
+    # 1. C11 Dither, Resizer & Morphological Kernels
     _record(
         "dither.floyd_1bit (552x768)",
         _bench_median_ms(lambda: render_canvas_to_page(canvas_im, cfg_floyd), warmup=2, runs=9),
-        18.0,
+        10.0,
         "ms",
     )
     _record(
         "dither.hybrid_ostro_1bit (552x768)",
         _bench_median_ms(lambda: render_canvas_to_page(canvas_im, cfg_hybrid_ostro), warmup=2, runs=9),
-        30.0,
+        12.0,
         "ms",
     )
     _record(
         "dither.xth_2bit (552x768)",
         _bench_median_ms(lambda: render_canvas_to_page(canvas_im, cfg_xth), warmup=2, runs=9),
         20.0,
+        "ms",
+    )
+    assert resize_u8_into(manga_arr, resize_dst, is_lanczos=True), "Native resize_u8_separable failed!"
+    _record(
+        "native.resize_lanczos3 (1000x1400->552x768)",
+        _bench_median_ms(lambda: resize_u8_into(manga_arr, resize_dst, is_lanczos=True), warmup=2, runs=9),
+        15.0,
         "ms",
     )
     _record(
@@ -189,7 +228,7 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
     _record(
         "preprocess.prune_folios+trim (1000x1400)",
         _bench_median_ms(lambda: trim_margins(prune_page_numbers(manga_im)), warmup=1, runs=5),
-        80.0,
+        35.0,
         "ms",
     )
     _record(
@@ -201,7 +240,7 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
     _record(
         "panels.diagonal_radon (1000x1400)",
         _bench_median_ms(lambda: detect_panel_regions(diagonal_im, diagonal_panels=True), warmup=1, runs=5),
-        180.0,
+        80.0,
         "ms",
     )
 
@@ -209,7 +248,7 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
     _record(
         "e2e.encode_image_bytes_hybrid_ostro (1000x1400)",
         _bench_median_ms(lambda: encode_image_bytes(manga_png, cfg_hybrid_ostro), warmup=1, runs=5),
-        220.0,
+        110.0,
         "ms",
     )
 
@@ -221,12 +260,47 @@ def run_benchmarks(check: bool = True) -> tuple[list[dict[str, object]], bool]:
     assert len(screens) >= 2, f"Expected multi-screen smart-panel output, got {len(screens)}"
     _record("memory.e2e_peak_python_heap (1000x1400)", peak_bytes / (1024.0 * 1024.0), 24.0, "MB")
 
-    # 4. Algorithmic Complexity Guard (O(H*W) vs O(N^2) on worst-case 1px dashed stripes) & Magi-DAG ordering speed
+    # 4. Algorithmic Complexity Guards (O(H*W) vs O(N^2) on dashed stripes & dense bottom-margin halftone folios)
     t_sm = _bench_median_ms(lambda: detect_panel_regions(dashed_sm), warmup=1, runs=5)
     t_lg = _bench_median_ms(lambda: detect_panel_regions(dashed_lg), warmup=1, runs=5)
     ratio = t_lg / max(t_sm, 1.0)
     _record("stress.dashed_stripes_1000x1400", t_lg, 180.0, "ms")
     _record("complexity.dashed_4x_area_scaling_ratio", ratio, 10.0, "x")
+
+    # Non-vacuous check: corner folio MUST be pruned even amid 1,400+ halftone dots
+    pruned_ht_lg = prune_page_numbers(ht_folio_lg)
+    assert int((np.asarray(pruned_ht_lg) != np.asarray(ht_folio_lg)).sum()) > 0, (
+        "Halftone bottom-margin stress fixture did not prune the isolated corner folio!"
+    )
+    t_ht_sm = _bench_median_ms(lambda: prune_page_numbers(ht_folio_sm), warmup=1, runs=5)
+    t_ht_lg = _bench_median_ms(lambda: prune_page_numbers(ht_folio_lg), warmup=1, runs=5)
+    ht_ratio = t_ht_lg / max(t_ht_sm, 0.25)
+    _record("stress.halftone_bottom_margin_folio (1000x1400)", t_ht_lg, 45.0, "ms")
+    _record("complexity.folio_halftone_4x_scaling_ratio", ht_ratio, 6.0, "x")
+
+    # Direct O(N) vs O(N^2) sweep-line scaling at constant spatial density (4x N => ~4x time; O(N^2) would be ~16x)
+    rng_f = np.random.default_rng(2026)
+
+    def _rand_boxes(n_b: int) -> np.ndarray:
+        xs = np.sort(rng_f.integers(0, n_b * 8, size=n_b, dtype=np.int32))
+        ys = rng_f.integers(0, 80, size=n_b, dtype=np.int32)
+        return np.ascontiguousarray(np.stack([xs, ys, xs + 6, ys + 14, np.full(n_b, 40, dtype=np.int32)], axis=1), dtype=np.int32)
+
+    b2000 = _rand_boxes(2000)
+    b8000 = _rand_boxes(8000)
+    t_fc_sm = _bench_median_ms(lambda: [folio_cluster_bboxes(b2000, 24) for _ in range(15)], warmup=2, runs=5)
+    t_fc_lg = _bench_median_ms(lambda: [folio_cluster_bboxes(b8000, 24) for _ in range(15)], warmup=2, runs=5)
+    _record("complexity.folio_cluster_4x_scaling_ratio", t_fc_lg / max(t_fc_sm, 0.25), 7.5, "x")
+
+    # Multi-worker page-level determinism check on an in-memory temporary chapter directory
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        ch_dir = Path(td)
+        for idx in range(6):
+            (ch_dir / f"p{idx:02d}.png").write_bytes(manga_png)
+        seq_pages = encode_chapter_source(ch_dir, cfg_hybrid_ostro, workers=1)
+        par_pages = encode_chapter_source(ch_dir, cfg_hybrid_ostro, workers=4)
+        assert seq_pages == par_pages, "Multi-worker chapter encoding diverged from sequential output!"
 
     # Interlocking overlapping 7-panel DAG layouts (200x batch -> must stay sub-millisecond per page!)
     sample_dag_boxes = [

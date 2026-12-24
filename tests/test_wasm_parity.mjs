@@ -20,9 +20,11 @@ import { detectPanelRegions, orderRegions } from "../web/src/panels.js";
 import {
   ccLabelU8Wasm,
   floodFillExteriorU8Wasm,
+  folioClusterBboxesWasm,
   gammaLut,
   initWasm,
   renderCanvasToPageWasm,
+  resizeU8Wasm,
 } from "../web/src/wasm.js";
 import { buildZip, openZip } from "../web/src/zip.js";
 
@@ -360,7 +362,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(beamRegs.length, 1, `Unbroken perpendicular frame wall sliced in Pass 1: got ${beamRegs.length}`);
 }
 
-// 16. WASM performance regression check (552x768 hybrid_ostro <= 120 ms/screen)
+// 16. WASM performance regression check (552x768 hybrid_ostro <= 45 ms/screen)
 {
   const bw = 552, bh = 768;
   const img = new Uint8Array(bw * bh);
@@ -371,8 +373,8 @@ assert.equal(pResWhole.screens.length, 1);
   for (let r = 0; r < 5; r++) times.push(renderCanvasToPageWasm(img, bw, bh, cfg).elapsedMs);
   times.sort((a, b) => a - b);
   const medMs = times[2];
-  assert.ok(medMs <= 120.0, `WASM hybrid_ostro 552x768 too slow: ${medMs.toFixed(2)} ms (budget <= 120 ms)`);
-  console.log(`[BENCH] WASM hybrid_ostro 552x768 median: ${medMs.toFixed(2)} ms (budget <= 120 ms)`);
+  assert.ok(medMs <= 45.0, `WASM hybrid_ostro 552x768 too slow: ${medMs.toFixed(2)} ms (budget <= 45 ms)`);
+  console.log(`[BENCH] WASM hybrid_ostro 552x768 median: ${medMs.toFixed(2)} ms (budget <= 45 ms)`);
 }
 
 // 17. Verify v2.0.0 Python<->JS reading-order parity on overlapping cycles & 5-panel vertical stacks
@@ -480,7 +482,7 @@ assert.equal(pResWhole.screens.length, 1);
 
   // (d) Cache-bust query string on eink_fast.wasm prevents returning-visitor immutable cache crash
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.2.0"), "web/src/wasm.js missing ?v=2.2.0 cache-busting!");
+  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.3.0"), "web/src/wasm.js missing ?v=2.3.0 cache-busting!");
 
   // (e) v2.2.0 hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
   const { getPreset } = await import(path.join(root, "web/src/presets.js"));
@@ -610,8 +612,8 @@ assert.equal(pResWhole.screens.length, 1);
     }
   };
   try {
-    const resOff = resizeGray(new Uint8Array(16 * 16).fill(42), 16, 16, 8, 8);
-    assert.equal(usedOffscreen, true, "resizeGray bypassed OffscreenCanvas in simulated Web Worker!");
+    const resOff = resizeGray(new Uint8Array(16 * 16).fill(42), 16, 16, 8, 8, { useWasm: false });
+    assert.equal(usedOffscreen, true, "resizeGray(useWasm:false) bypassed OffscreenCanvas in simulated Web Worker!");
     assert.equal(resOff.length, 64);
   } finally {
     if (origOffscreen === undefined) delete globalThis.OffscreenCanvas;
@@ -619,4 +621,83 @@ assert.equal(pResWhole.screens.length, 1);
   }
 }
 
-console.log("[PASS] komapress v2.2.0 WebAssembly & web modules verified!");
+// 20. Verify v2.3.0 WASM Lanczos-3/Bicubic resizer, C11 sweep-line folio clustering, and JS O(N log N) halftone-margin guard
+{
+  // (a) WASM resize_u8_separable partition-of-unity & gradient check
+  const cSrc = new Uint8Array(97 * 83).fill(173);
+  const cDown = resizeU8Wasm(cSrc, 97, 83, 41, 37, true);
+  const cUp = resizeU8Wasm(cSrc, 97, 83, 141, 119, false);
+  assert.ok(cDown.every((v) => v === 173), "WASM Lanczos-3 broke partition of unity!");
+  assert.ok(cUp.every((v) => v === 173), "WASM Keys-Bicubic broke partition of unity!");
+
+  // (b) WASM folio_cluster_bboxes exactness vs independent O(N^2) brute-force
+  const boxes5 = new Int32Array([
+    10, 100, 18, 120, 80,
+    22, 101, 30, 121, 80,
+    35, 100, 42, 119, 75,
+    200, 100, 210, 120, 90,
+  ]);
+  const roots = folioClusterBboxesWasm(boxes5, 24);
+  assert.equal(roots[0], roots[1]);
+  assert.equal(roots[1], roots[2]);
+  assert.notEqual(roots[3], roots[0]);
+
+  // (c) Dense bottom-margin halftone dots latency & O(N log N) scaling guard in JS prunePageNumbers
+  const makeHtPage = (w, h) => {
+    const a = new Uint8Array(w * h).fill(255);
+    const py1 = Math.floor(h * 0.86);
+    for (let y = 40; y < py1; y++) {
+      a.fill(185, y * w + 40, y * w + (w - 40));
+      a.fill(12, y * w + 40, y * w + 45);
+      a.fill(12, y * w + (w - 45), y * w + (w - 40));
+    }
+    for (let y = 40; y < 45; y++) a.fill(12, y * w + 40, y * w + (w - 40));
+    for (let y = py1 - 5; y < py1; y++) a.fill(12, y * w + 40, y * w + (w - 40));
+    const hy0 = Math.floor(h * 0.88), hy1 = Math.floor(h * 0.96), htX1 = Math.max(80, Math.floor(w * 0.72));
+    for (let y = hy0; y < hy1; y += 6) {
+      for (let x = 60; x < htX1; x += 6) {
+        a[y * w + x] = 20; a[y * w + x + 1] = 20;
+        if (y + 1 < h) { a[(y + 1) * w + x] = 20; a[(y + 1) * w + x + 1] = 20; }
+      }
+    }
+    const fy0 = Math.floor(h * 0.895), fy1 = fy0 + Math.max(10, Math.floor(h * 0.015));
+    for (let y = fy0; y < fy1; y++) {
+      a.fill(15, y * w + (w - 88), y * w + (w - 78));
+      a.fill(15, y * w + (w - 73), y * w + (w - 63));
+    }
+    return a;
+  };
+  const htSm = makeHtPage(500, 700);
+  const htLg = makeHtPage(1000, 1400);
+  // Non-vacuous check: isolated corner folio MUST be pruned amid 1,400+ halftone dots
+  const prunedLg = prunePageNumbers(htLg, 1000, 1400);
+  let erasedLg = 0;
+  for (let i = 0; i < htLg.length; i++) if (prunedLg[i] !== htLg[i]) erasedLg++;
+  assert.ok(erasedLg > 0, "JS halftone-margin stress fixture did not prune the isolated corner folio!");
+  // Warm up V8 TurboFan on both sizes, then take median of 5 runs
+  for (let r = 0; r < 2; r++) {
+    prunePageNumbers(htSm, 500, 700);
+    prunePageNumbers(htLg, 1000, 1400);
+  }
+  const smTimes = [], lgTimes = [];
+  for (let r = 0; r < 5; r++) {
+    const t0 = performance.now();
+    prunePageNumbers(htSm, 500, 700);
+    smTimes.push(performance.now() - t0);
+    const t1 = performance.now();
+    prunePageNumbers(htLg, 1000, 1400);
+    lgTimes.push(performance.now() - t1);
+  }
+  smTimes.sort((a, b) => a - b);
+  lgTimes.sort((a, b) => a - b);
+  const dtSm = smTimes[2], dtLg = lgTimes[2];
+  const htRatio = dtLg / Math.max(dtSm, 0.5);
+  assert.ok(dtLg <= 60.0, `JS halftone-margin folio prune too slow: ${dtLg.toFixed(2)} ms (budget <= 60 ms)`);
+  assert.ok(htRatio <= 7.0, `JS halftone-margin folio scaling looks quadratic: ${htRatio.toFixed(2)}x (budget <= 7.0x)`);
+  console.log(`[BENCH] JS halftone-margin prunePageNumbers 1000x1400: ${dtLg.toFixed(2)} ms (4x scaling: ${htRatio.toFixed(2)}x)`);
+
+  // (d) Parallel worker module exists
+  assert.ok(fs.existsSync(path.join(root, "web/src/page_worker.js")), "Missing web/src/page_worker.js");
+}
+
+console.log("[PASS] komapress v2.3.0 WebAssembly & web modules verified!");

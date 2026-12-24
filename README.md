@@ -23,7 +23,7 @@
   - Optional `whole` and `landscape_halves` (`cw`/`ccw`) layout modes.
 - **Hardware Bezel & Rounded-Corner Safe Areas (`--bezel-insets`, `--footer-corner-pad`)**
   - Many micro e-ink panels physically recess the outer pixel rows/columns behind the plastic bezel and rounded screen corners while raw XTC viewers render 1:1 to `(0, 0)` (for example, CrossPoint/Free-Ink `BoardConfig` measures `{24, 8, 16, 8}` + `40px` bottom corner radius on the **EEGO A4** and `{9, 7, 3, 7}` on the **Xteink X4 Pro**).
-  - `komapress v2.2.0` embeds hardware-verified safe insets directly into device presets (`eego-a4` `{26, 12, 18, 12}` + `+32px` footer corner clearance; `xteink-x4-pro` `{10, 8, 4, 8}`), rotates insets accurately across `landscape_halves` (`cw`/`ccw`), keeps the native framebuffer exact (`552×768` / `480×800`), and exposes `--bezel-insets T,R,B,L` / `--footer-corner-pad N` (plus a **Hardware bezel safe area** toggle in Web Studio).
+  - `komapress` embeds hardware-verified safe insets directly into device presets (`eego-a4` `{26, 12, 18, 12}` + `+32px` footer corner clearance; `xteink-x4-pro` `{10, 8, 4, 8}`), rotates insets accurately across `landscape_halves` (`cw`/`ccw`), keeps the native framebuffer exact (`552×768` / `480×800`), and exposes `--bezel-insets T,R,B,L` / `--footer-corner-pad N` (plus a **Hardware bezel safe area** toggle in Web Studio).
 - **Unified Multi-Gutter Panel Detection & Scan Rescue**
   - **White gutters & scale-invariant geometry:** 3-pass border-validated XY-cut with **local-span Mode 2 speech-bubble & double-bubble neck veto**, **dual-edge unbroken box-frame veto** (never splits interior white doorways or bubbles inside a single boxed panel), **stepped-panel AA-resilient gutter footnote transfer**, **iterative closest-first floating diagram/orphan absorption**, and C-accelerated 8-connected component splitting with continuous resolution-invariant geometry across 450px–4000px scans.
   - **Discrete Jordan-curve 2D CC overlap masking:** Full-resolution C11 `cc_label_u8` + `flood_fill_exterior_u8` exclusion masks cleanly separate overlapping stepped, L-shaped, slanted, and protruding-speech-bubble panels with **zero** cross-panel bleed and **zero** lost ink.
@@ -43,9 +43,10 @@
   - Byte-for-byte compliant `.xtc`/`.xtch` writer and spec-verifying inspector (`komapress inspect`) with explicit RTL/LTR `readDirection`, 1-based chapter TOC records, full 256-byte metadata, and atomic writes.
   - Optional **stamped reading progress bar** (`--progress-bar`) and **crisp 5×7 pixel-font page numbers** (`--page-numbers`, e.g. `42/635` with white contrast halo) patched directly onto XTG/XTH bitplanes (zero cache invalidation!) across portrait and rotated `landscape_halves` (`cw`/`ccw`), respecting hardware bezel & rounded-corner safe areas.
   - Built-in 10-metric automated layout & decoded-XTC QA engine (`komapress.audit` + `benchmarks/audit_corpus.py`) verifying zero bisected bubbles, zero unmasked duplicate overlap, ink conservation, reading-order mirror symmetry, 1-bit stroke survival, centering, and footer clearance.
-- **Fast C11 Core + Bit-Exact Pure-NumPy Fallback**
-  - Compiles cleanly with `-O3 -std=c11 -Wall -Wextra -Werror` and passes AddressSanitizer + UndefinedBehaviorSanitizer with zero leaks or UB.
-  - Automatically falls back to a bit-identical pure-NumPy implementation if no C compiler is present.
+- **High-Throughput AVX2 / C11 Engine, Multi-Core Parallelism & Parallel WASM Web Studio (`v2.3.0`)**
+  - Compiles cleanly with `-O3 -std=c11 -Wall -Wextra -Werror` and passes AddressSanitizer + UndefinedBehaviorSanitizer with zero leaks or UB. Runtime-dispatched **256-bit AVX2** accelerates Bubble-Clean (>10×), unified `H→V` separable Lanczos-3/Keys-Bicubic resizing (`1.29 ms`), and `box_project_u8` while staying **100% bit-exact** across x86-64 AVX2, ARM64, freestanding `wasm32` (`23.7 KB`), and pure-NumPy fallback.
+  - Zero-copy `uint8` pipeline, Q16 integer Ostromoukhov error diffusion, fused gamma-LUT dithering, C11 Sparse-Radon & bilinear skew scoring, and $O(N \log N)$ sweep-line folio clustering eliminate all quadratic bottlenecks.
+  - Multi-core process + page-level parallelism in CLI (`-j/--workers`, auto-scaled across chapters & pages) and `encode_chapter_source(..., workers=N)`, plus a multi-worker C11-WASM pool in the static Web Studio.
 
 ---
 
@@ -84,15 +85,17 @@ Custom dimensions (`--width W --height H`, including non-divisible-by-8 widths) 
 
 Enforced in CI via `make bench` (`benchmarks/bench_ci.py --check`) and reproducible against academic datasets (Manga109, PopManga, COCO, eBDtheque) via `benchmarks/eval_datasets.py`:
 
-| Metric | Measured (`komapress v2.2.0` C11) | Notes |
+| Metric | Measured (`komapress v2.3.0` C11/AVX2) | Notes |
 | :--- | ---: | :--- |
-| 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~2.0 ms / screen** | Register-carried 2-row L1 sliding buffer |
-| 1-bit Hybrid Ostromoukhov + Bubble-Clean (`552×768`) | **~3.2 ms / screen** | L1-streaming 20 KB arena; **5.3 ms** in browser WASM (`14.2 KB`) |
-| Full-resolution C11 `cc_label_u8` / `flood_fill_exterior_u8` (`1000×1400`) | **~9.4 ms / ~0.3 ms** | Exact discrete Jordan-curve 2D CC overlap masking |
-| End-to-end 1-bit Smart-Panel page encode (`1000×1400`) | **~29.6 ms / page** | **5.35 MB** peak Python heap, zero GPU / ML weights required |
+| 1-bit Hybrid Ostromoukhov + Bubble-Clean (`552×768`) | **~1.27 ms / screen** | Runtime AVX2 + Q16 Ostromoukhov + fused LUT; **5.8 ms** in browser WASM (`23.7 KB`) |
+| 1-bit Serpentine Floyd-Steinberg (`552×768`) | **~1.49 ms / screen** | Fused gamma-LUT + odd-row register bit-packing |
+| Freestanding C11 Lanczos-3 resizer (`1000×1400 → 552×768`) | **~1.29 ms / screen** | AVX2 unified `H→V`, bit-exact across AVX2/ARM/WASM (`<= 1 LSB` vs Pillow) |
+| Full-resolution C11 `cc_label_u8` / `flood_fill_exterior_u8` (`1000×1400`) | **~10.6 ms / ~0.34 ms** | Exact discrete Jordan-curve 2D CC overlap masking |
+| End-to-end 1-bit Smart-Panel page encode (`1000×1400`) | **~16.8 ms / page** | **7.35 MB** peak Python heap, zero GPU / ML weights required |
+| Full 10-chapter volume CLI (`225` real manga pages, `664` screens, `33.6 MB` `.xtc`) | **~1.05 s total (~632 screens/s)** | **~7.0× faster** than `v2.2.0`; single 41-page chapter in **0.31 s** |
 | Reading-order DAG (`1,842` Manga109 test layouts, `10,791` panels) | **~62 µs / page** | **0 hangs** (vs 32 infinite-loop triggers in Magi `sort_panels`), **100% RTL↔LTR mirror symmetry**, `0.98+` Kendall-τ |
 | Large-scale library QA audit (`40` series, `6,225` pages, `13,027` screens) | **0 bisected bubbles · 0 dup overlaps** | `1.000` p01 stroke survival, `0` order inversions, `0` footer text collisions |
-| Full synthetic, metamorphic & fuzz test suite (278 tests) | **~7.0 s** | Native C11 + bit-exact pure-NumPy + WASM parity verified |
+| Full synthetic, metamorphic, parity & fuzz test suite (288 tests) | **~7.0 s** | Native C11/AVX2 + bit-exact pure-NumPy + WASM + $O(N \log N)$ scaling verified |
 
 ---
 
