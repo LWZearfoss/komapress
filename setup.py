@@ -1,17 +1,16 @@
-"""Setuptools build script that compiles the optional C11 native accelerator for komapress."""
+"""Setuptools build script that compiles the mandatory C11 native accelerator for komapress."""
 
 from __future__ import annotations
 
 import os
 import sys
-import warnings
 
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
 
-class OptionalCBuildExt(build_ext):
-    """Compile C11 shared library via ctypes-compatible extension, with graceful fallback."""
+class C11BuildExt(build_ext):
+    """Compile the mandatory C11 shared library as a ctypes-compatible extension."""
 
     def get_ext_filename(self, ext_name: str) -> str:
         # Produce a stable ctypes-friendly shared library name (e.g. komapress/_eink_fast.so)
@@ -27,35 +26,48 @@ class OptionalCBuildExt(build_ext):
         return []
 
     def run(self) -> None:
-        require_native = os.environ.get("KOMAPRESS_REQUIRE_NATIVE", "0") == "1"
         try:
             super().run()
         except Exception as exc:
-            if require_native:
-                raise
-            warnings.warn(
-                f"Could not compile optional C11 accelerator ({exc}); falling back to pure-NumPy mode.",
-                stacklevel=2,
-            )
+            raise RuntimeError(
+                "komapress requires a C11 compiler (gcc, clang, or MSVC) when building from source, "
+                "or install a prebuilt binary wheel."
+            ) from exc
 
 
 extra_compile_args = (
-    ["/O2", "/W4"]
+    ["/O2", "/W4", "/std:c11"]
     if sys.platform == "win32"
     else ["-O3", "-std=c11", "-ffp-contract=off", "-Wall", "-Wextra", "-fPIC"]
 )
 
+C_SOURCES = [
+    "csrc/kp_audit.c",
+    "csrc/kp_dither.c",
+    "csrc/kp_geom.c",
+    "csrc/kp_image.c",
+    "csrc/kp_masking.c",
+    "csrc/kp_pack.c",
+    "csrc/kp_panels.c",
+    "csrc/kp_pipeline.c",
+    "csrc/kp_preprocess.c",
+    "csrc/kp_veto.c",
+    "csrc/kp_vision.c",
+    "csrc/kp_xtc.c",
+]
+
 ext_modules = [
     Extension(
         name="komapress._eink_fast",
-        sources=["csrc/eink_fast.c"],
-        depends=["csrc/eink_fast.h"],
-        include_dirs=["csrc"],
+        sources=C_SOURCES,
+        depends=["csrc/include/komapress.h", "csrc/eink_fast.h", "csrc/kp_internal.h"],
+        include_dirs=["csrc", "csrc/include"],
+        libraries=[] if sys.platform == "win32" else ["m"],
         extra_compile_args=extra_compile_args,
     )
 ]
 
 setup(
     ext_modules=ext_modules,
-    cmdclass={"build_ext": OptionalCBuildExt},
+    cmdclass={"build_ext": C11BuildExt},
 )

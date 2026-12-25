@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from komapress._native import is_native_available
-from komapress._ordering import order_panel_boxes
+from komapress._capi import is_native_available, order_panel_boxes
 from komapress.audit import (
     PageAuditReport,
     ScreenAuditMetrics,
@@ -13,7 +12,6 @@ from komapress.audit import (
 from komapress.config import EncoderConfig
 from komapress.detectors import (
     ClassicalPanelDetector,
-    OnnxPanelDetector,
     PanelDetector,
     get_detector,
     list_detectors,
@@ -64,7 +62,7 @@ from komapress.xtc import (
     read_xtc_thumbnail,
 )
 
-__version__ = "2.3.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "__version__",
@@ -75,7 +73,6 @@ __all__ = [
     "DevicePreset",
     "EncoderConfig",
     "IMAGE_EXTS",
-    "OnnxPanelDetector",
     "PageAuditReport",
     "PanelDetector",
     "PanelRegion",

@@ -24,17 +24,15 @@ from typing import Any
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from komapress._pipeline import (
+    decode_and_split_spreads,
+    layout_base_page,
+    preprocess_base_page,
+    resolve_detector,
+)
 from komapress.audit import audit_chapter_source
 from komapress.config import EncoderConfig
-from komapress.image_ops import (
-    decode_gray_image,
-    estimate_skew_angle,
-    natural_sort_key,
-    normalize_levels,
-    prune_page_numbers,
-    split_spread_smart,
-    trim_margins,
-)
+from komapress.image_ops import natural_sort_key
 from komapress.sources import ARCHIVE_EXTS, iter_source_images
 from komapress.xtc import decode_page_blob, encode_image_bytes
 
@@ -121,20 +119,13 @@ def _render_outlier_sheet(
         if raw_bytes is None:
             continue
 
-        gray = decode_gray_image(raw_bytes)
-        w, h = gray.size
-        halves = split_spread_smart(gray, rtl=cfg.rtl) if (cfg.split_spreads and w > h * 1.15) else [gray]
+        _garr, halves, is_wide, _was_split, _sx = decode_and_split_spreads(raw_bytes, cfg)
         hidx = min(int(item["half_index"]), len(halves) - 1)
-        bp = halves[hidx]
-        if cfg.auto_deskew:
-            ang = estimate_skew_angle(bp)
-            if abs(ang) >= 0.45:
-                bp = bp.rotate(-ang, resample=Image.Resampling.BICUBIC, fillcolor=255)
-        if cfg.prune_page_numbers:
-            bp = prune_page_numbers(bp)
-        bp = normalize_levels(trim_margins(bp, pad=cfg.margin_pad))
-
-        vis_src = bp.convert("RGB")
+        prep = preprocess_base_page(halves[hidx], cfg)
+        lay_res = layout_base_page(
+            prep.bp_norm, cfg, resolve_detector(cfg, None), is_wide_unsplit=(is_wide and len(halves) == 1)
+        )
+        vis_src = Image.fromarray(lay_res.bp_final, mode="L").convert("RGB")
         dr = ImageDraw.Draw(vis_src)
         for bi, b in enumerate(item.get("boxes", [])):
             col = BOX_COLORS[bi % len(BOX_COLORS)]

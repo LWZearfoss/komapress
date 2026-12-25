@@ -4,7 +4,7 @@ import { buildCbzVolume, buildEpubVolume, buildXtcVolume, decodePageBlobToRgba }
 import { decodeImageBytesToGray } from "./image_ops.js";
 import { stampOverlayOnBlob } from "./overlay.js";
 import { processSourceImageToCanvases } from "./packer.js";
-import { initWasm, renderCanvasToPageWasm } from "./wasm.js";
+import { getWasmInfo, initWasm, renderCanvasToPageWasm } from "./wasm.js";
 import { extractArchivePages, naturalCompare } from "./zip.js";
 
 // Cached decoded input chapters [{ name: string, pages: [{ name, gray, w, h }] }]
@@ -247,7 +247,7 @@ async function handleRender(config) {
   const chapStarts = [];
   let globalIdx = 0;
 
-  const landRot = (config.layoutMode === "landscape_halves" && config.width !== config.height)
+  const landRot = (config.layoutMode === "landscape_halves" && config.width < config.height)
     ? (config.landscapeRotation || "cw")
     : null;
 
@@ -358,7 +358,7 @@ async function handleRender(config) {
           showProgressBar: !!config.progressBar,
           showPageNumbers: !!config.pageNumbers,
           barHeight: config.progressBarHeight ?? 4,
-          skipCover: true,
+          skipCover: config.progressBarSkipCover !== false,
           landscapeRotation: landRot,
           insets: activeInsets,
           cornerPad: activeCornerPad,
@@ -472,7 +472,7 @@ async function handleExport(overrides) {
     mime = "application/octet-stream";
   }
 
-  const safeName = title.replace(/[<>:"/\\|?*\x00-\x1f]+/g, "_").trim() || "komapress_volume";
+  const safeName = title.replace(/[<>:"/\\|?*\x00-\x1f\x7f]+/g, "_").replace(/^\.+$/, "").trim() || "komapress_volume";
   self.postMessage(
     {
       type: "exported",
@@ -491,7 +491,7 @@ self.onmessage = async (ev) => {
     if (msg.type === "init") {
       try {
         await initWasm();
-        self.postMessage({ type: "ready" });
+        self.postMessage({ type: "ready", ...getWasmInfo() });
       } catch (initErr) {
         self.postMessage({ type: "init_error", message: initErr?.message || String(initErr) });
       }

@@ -6,6 +6,7 @@ import io
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from PIL import Image
@@ -17,7 +18,7 @@ from komapress.sources import iter_source_images
 
 @pytest.mark.parametrize("rtl", [True, False])
 @pytest.mark.parametrize("img_fmt", ["png", "webp", "jpeg"])
-def test_cbz_exporter_roundtrip_metadata_and_images(tmp_path: Path, rtl: bool, img_fmt: str):
+def test_cbz_exporter_roundtrip_metadata_and_images(tmp_path: Path, rtl: bool, img_fmt: Literal["png", "webp", "jpeg"]):
     c1 = Image.new("L", (400, 600), 200)
     c2 = Image.new("L", (400, 600), 100)
     out = tmp_path / f"vol_{img_fmt}_{int(rtl)}.cbz"

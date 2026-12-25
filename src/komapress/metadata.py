@@ -217,11 +217,16 @@ def _extract_epub_opf_bytes(zf: zipfile.ZipFile) -> bytes | None:
         if root is not None:
             for elem in root.iter():
                 if _local_tag(elem.tag) == "rootfile":
-                    fp = normalize_archive_key(elem.attrib.get("full-path") or "")
-                    if fp:
-                        opf_path = by_norm_lower.get(fp.lower())
-                        if opf_path:
-                            break
+                    from urllib.parse import unquote
+
+                    raw_fp = elem.attrib.get("full-path") or ""
+                    for cand_fp in (normalize_archive_key(raw_fp), normalize_archive_key(unquote(raw_fp))):
+                        if cand_fp:
+                            opf_path = by_norm_lower.get(cand_fp.lower())
+                            if opf_path:
+                                break
+                    if opf_path:
+                        break
 
     if not opf_path:
         opfs = [n for n in names if not _is_hidden_member(n) and n.lower().endswith(".opf")]

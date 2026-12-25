@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v2.3.0 static WebAssembly studio. */
+/** Main UI controller for komapress v3.0.0 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,
@@ -231,10 +231,10 @@ function updateDeviceAndControlStates() {
   els.optThumbnail.disabled = !isXtcContainer;
   els.optThumbnailRow.classList.toggle("is-disabled", !isXtcContainer);
 
-  els.ditherSelect.disabled = fmt === "xtch";
+  els.ditherSelect.disabled = false;
   els.thresholdInput.disabled = fmt === "xtch";
   if (fmt === "xtch") {
-    els.ditherNote.textContent = "2-bit XTCH always uses C11 serpentine Floyd-Steinberg.";
+    els.ditherNote.textContent = "2-bit XTCH supports all 5 C11 dither engines (including bubble-clean Hybrid Ostromoukhov).";
     els.ditherNote.classList.remove("hidden");
   } else if (fmt === "epub" || fmt === "cbz") {
     els.ditherNote.textContent = "EPUB/CBZ exports full grayscale PNGs; dithering shapes the e-ink preview.";
@@ -532,7 +532,9 @@ function goToScreen(index) {
 worker.onmessage = (ev) => {
   const msg = ev.data;
   if (msg.type === "ready") {
-    els.wasmBadge.textContent = "C11 WASM · 23.7 KB";
+    const kb = msg.byteLength ? `${(msg.byteLength / 1024).toFixed(1)} KB` : "";
+    const tag = msg.simd ? "C11 WASM SIMD" : "C11 WASM";
+    els.wasmBadge.textContent = kb ? `${tag} · ${kb}` : tag;
     els.wasmBadge.className = "status-chip status-ok";
   } else if (msg.type === "init_error") {
     els.wasmBadge.textContent = "WASM unavailable";

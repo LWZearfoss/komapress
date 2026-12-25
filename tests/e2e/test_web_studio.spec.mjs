@@ -1,0 +1,183 @@
+/**
+ * Real Headless Chromium Playwright E2E test for komapress WebAssembly Studio (`web/`).
+ *
+ * Verifies:
+ * 1. Zero console/page errors on boot + C11 WASM SIMD128 auto-initialization badge.
+ * 2. Clicking "Try Official Demo Page" runs C11 WASM panel detection + DP packing + dithering
+ *    inside the Web Worker and renders non-blank e-ink pixels on `<canvas id="outCanvas">`.
+ * 3. Switching output format to `.xtch` keeps `#ditherSelect` enabled across all 5 dither engines.
+ * 4. Switching preview tabs (`compare`, `panels`, `output`) and paging (`#nextBtn`) work cleanly.
+ * 5. Clicking Export downloads a valid binary `.xtc` container starting with magic `XTC\0`.
+ *
+ * Run:
+ *   node tests/e2e/test_web_studio.spec.mjs
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const webDir = path.join(root, "web");
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".wasm": "application/wasm",
+  ".json": "application/json",
+};
+
+function startStaticServer() {
+  return new Promise((resolve) => {
+    const server = http.createServer((req, res) => {
+      const cleanUrl = (req.url || "/").split("?")[0];
+      const rel = cleanUrl === "/" ? "index.html" : cleanUrl.replace(/^\/+/, "");
+      const filePath = path.resolve(webDir, rel);
+      if (!filePath.startsWith(webDir + path.sep) && filePath !== webDir) {
+        res.writeHead(403);
+        res.end("Forbidden");
+        return;
+      }
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        res.writeHead(404);
+        res.end("Not found");
+        return;
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+      fs.createReadStream(filePath).pipe(res);
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, url: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+async function loadPlaywright() {
+  const req = createRequire(import.meta.url);
+  for (const mod of ["playwright", "playwright-core"]) {
+    try {
+      const pw = await import(mod);
+      return pw.chromium || pw.default?.chromium;
+    } catch {
+      // try CommonJS require (honors NODE_PATH cleanly!)
+    }
+    try {
+      const pw = req(mod);
+      if (pw?.chromium) return pw.chromium;
+    } catch {
+      // try next package name
+    }
+  }
+  throw new Error("Neither 'playwright' nor 'playwright-core' is installed (check npm install / NODE_PATH).");
+}
+
+function findLocalChrome() {
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    return process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  }
+  for (const p of ["/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/local/bin/google-chrome"]) {
+    if (fs.existsSync(p)) return p;
+  }
+  return undefined;
+}
+
+const { server, url } = await startStaticServer();
+let browser;
+try {
+  const chromium = await loadPlaywright();
+  const executablePath = findLocalChrome();
+  browser = await chromium.launch({
+    headless: true,
+    ...(executablePath ? { executablePath } : {}),
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  });
+
+  const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1400, height: 920 } });
+  const page = await context.newPage();
+
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console.error: ${msg.text()}`);
+  });
+
+  await page.goto(url, { waitUntil: "networkidle" });
+
+  // 1. Wait for C11 WASM (SIMD128) worker initialization
+  await page.waitForFunction(() => {
+    const el = document.getElementById("wasmBadge");
+    return el && el.classList.contains("status-ok") && el.textContent.includes("WASM");
+  }, { timeout: 15000 });
+  const badgeText = await page.locator("#wasmBadge").textContent();
+  assert.ok(badgeText.includes("WASM"), `Unexpected WASM badge text: ${badgeText}`);
+
+  // 2. Click "Try Official Demo Page" and wait for smart-panel screens to render
+  await page.click("#emptyDemoBtn");
+  await page.waitForFunction(() => {
+    const sc = Number(document.getElementById("statScreens")?.textContent || "0");
+    const btn = document.getElementById("exportBtn");
+    return sc >= 2 && btn && !btn.disabled;
+  }, { timeout: 25000 });
+
+  const stats = await page.evaluate(() => ({
+    screens: Number(document.getElementById("statScreens").textContent),
+    panels: Number(document.getElementById("statPanels").textContent),
+    outW: document.getElementById("outCanvas").width,
+    outH: document.getElementById("outCanvas").height,
+    nonWhitePx: (() => {
+      const c = document.getElementById("outCanvas");
+      const data = c.getContext("2d").getImageData(0, 0, c.width, c.height).data;
+      let dark = 0;
+      for (let i = 0; i < data.length; i += 4) if (data[i] < 128) dark++;
+      return dark;
+    })(),
+  }));
+  assert.ok(stats.screens >= 2, `Expected >=2 rendered screens, got ${stats.screens}`);
+  assert.ok(stats.panels >= 2, `Expected >=2 detected panels, got ${stats.panels}`);
+  assert.ok(stats.outW > 100 && stats.outH > 100, `Canvas too small: ${stats.outW}x${stats.outH}`);
+  assert.ok(stats.nonWhitePx > 500, `Rendered canvas looks blank (${stats.nonWhitePx} dark px)`);
+
+  // 3. Verify preview tabs (Compare & Detected Panels) & pager navigation
+  await page.click('.tab[data-view="panels"]');
+  await page.waitForFunction(() => !document.getElementById("srcFigure").classList.contains("hidden"));
+  await page.click('.tab[data-view="compare"]');
+  await page.click('.tab[data-view="output"]');
+  await page.click("#nextBtn");
+  await page.waitForFunction(() => document.getElementById("pageCounter").textContent.startsWith("2 /"));
+
+  // 4. Open "Advanced Tuning" accordion and verify 2-bit .xtch keeps ditherSelect enabled & re-renders cleanly
+  await page.click('summary:has-text("Advanced Tuning")');
+  await page.selectOption("#formatSelect", "xtch");
+  const ditherDisabled = await page.locator("#ditherSelect").isDisabled();
+  assert.equal(ditherDisabled, false, "2-bit XTCH must keep #ditherSelect enabled!");
+  await page.selectOption("#ditherSelect", "ostromoukhov");
+  await page.waitForFunction(() => !document.getElementById("exportBtn").disabled, { timeout: 15000 });
+
+  // 5. Export valid .XTCH binary and verify magic header
+  const [download] = await Promise.all([
+    page.waitForEvent("download", { timeout: 20000 }),
+    page.click("#exportBtn"),
+  ]);
+  const dlPath = await download.path();
+  const dlBytes = fs.readFileSync(dlPath);
+  assert.equal(dlBytes.subarray(0, 4).toString("ascii"), "XTCH", "Exported 2-bit file missing XTCH magic!");
+  assert.ok(dlBytes.length > 5000, `Exported XTCH unexpectedly tiny: ${dlBytes.length}B`);
+
+  assert.deepEqual(errors, [], `Browser console/page errors detected:\n${errors.join("\n")}`);
+  console.log(`[PASS] komapress Web Studio Playwright E2E verified (${badgeText}, ${stats.screens} screens, ${dlBytes.length}B XTCH)!`);
+} finally {
+  if (browser) await browser.close();
+  server.close();
+}

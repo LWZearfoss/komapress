@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standard academic manga/comic dataset evaluation harness for komapress.
 
-Evaluates `komapress` (both zero-dep classical and optional ONNX/Magi-DETR detectors) against
+Evaluates `komapress` (zero-dep classical detector or any registered custom `PanelDetector`) against
 external academic & open-license comic/manga benchmarks WITHOUT bundling copyrighted images:
 
 1. **Manga109 COCO / XML (`mayocream/manga109-segmentation`, `hal-utokyo/Manga109`)**
@@ -33,7 +33,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from komapress import ClassicalPanelDetector, OnnxPanelDetector, order_panel_boxes
+from komapress import ClassicalPanelDetector, get_detector, order_panel_boxes
 
 
 def _iou_xyxy(a: list[float], b: list[float]) -> float:
@@ -295,7 +295,7 @@ def eval_coco_detection(
     images_dir: Path,
     *,
     panel_category_id: int | None = None,
-    onnx_model: Path | None = None,
+    detector_name: str = "classical",
     limit: int = 0,
 ) -> dict[str, object]:
     """Evaluate panel detection IoU, Precision, Recall, F1, and ms/page on a COCO JSON dataset."""
@@ -311,7 +311,11 @@ def eval_coco_detection(
             x, y, w, h = ann["bbox"]
             gt_by_img.setdefault(ann["image_id"], []).append([float(x), float(y), float(x + w), float(y + h)])
 
-    detector = OnnxPanelDetector(onnx_model) if onnx_model else ClassicalPanelDetector(diagonal_panels=True)
+    detector = (
+        ClassicalPanelDetector(diagonal_panels=True)
+        if detector_name == "classical"
+        else get_detector(detector_name)
+    )
 
     tp50 = fp50 = fn50 = 0
     tp75 = fp75 = fn75 = 0
@@ -356,7 +360,7 @@ def eval_coco_detection(
     p75, r75, f1_75 = _prf(tp75, fp75, fn75)
     return {
         "dataset": coco_path.name,
-        "detector": "onnx" if onnx_model else "classical",
+        "detector": detector_name,
         "images_evaluated": evaluated,
         "precision_50": p50,
         "recall_50": r50,
@@ -418,7 +422,7 @@ def main() -> int:
     parser.add_argument("--images", type=Path, help="Path to dataset image root directory")
     parser.add_argument("--svg-dir", type=Path, help="Path to eBDtheque SVG annotation directory")
     parser.add_argument("--category-id", type=int, default=None, help="Panel category ID in COCO JSON")
-    parser.add_argument("--onnx-model", type=Path, default=None, help="Optional ONNX/Magi-DETR model path")
+    parser.add_argument("--detector", default="classical", help="Registered panel detector name (default: classical)")
     parser.add_argument("--limit", type=int, default=0, help="Optional max images to evaluate (0=all)")
     parser.add_argument("--rtl", action="store_true", help="Use RTL reading order for eBDtheque evaluation")
     args = parser.parse_args()
@@ -434,7 +438,7 @@ def main() -> int:
             args.coco,
             args.images,
             panel_category_id=args.category_id,
-            onnx_model=args.onnx_model,
+            detector_name=args.detector,
             limit=args.limit,
         )
     else:

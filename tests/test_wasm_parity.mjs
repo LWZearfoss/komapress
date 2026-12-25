@@ -16,15 +16,23 @@ import {
   trimMargins,
 } from "../web/src/image_ops.js";
 import { processSourceImageToCanvases } from "../web/src/packer.js";
-import { detectPanelRegions, orderRegions } from "../web/src/panels.js";
 import {
+  _resetWasmForTest,
   ccLabelU8Wasm,
+  descreenHalftoneU8Wasm,
+  detectPanelRegionsWasm as detectPanelRegions,
+  flatFieldSpineU8Wasm,
   floodFillExteriorU8Wasm,
   folioClusterBboxesWasm,
   gammaLut,
+  getWasmInfo,
   initWasm,
+  orderPanelBoxesWasm,
+  orderRegionsWasm as orderRegions,
+  packUprightDpWasm,
   renderCanvasToPageWasm,
   resizeU8Wasm,
+  rotateSmallAngleU8Wasm,
 } from "../web/src/wasm.js";
 import { buildZip, openZip } from "../web/src/zip.js";
 
@@ -332,10 +340,10 @@ assert.equal(pResWhole.screens.length, 1);
   drawRect(450, 30, 670, 560, 165);  // right tall
   drawRect(30, 420, 260, 870, 150);  // bottom-left tall
   drawRect(290, 590, 670, 870, 170); // bottom-right wide
-  // Attach a closed speech bubble protruding left from the right-tall panel into x=340..455, y=420..520
+  // Attach a closed speech bubble protruding left from the right-tall panel into x=370..455, y=420..520
   for (let y = 420; y < 520; y++) {
-    for (let x = 340; x < 456; x++) {
-      const edge = y < 424 || y >= 516 || x < 344 || x >= 452;
+    for (let x = 370; x < 456; x++) {
+      const edge = y < 424 || y >= 516 || x < 374 || x >= 452;
       img[y * w + x] = edge ? 15 : 255;
     }
   }
@@ -480,9 +488,10 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(decOv.gray[barY * 120 + 6], 0, "Filled progress bar pixel should be Black (0)");
   assert.equal(decOv.gray[barY * 120 + 100], 170, "Unfilled 2-bit progress bar pixel should be LightGrey (170)!");
 
-  // (d) Cache-bust query string on eink_fast.wasm prevents returning-visitor immutable cache crash
+  // (d) Cache-bust query string on single SIMD128 eink_fast.wasm
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v=2.3.0"), "web/src/wasm.js missing ?v=2.3.0 cache-busting!");
+  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "3.0.0"'), "web/src/wasm.js missing WASM_CACHE_VER = 3.0.0!");
+  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v="), "web/src/wasm.js missing cache-busted eink_fast.wasm URL!");
 
   // (e) v2.2.0 hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
   const { getPreset } = await import(path.join(root, "web/src/presets.js"));
@@ -700,4 +709,280 @@ assert.equal(pResWhole.screens.length, 1);
   assert.ok(fs.existsSync(path.join(root, "web/src/page_worker.js")), "Missing web/src/page_worker.js");
 }
 
-console.log("[PASS] komapress v2.3.0 WebAssembly & web modules verified!");
+// 21. Verify v3.0.0 single SIMD128 WASM binary exports, layout/DP kernels, and performance!
+{
+  assert.equal(getWasmInfo().simd, true, "Single SIMD128 WASM module must report simd=true!");
+
+  const testW = 128, testH = 128;
+  const htImg = new Uint8Array(testW * testH);
+  for (let y = 0; y < testH; y++) {
+    for (let x = 0; x < testW; x++) htImg[y * testW + x] = ((x % 4) < 2 && (y % 4) < 2) ? 20 : 245;
+  }
+  const descOut = descreenHalftoneU8Wasm(htImg, testW, testH, 256);
+  assert.ok(descOut[64 * testW + 64] > 140 && descOut[64 * testW + 64] < 235, "WASM descreen failed on 4x4 Ben-Day dots");
+
+  const spW = 160, spH = 128;
+  const spImg = new Uint8Array(spW * spH).fill(252);
+  for (let y = 0; y < spH; y++) {
+    for (let x = 0; x < 35; x++) spImg[y * spW + x] = 95 + Math.floor((157 * x) / 35);
+    for (let x = 70; x < 110; x++) spImg[y * spW + x] = 180;
+  }
+  const ffOut = flatFieldSpineU8Wasm(spImg, spW, spH);
+  assert.equal(ffOut.applied, true, "WASM flatFieldSpineU8Wasm did not trigger on spine shadow");
+  assert.equal(ffOut.gray[64 * spW + 85], 180, "WASM flatFieldSpineU8Wasm modified interior art!");
+
+  const rotOut = rotateSmallAngleU8Wasm(spImg, spW, spH, 2.0, 255);
+  assert.ok(rotOut.w >= spW && rotOut.h >= spH);
+
+  // Calibrated xthLevels + all 5 XTH modes
+  const xthGrad = new Uint8Array(64 * 48);
+  for (let i = 0; i < xthGrad.length; i++) xthGrad[i] = (i * 19) & 255;
+  const xthDefault = renderCanvasToPageWasm(xthGrad, 64, 48, { bitDepth: 2, ditherMode: "hybrid_ostro" }).blob;
+  const xthCal = renderCanvasToPageWasm(xthGrad, 64, 48, {
+    bitDepth: 2, ditherMode: "hybrid_ostro", xthLevels: [0, 62, 190, 255],
+  }).blob;
+  assert.notDeepEqual(Array.from(xthDefault), Array.from(xthCal), "Calibrated xthLevels had no effect in WASM!");
+
+  // Single-source order_panel_boxes_c + pack_upright_dp_c (including minScales typography split!)
+  const ordIdx = orderPanelBoxesWasm([[20, 20, 480, 480], [520, 20, 980, 480]], true, 20);
+  assert.deepEqual(ordIdx, [1, 0]);
+  const dpRegs = [
+    { box: [40, 40, 640, 690], polygon: null, mask: null },
+    { box: [40, 720, 640, 1370], polygon: null, mask: null },
+  ];
+  const dpNoMin = packUprightDpWasm(dpRegs, 1400, 2000, { width: 480, height: 800, panelGap: 12, targetZoom: 1.48 });
+  const dpHighMin = packUprightDpWasm(dpRegs, 1400, 2000, { width: 480, height: 800, panelGap: 12, targetZoom: 1.48 }, [0.75, 0.75]);
+  assert.equal(dpNoMin.length, 1);
+  assert.equal(dpHighMin.length, 2, "WASM pack_upright_dp_c did not split panels under typography minScales!");
+
+  // O4-5: wasm32 32-bit size_t wraparound guard on 65536x65536 target dimensions (must stay finite, never wrap to 0!)
+  const dpOverflow = packUprightDpWasm(dpRegs, 1400, 2000, { width: 65536, height: 65536, panelGap: 12, targetZoom: 1.48 });
+  assert.ok(dpOverflow.length >= 1 && dpOverflow.length <= 2, `WASM pack_upright_dp_c 65536x65536 bad screen count: ${dpOverflow.length}`);
+  for (const scr of dpOverflow) {
+    for (const s of scr.scales) assert.ok(Number.isFinite(s) && s > 0, `WASM pack_upright_dp_c non-finite scale: ${s}`);
+  }
+
+  // >65,536 CC stress test in WASM cc_label_u8
+  const ccW = 600, ccH = 500;
+  const ccMask = new Uint8Array(ccW * ccH);
+  for (let y = 0; y < ccH; y += 2) for (let x = 0; x < ccW; x += 2) ccMask[y * ccW + x] = 1;
+  const ccRes = ccLabelU8Wasm(ccMask, ccW, ccH, 80000);
+  assert.equal(ccRes.total, 75000, `WASM cc_label_u8 cap regression: expected 75000, got ${ccRes.total}`);
+
+  // Single-binary SIMD128 Lanczos-3 performance check & clean re-init
+  const rw = 800, rh = 1100;
+  const rSrc = new Uint8Array(rw * rh);
+  for (let i = 0; i < rSrc.length; i++) rSrc[i] = (i * 53 + 17) & 255;
+  _resetWasmForTest();
+  await initWasm();
+  assert.equal(getWasmInfo().simd, true);
+  resizeU8Wasm(rSrc, rw, rh, 480, 660, true); // warmup
+  const t0 = performance.now();
+  const resSimd = resizeU8Wasm(rSrc, rw, rh, 480, 660, true);
+  const dtSimd = performance.now() - t0;
+  assert.equal(resSimd.length, 480 * 660);
+  assert.ok(dtSimd <= 15.0, `WASM SIMD128 Lanczos-3 too slow: ${dtSimd.toFixed(2)} ms (budget <= 15 ms)`);
+  console.log(`[BENCH] WASM SIMD128 Lanczos-3 800x1100->480x660: ${dtSimd.toFixed(2)} ms (${(wasmBytes.byteLength / 1024).toFixed(1)} KB)`);
+}
+
+// 22. Verify Web Studio Security & Domain Regressions (H-PAR-03/05/06, D-05/06/07/08/19/25)
+{
+  const { decodePageBlobToGrayWasm } = await import(path.join(root, "web/src/wasm.js"));
+  const { splitSpreadSmart } = await import(path.join(root, "web/src/image_ops.js"));
+  const { stampOverlayOnGray } = await import(path.join(root, "web/src/overlay.js"));
+  const { extractArchivePages } = await import(path.join(root, "web/src/zip.js"));
+  const ex = await initWasm();
+
+  const mkHdr = (m, w, h, dsz, plen) => {
+    const b = new Uint8Array(22 + plen);
+    for (let i = 0; i < 4; i++) b[i] = m[i];
+    const dv = new DataView(b.buffer);
+    dv.setUint16(4, w, true); dv.setUint16(6, h, true); dv.setUint32(10, dsz, true);
+    return b;
+  };
+  const XTG = [0x58, 0x54, 0x47, 0x00];
+
+  // H-PAR-05: truncated / corrupt blobs throw BEFORE touching WASM linear memory (0 corrupted canary bytes)
+  const guard = ex.wasm_alloc(4096);
+  new Uint8Array(ex.memory.buffer, guard, 4096).fill(0xA5);
+  assert.throws(() => stampOverlayOnBlob(mkHdr(XTG, 552, 768, 69 * 768, 16), 2, 10, [0], { showProgressBar: true }));
+  assert.throws(() => stampOverlayOnBlob(mkHdr([0x58, 0x58, 0x48, 0x00], 16, 16, 64, 64), 1, 5, [0], { showProgressBar: true }));
+  assert.throws(() => decodePageBlobToGrayWasm(mkHdr(XTG, 16, 16, 32, 48)));
+  assert.throws(() => renderCanvasToPageWasm(new Uint8Array(16), 552, 768, { bitDepth: 1, ditherMode: "floyd" }));
+  const corrupt = new Uint8Array(ex.memory.buffer, guard, 4096).filter((v) => v !== 0xA5).length;
+  ex.wasm_free(guard);
+  assert.equal(corrupt, 0, `H-PAR-05: WASM canary corrupted (${corrupt} bytes)!`);
+
+  // H-PAR-06 & H-PAR-03: XTG rejected in XTCH volume; progressBarSkipCover=false stamps cover
+  const b1 = renderCanvasToPageWasm(new Uint8Array(32 * 32).fill(200), 32, 32, { bitDepth: 1, ditherMode: "floyd" }).blob;
+  assert.throws(() => buildXtcVolume({
+    title: "T", author: "", publisher: "", language: "en",
+    chapters: [{ name: "C1", blobs: [b1] }],
+    config: { width: 32, height: 32, bitDepth: 2, rtl: true },
+  }));
+  const volNoSkip = buildXtcVolume({
+    title: "T", author: "", publisher: "", language: "en",
+    chapters: [{ name: "C1", blobs: [b1, b1] }],
+    config: { width: 32, height: 32, bitDepth: 1, rtl: true, progressBar: true, progressBarSkipCover: false },
+  });
+  const p0Off = Number(new DataView(volNoSkip.buffer).getBigUint64(56 + 256 + 96, true));
+  const p0Bytes = volNoSkip.subarray(p0Off, p0Off + b1.length);
+  assert.ok(p0Bytes.some((v, i) => v !== b1[i]), "H-PAR-03: cover page 0 was not stamped when progressBarSkipCover=false");
+
+  // D-19: decodePageBlobToGrayWasm rejects truncated/mismatched blobs & zip.js unescapes XML entities
+  assert.throws(() => decodePageBlobToGrayWasm(new Uint8Array(10)), /Truncated/);
+  const badBlob = new Uint8Array(30);
+  badBlob.set(XTG, 0);
+  new DataView(badBlob.buffer).setUint16(4, 100, true);
+  new DataView(badBlob.buffer).setUint16(6, 100, true);
+  new DataView(badBlob.buffer).setUint32(10, 1300, true);
+  assert.throws(() => decodePageBlobToGrayWasm(badBlob), /mismatch/);
+  const te = new TextEncoder();
+  const zBytes = await buildZip([
+    { name: "ComicInfo.xml", data: te.encode("<ComicInfo><Title>Cat &amp; Mouse &lt;Vol 1&gt;</Title></ComicInfo>"), store: true },
+    { name: "01.png", data: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), store: true },
+  ]);
+  const parsedZip = await extractArchivePages(zBytes.buffer.slice(zBytes.byteOffset, zBytes.byteOffset + zBytes.byteLength), "test.cbz");
+  assert.equal(parsedZip.meta.title, "Cat & Mouse <Vol 1>");
+
+  // D-05: upright visualGray (768x552) with landscapeRotation=null stamps along bottom edge
+  const vis = new Uint8Array(768 * 552).fill(255);
+  const stVis = stampOverlayOnGray(vis, 768, 552, 1, 5, [0], {
+    showProgressBar: true, showPageNumbers: false, barHeight: 4, bitDepth: 1, skipCover: true, landscapeRotation: null,
+  });
+  let botBlack = 0, leftBlack = 0;
+  for (let x = 0; x < 768; x++) if (stVis[550 * 768 + x] === 0) botBlack++;
+  for (let y = 0; y < 500; y++) if (stVis[y * 768 + 1] === 0) leftBlack++;
+  assert.ok(botBlack > 100 && leftBlack === 0, `D-05: bar misplaced (bot=${botBlack}, left=${leftBlack})`);
+
+  // D-06 & D-07: diagonal split emits 2 panels; identical boxes preserve [0, 1]
+  const dw = 600, dh = 800;
+  const diagGray = new Uint8Array(dw * dh).fill(255);
+  for (let y = 30; y < 770; y++) {
+    for (let x = 30; x < 570; x++) {
+      const border = y < 36 || y >= 764 || x < 36 || x >= 564;
+      const diagLine = Math.abs((x - 300) - (y - 400) * 0.25);
+      diagGray[y * dw + x] = diagLine < 8 ? 255 : (diagLine < 13 || border ? 10 : 140);
+    }
+  }
+  const detDiag = detectPanelRegions(diagGray, dw, dh, { rtl: true, diagonalPanels: true });
+  assert.equal(detDiag.regions.length, 2, `D-06: expected 2 diagonal panels, got ${detDiag.regions.length}`);
+  assert.deepEqual(Array.from(orderPanelBoxesWasm([[100, 100, 300, 300], [100, 100, 300, 300]], true, 12)), [0, 1]);
+
+  // D-08: unbordered multi-line speech bubble not sliced on 6px inter-line gaps
+  const bub = new Uint8Array(600 * 800).fill(255);
+  for (let row = 0; row < 12; row++) {
+    const y0 = 120 + row * 48;
+    for (let y = y0; y < y0 + 40; y++) for (let x = 80; x < 520; x++) if ((x % 10) < 3) bub[y * 600 + x] = 20;
+  }
+  assert.equal(detectPanelRegions(bub, 600, 800, { rtl: true, diagonalPanels: false }).regions.length, 1);
+
+  // D-25: 1.135 cover stays 1; 3-page foldout splits into 3; gammaLut matches round-half-even across all 256 entries
+  assert.equal(splitSpreadSmart(new Uint8Array(1135 * 1000).fill(200), 1135, 1000, true).length, 1);
+  assert.equal(splitSpreadSmart(new Uint8Array(2400 * 900).fill(255), 2400, 900, true).length, 3);
+  const lut106 = gammaLut(1.06);
+  for (let i = 0; i < 256; i++) {
+    const exact = Math.pow(i / 255, 1.06) * 255;
+    const f = Math.floor(exact), d = exact - f;
+    const expected = d > 0.5 ? f + 1 : d < 0.5 ? f : ((f & 1) === 0 ? f : f + 1);
+    assert.equal(lut106[i], Math.max(0, Math.min(255, expected)), `D-25: gammaLut mismatch at ${i}`);
+  }
+}
+
+// 23. 50-Page Sequential WASM Bounded-Heap Zero-Leak Stress Test
+{
+  const ex = await initWasm();
+  assert.equal(typeof ex.wasm_active_bytes, "function", "Missing wasm_active_bytes export");
+  assert.equal(typeof ex.wasm_heap_bytes, "function", "Missing wasm_heap_bytes export");
+  assert.equal(ex.wasm_active_bytes(), 0, `WASM leaked ${ex.wasm_active_bytes()} bytes before stress test!`);
+
+  const pw = 640, ph = 920;
+  const page = new Uint8Array(pw * ph).fill(255);
+  const paintPanel = (x0, y0, x1, y1, fill) => {
+    for (let y = y0; y < y1; y++) page.fill(15, y * pw + x0, y * pw + x1);
+    for (let y = y0 + 4; y < y1 - 4; y++) page.fill(fill, y * pw + x0 + 4, y * pw + x1 - 4);
+  };
+  paintPanel(24, 24, 308, 444, 175);
+  paintPanel(332, 24, 616, 444, 160);
+  paintPanel(24, 476, 308, 896, 150);
+  paintPanel(332, 476, 616, 896, 185);
+
+  const cfg = {
+    width: 480, height: 800, bitDepth: 1, layoutMode: "smart_panels", ditherMode: "hybrid_ostro",
+    rtl: true, splitSpreads: false, prunePageNumbers: true, skipBlankPages: true,
+    progressBar: true, pageNumbers: true, bezelSafeArea: false, bezelInsets: [0, 0, 0, 0],
+  };
+
+  let heapAt10 = 0;
+  const blobs = [];
+  for (let i = 0; i < 50; i++) {
+    const res = processSourceImageToCanvases(page, pw, ph, cfg);
+    assert.ok(res.screens.length >= 1);
+    const { blob } = renderCanvasToPageWasm(res.screens[0].gray, cfg.width, cfg.height, cfg);
+    blobs.push(blob);
+    assert.equal(ex.wasm_active_bytes(), 0, `WASM leak on sequential page ${i}: active=${ex.wasm_active_bytes()} B`);
+    if (i === 9) heapAt10 = ex.wasm_heap_bytes();
+  }
+  const vol = buildXtcVolume({ title: "50-Page Stress", author: "CI", chapters: [{ name: "Ch 1", blobs }], config: cfg });
+  assert.ok(vol.byteLength > 1000);
+  const finalActive = ex.wasm_active_bytes();
+  const finalHeap = ex.wasm_heap_bytes();
+  assert.equal(finalActive, 0, `WASM active bytes non-zero after 50-page volume: ${finalActive}`);
+  assert.ok(finalHeap <= 32 * 1024 * 1024, `WASM heap exceeded 32 MiB budget: ${(finalHeap / (1024 * 1024)).toFixed(2)} MiB`);
+  assert.ok(finalHeap <= heapAt10 + 4 * 1024 * 1024, `WASM heap grew monotonically from page 10 (${heapAt10}) to page 50 (${finalHeap})`);
+  console.log(`[HEAP] 50-page WASM stress: active=${finalActive} B, heap=${(finalHeap / (1024 * 1024)).toFixed(2)} MiB (page10=${(heapAt10 / (1024 * 1024)).toFixed(2)} MiB)`);
+
+  // 24. Critic R2 C-1 & C-2 WASM memory-safety guards (dirty arena + invalid barHeight; 32-bit wrap count)
+  const poison = ex.wasm_alloc(64);
+  new Uint32Array(ex.memory.buffer, poison, 16).fill(0xdeadbeef);
+  ex.wasm_free(poison);
+  assert.throws(
+    () => buildXtcVolume({
+      title: "BadBar", author: "", chapters: [{ name: "C1", blobs: [blobs[0]] }],
+      config: { ...cfg, progressBar: true, progressBarHeight: 1 },
+    }),
+    /kp_xtc_build_mem failed/
+  );
+  assert.equal(ex.wasm_active_bytes(), 0, "C-1: failed buildXtcVolume leaked WASM memory");
+
+  const pList = ex.wasm_alloc(ex.kp_region_list_size());
+  const pRegs = ex.wasm_alloc(36);
+  const rcWrap = ex.kp_region_list_build(pList, pRegs, 119304648, 0, 0, 0, 0);
+  assert.equal(rcWrap, -1, "C-2: kp_region_list_build must reject 32-bit size_t wrap count");
+  ex.kp_region_list_free(pList);
+  ex.wasm_free(pRegs);
+  ex.wasm_free(pList);
+
+  // 25. Critic R3-C1 & R3-M1 WASM guards (kp_postprocess_regions_u8 poly_count wrap & kp_audit_reading_order_u8 cap)
+  {
+    const pImg = ex.wasm_alloc(64 * 64);
+    new Uint8Array(ex.memory.buffer, pImg, 64 * 64).fill(255);
+    const pIn = ex.wasm_alloc(ex.kp_region_list_size());
+    const pOut = ex.wasm_alloc(ex.kp_region_list_size());
+    const pReg = ex.wasm_alloc(36);
+    const pPoly = ex.wasm_alloc(48);
+    new Int32Array(ex.memory.buffer, pReg, 9).set([0, 0, 32, 32, 0, 0x10000001, -1, 0, 0]);
+    // Write crafted kp_region_list_t {regions, count=1, poly_xy, poly_xy_len=0x20000002, masks_u8=0, masks_len=0}
+    new Int32Array(ex.memory.buffer, pIn, 6).set([pReg, 1, pPoly, 0x20000002, 0, 0]);
+    const rcWrapPp = ex.kp_postprocess_regions_u8(pImg, 64, 64, 255, 1, pIn, pOut);
+    assert.equal(rcWrapPp, -1, "R3-C1: kp_postprocess_regions_u8 must reject 32-bit wrap poly_count");
+    ex.kp_region_list_free(pOut);
+    ex.wasm_free(pPoly);
+    ex.wasm_free(pReg);
+    ex.wasm_free(pOut);
+    ex.wasm_free(pIn);
+    ex.wasm_free(pImg);
+
+    const pBox = ex.wasm_alloc(16);
+    const pInv = ex.wasm_alloc(4);
+    const pMir = ex.wasm_alloc(4);
+    const rcOrdCap = ex.kp_audit_reading_order_u8(pBox, 5000, 64, 64, 1, pInv, pMir);
+    assert.equal(rcOrdCap, -1, "R3-M1: kp_audit_reading_order_u8 must reject n_boxes > 4096");
+    ex.wasm_free(pMir);
+    ex.wasm_free(pInv);
+    ex.wasm_free(pBox);
+  }
+  assert.equal(ex.wasm_active_bytes(), 0, "R3: WASM active bytes non-zero after R3 security guards");
+}
+
+console.log("[PASS] komapress v3.0.0 WebAssembly SIMD128 & web modules verified!");

@@ -13,6 +13,7 @@ import zipfile
 from collections.abc import Iterator
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 from komapress._io_safe import (
     MAX_XML_BYTES,
@@ -188,22 +189,51 @@ def _iter_epub_images(source_path: Path) -> Iterator[tuple[str, bytes]]:
 
         for img_name in ordered_imgs:
             try:
-                yield img_name, zf.read(img_name)
+                yield img_name, _read_zip_image_bounded(zf, img_name)
             except Exception as exc:
                 log.warning("Skipping unreadable EPUB image %s in %s: %s", img_name, source_path.name, exc)
 
 
+MAX_ARCHIVE_IMAGE_BYTES = 64 * 1024 * 1024  # 64 MiB per decoded image entry (zip-bomb protection)
+
+
+def _read_bounded_entry(fh: Any, max_bytes: int, label: str) -> bytes:
+    """Read an archive stream up to `max_bytes`, rejecting decompression bombs before OOM."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = fh.read(min(1024 * 1024, max_bytes - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError(f"Archive entry {label!r} exceeds maximum allowed size ({max_bytes} bytes)")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _read_zip_image_bounded(
+    zf: zipfile.ZipFile, member: str | zipfile.ZipInfo, max_bytes: int = MAX_ARCHIVE_IMAGE_BYTES
+) -> bytes:
+    info = member if isinstance(member, zipfile.ZipInfo) else zf.getinfo(member)
+    if info.file_size > max_bytes:
+        raise ValueError(f"Archive entry {info.filename!r} declared size {info.file_size} exceeds limit ({max_bytes} bytes)")
+    with zf.open(info, "r") as fh:
+        return _read_bounded_entry(fh, max_bytes, info.filename)
+
+
 def _iter_zip_images(source_path: Path) -> Iterator[tuple[str, bytes]]:
     with zipfile.ZipFile(source_path, "r") as zf:
-        names = sorted(
-            [n for n in zf.namelist() if is_valid_archive_image(normalize_archive_key(n))],
-            key=lambda n: natural_sort_key(normalize_archive_key(n)),
+        # H-PAR-09: Iterate ZipInfo entries directly so duplicate archive filenames are all preserved
+        infos = sorted(
+            [info for info in zf.infolist() if is_valid_archive_image(normalize_archive_key(info.filename))],
+            key=lambda info: natural_sort_key(normalize_archive_key(info.filename)),
         )
-        for n in names:
+        for info in infos:
             try:
-                yield n, zf.read(n)
+                yield info.filename, _read_zip_image_bounded(zf, info)
             except Exception as exc:
-                log.warning("Skipping unreadable archive entry %s in %s: %s", n, source_path.name, exc)
+                log.warning("Skipping unreadable archive entry %s in %s: %s", info.filename, source_path.name, exc)
 
 
 def _iter_pdf_images(source_path: Path, pdf_target_height: int = 1600) -> Iterator[tuple[str, bytes]]:
@@ -226,7 +256,7 @@ def _iter_pdf_images(source_path: Path, pdf_target_height: int = 1600) -> Iterat
                         scale = max(0.25, min(4.0, target_h / ph))
                         bmp = page.render(scale=scale)
                         try:
-                            pil_img = bmp.to_pil().convert("L")
+                            pil_img = bmp.to_pil().convert("RGB")
                         finally:
                             bmp.close()
                     finally:
@@ -248,7 +278,7 @@ def _iter_pdf_images(source_path: Path, pdf_target_height: int = 1600) -> Iterat
             out_prefix = str(Path(td) / "page")
             try:
                 subprocess.run(
-                    [pdftoppm, "-gray", "-png", "-r", str(dpi), "--", str(source_path.resolve()), out_prefix],
+                    [pdftoppm, "-png", "-r", str(dpi), "--", str(source_path.resolve()), out_prefix],
                     check=True,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
@@ -292,7 +322,13 @@ def _iter_cbr_images(source_path: Path) -> Iterator[tuple[str, bytes]]:
                 )
                 for n in names:
                     try:
-                        yield n, bytes(rf.read(n))
+                        rinfo = rf.getinfo(n)
+                        if getattr(rinfo, "file_size", 0) > MAX_ARCHIVE_IMAGE_BYTES:
+                            raise ValueError(
+                                f"CBR entry {n!r} declared size {rinfo.file_size} exceeds limit ({MAX_ARCHIVE_IMAGE_BYTES} bytes)"
+                            )
+                        with rf.open(n, "r") as rfh:
+                            yield n, _read_bounded_entry(rfh, MAX_ARCHIVE_IMAGE_BYTES, n)
                     except rarfile.RarCannotExec:
                         raise
                     except Exception as exc:

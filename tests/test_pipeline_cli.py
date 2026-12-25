@@ -173,3 +173,48 @@ def test_cli_formats_dither_overlay_and_skip_blank_end_to_end(tmp_path: Path, ca
     out_cbz = tmp_path / "out.cbz"
     assert cli_main(["convert", str(in_cbz), "-o", str(out_cbz), "--image-format", "webp", "--skip-blank", "-j", "1"]) == 0
     assert len(list(iter_source_images(out_cbz))) == meta.page_count
+
+
+def test_cli_v240_flags_multichapter_cover_and_validation(tmp_path: Path, capsys):
+    """Exercise all v2.4.0 CLI flags, multi-chapter keep_cover_upright, and strict config validation."""
+    p1, _ = make_grid_page(rows=2, cols=2)
+    p2, _ = make_grid_page(rows=2, cols=2, panel_fill=190)
+    cbz1 = write_synthetic_cbz(tmp_path / "ch01.cbz", [("001.png", image_to_bytes(p1, "PNG"))])
+    cbz2 = write_synthetic_cbz(tmp_path / "ch02.cbz", [("001.png", image_to_bytes(p2, "PNG"))])
+
+    out_xtch = tmp_path / "v24_flags.xtch"
+    rc = cli_main([
+        "convert", str(cbz1), str(cbz2),
+        "-o", str(out_xtch),
+        "--device", "xteink-x4",
+        "--bit-depth", "2",
+        "--dither", "hybrid_ostro",
+        "--layout", "landscape_halves",
+        "--keep-cover-upright",
+        "--spread-mode", "auto_rotate",
+        "--status-bar-top", "20",
+        "--status-bar-bottom", "20",
+        "--xth-levels", "0,64,190,255",
+        "--typography-pack",
+        "--no-descreen",
+        "--no-flat-field",
+        "--no-contrast-color",
+        "--detector", "classical",
+        "--progress-bar",
+        "-j", "2",
+    ])
+    assert rc == 0 and out_xtch.exists()
+    meta = inspect_xtc(out_xtch)
+    # Ch 1 cover is 1 upright page; Ch 2 page 0 is split into 2 landscape halves -> 3 total pages!
+    assert meta.bit_depth == 2 and meta.page_count == 3 and len(meta.chapters) == 2
+    assert meta.chapters[0].start_page == 0 and meta.chapters[0].end_page == 0
+    assert meta.chapters[1].start_page == 1 and meta.chapters[1].end_page == 2
+
+    # Invalid --xth-levels and excessive combined bezel+status-bar reserves exit cleanly with code 2
+    assert cli_main(["convert", str(cbz1), "-o", str(tmp_path / "bad_xlv.xtch"), "--xth-levels", "0,200,100,255"]) == 2
+    assert "xth_levels" in capsys.readouterr().err
+    assert cli_main([
+        "convert", str(cbz1), "-o", str(tmp_path / "bad_sb.xtc"),
+        "--width", "200", "--height", "200", "--bezel-insets", "45,0,45,0", "--status-bar-top", "20",
+    ]) == 2
+    assert "status_bar" in capsys.readouterr().err

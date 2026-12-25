@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "komapress"
-version = "2.3.0"
+version = "3.0.0"
 description = "Upright smart-panel manga & comic encoder with Ostromoukhov/hybrid 1-bit & 2-bit e-ink dithering for CrossPoint XTC/XTCH, CBZ, and EPUB 3 readers"
 readme = "README.md"
 license = "MIT"
@@ -35,9 +35,10 @@ dependencies = [
 [project.optional-dependencies]
 pdf = ["pypdfium2>=4.0"]
 cbr = ["rarfile>=4.0"]
-onnx = ["onnxruntime>=1.19"]
 all = ["pypdfium2>=4.0", "rarfile>=4.0"]
 dev = [
+    "hypothesis>=6.100",
+    "mypy>=1.11",
     "pytest>=8.0",
     "ruff>=0.6",
 ]
@@ -62,3 +63,9 @@ target-version = "py310"
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = false
+ignore_missing_imports = true
+check_untyped_defs = true

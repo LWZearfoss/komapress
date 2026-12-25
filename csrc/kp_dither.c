@@ -1,49 +1,4 @@
-#include "eink_fast.h"
-
-#if defined(__clang__)
-#pragma STDC FP_CONTRACT OFF
-#elif defined(_MSC_VER)
-#pragma fp_contract(off)
-#endif
-
-#include <limits.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-
-#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(__wasm__)
-#include <immintrin.h>
-#define KP_AVX2_DISPATCH 1
-#define KP_TARGET_AVX2 __attribute__((target("avx2")))
-static int kp_has_avx2(void) {
-    return __builtin_cpu_supports("avx2");
-}
-#else
-#define KP_AVX2_DISPATCH 0
-#endif
-
-static int round_half_even_f(float v) {
-    int i = (int)v;
-    float d = v - (float)i;
-    if (d > 0.5f) return i + 1;
-    if (d < -0.5f) return i - 1;
-    if (d == 0.5f) return (i & 1) ? (i + 1) : i;
-    if (d == -0.5f) return (i & 1) ? (i - 1) : i;
-    return i;
-}
-
-static int valid_dims(int w, int h) {
-    if (w <= 0 || h <= 0 || w > KOMAPRESS_MAX_DIM || h > KOMAPRESS_MAX_DIM) {
-        return 0;
-    }
-    size_t sw = (size_t)w;
-    size_t sh = (size_t)h;
-    if (sw > (size_t)INT_MAX / sh) {
-        return 0;
-    }
-    return 1;
-}
+#include "kp_internal.h"
 
 /*
  * Serpentine Floyd-Steinberg 1-bit dithering directly into CrossPoint XTG format:
@@ -61,7 +16,7 @@ static int floyd_serp_core(
     float strength,
     float thr
 ) {
-    if (!gray || !out || !valid_dims(w, h)) return -1;
+    if (!gray || !out || !valid_dims(w, h) || !kp_valid_dither_params(strength, thr)) return -1;
     size_t sw = (size_t)w;
     size_t row_bytes = (sw + 7u) / 8u;
     size_t buf_stride = sw + 2u;
@@ -137,7 +92,7 @@ static int floyd_serp_core(
     return 0;
 }
 
-int floyd_serp_to_xtg(
+KP_API int floyd_serp_to_xtg(
     const uint8_t *gray,
     uint8_t *out,
     int w,
@@ -148,7 +103,7 @@ int floyd_serp_to_xtg(
     return floyd_serp_core(gray, NULL, out, w, h, strength, thr);
 }
 
-int floyd_lut_to_xtg(
+KP_API int floyd_lut_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *lut256,
     uint8_t *out,
@@ -174,7 +129,7 @@ static int atkinson_serp_core(
     float strength,
     float thr
 ) {
-    if (!gray || !out || !valid_dims(w, h)) return -1;
+    if (!gray || !out || !valid_dims(w, h) || !kp_valid_dither_params(strength, thr)) return -1;
     size_t sw = (size_t)w;
     size_t row_bytes = (sw + 7u) / 8u;
     size_t buf_stride = sw + 4u;
@@ -255,7 +210,7 @@ static int atkinson_serp_core(
     return 0;
 }
 
-int atkinson_serp_to_xtg(
+KP_API int atkinson_serp_to_xtg(
     const uint8_t *gray,
     uint8_t *out,
     int w,
@@ -266,7 +221,7 @@ int atkinson_serp_to_xtg(
     return atkinson_serp_core(gray, NULL, out, w, h, strength, thr);
 }
 
-int atkinson_lut_to_xtg(
+KP_API int atkinson_lut_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *lut256,
     uint8_t *out,
@@ -334,7 +289,7 @@ static int ostromoukhov_serp_core(
     float strength,
     float thr
 ) {
-    if (!gray || !out || !valid_dims(w, h)) return -1;
+    if (!gray || !out || !valid_dims(w, h) || !kp_valid_dither_params(strength, thr)) return -1;
     size_t sw = (size_t)w;
     size_t row_bytes = (sw + 7u) / 8u;
     size_t buf_stride = sw + 2u;
@@ -373,18 +328,20 @@ static int ostromoukhov_serp_core(
             uint8_t acc = 0;
             for (int x = 0; x < w; x++) {
                 int iv = (int)(lut256 ? lut256[src_row[x]] : src_row[x]);
-                int32_t old_p = (int32_t)((uint32_t)iv << 16) + cur[x + 1] + carry;
-                int is_w = (old_p >= thr_fp);
+                int64_t old_p = ((int64_t)iv << 16) + (int64_t)cur[x + 1] + (int64_t)carry;
+                int is_w = (old_p >= (int64_t)thr_fp);
                 acc = (uint8_t)((acc << 1) | (uint8_t)is_w);
                 if ((x & 7) == 7) {
                     out_row[x >> 3] = acc;
                     acc = 0;
                 }
-                int32_t err = old_p - (is_w ? (255 * 65536) : 0);
+                int64_t err = old_p - (is_w ? (255LL * 65536LL) : 0LL);
+                if (err > 1024LL * 65536LL) err = 1024LL * 65536LL;
+                else if (err < -1024LL * 65536LL) err = -1024LL * 65536LL;
                 const int32_t *wt = w_tbl[iv];
-                carry = (int32_t)(((int64_t)err * (int64_t)wt[0]) / 65536);
-                nxt[x] = e_cur + (int32_t)(((int64_t)err * (int64_t)wt[1]) / 65536);
-                e_cur = (int32_t)(((int64_t)err * (int64_t)wt[2]) / 65536);
+                carry = (int32_t)((err * (int64_t)wt[0]) / 65536LL);
+                nxt[x] = (int32_t)((int64_t)e_cur + (err * (int64_t)wt[1]) / 65536LL);
+                e_cur = (int32_t)((err * (int64_t)wt[2]) / 65536LL);
             }
             if ((w & 7) != 0) {
                 out_row[w >> 3] = (uint8_t)(acc << (8 - (w & 7)));
@@ -395,8 +352,8 @@ static int ostromoukhov_serp_core(
             uint8_t bit = (uint8_t)(0x80u >> ((w - 1) & 7));
             for (int x = w - 1; x >= 0; x--) {
                 int iv = (int)(lut256 ? lut256[src_row[x]] : src_row[x]);
-                int32_t old_p = (int32_t)((uint32_t)iv << 16) + cur[x + 1] + carry;
-                int is_w = (old_p >= thr_fp);
+                int64_t old_p = ((int64_t)iv << 16) + (int64_t)cur[x + 1] + (int64_t)carry;
+                int is_w = (old_p >= (int64_t)thr_fp);
                 if (is_w) acc |= bit;
                 if ((x & 7) == 0) {
                     out_row[x >> 3] = acc;
@@ -405,11 +362,13 @@ static int ostromoukhov_serp_core(
                 } else {
                     bit = (uint8_t)(bit << 1);
                 }
-                int32_t err = old_p - (is_w ? (255 * 65536) : 0);
+                int64_t err = old_p - (is_w ? (255LL * 65536LL) : 0LL);
+                if (err > 1024LL * 65536LL) err = 1024LL * 65536LL;
+                else if (err < -1024LL * 65536LL) err = -1024LL * 65536LL;
                 const int32_t *wt = w_tbl[iv];
-                carry = (int32_t)(((int64_t)err * (int64_t)wt[0]) / 65536);
-                nxt[x + 2] = e_cur + (int32_t)(((int64_t)err * (int64_t)wt[1]) / 65536);
-                e_cur = (int32_t)(((int64_t)err * (int64_t)wt[2]) / 65536);
+                carry = (int32_t)((err * (int64_t)wt[0]) / 65536LL);
+                nxt[x + 2] = (int32_t)((int64_t)e_cur + (err * (int64_t)wt[1]) / 65536LL);
+                e_cur = (int32_t)((err * (int64_t)wt[2]) / 65536LL);
             }
             nxt[1] = e_cur;
         }
@@ -423,7 +382,7 @@ static int ostromoukhov_serp_core(
     return 0;
 }
 
-int ostromoukhov_serp_to_xtg(
+KP_API int ostromoukhov_serp_to_xtg(
     const uint8_t *gray,
     uint8_t *out,
     int w,
@@ -434,7 +393,7 @@ int ostromoukhov_serp_to_xtg(
     return ostromoukhov_serp_core(gray, NULL, out, w, h, strength, thr);
 }
 
-int ostromoukhov_lut_to_xtg(
+KP_API int ostromoukhov_lut_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *lut256,
     uint8_t *out,
@@ -1171,7 +1130,7 @@ static int apply_bubble_clean_to_xtg(
     return apply_bubble_clean_scalar(raw_gray, out, w, h);
 }
 
-int hybrid_floyd_lut_to_xtg(
+KP_API int hybrid_floyd_lut_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *lut256,
     uint8_t *out,
@@ -1185,7 +1144,7 @@ int hybrid_floyd_lut_to_xtg(
     return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
 }
 
-int hybrid_ostro_lut_to_xtg(
+KP_API int hybrid_ostro_lut_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *lut256,
     uint8_t *out,
@@ -1199,7 +1158,7 @@ int hybrid_ostro_lut_to_xtg(
     return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
 }
 
-int hybrid_bubble_clean_to_xtg(
+KP_API int hybrid_bubble_clean_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *gamma_gray,
     uint8_t *out,
@@ -1215,7 +1174,7 @@ int hybrid_bubble_clean_to_xtg(
     return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
 }
 
-int hybrid_ostromoukhov_bubble_clean_to_xtg(
+KP_API int hybrid_ostromoukhov_bubble_clean_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *gamma_gray,
     uint8_t *out,
@@ -1231,7 +1190,7 @@ int hybrid_ostromoukhov_bubble_clean_to_xtg(
     return apply_bubble_clean_to_xtg(raw_gray, out, w, h);
 }
 
-int atkinson_bubble_clean_to_xtg(
+KP_API int atkinson_bubble_clean_to_xtg(
     const uint8_t *raw_gray,
     const uint8_t *gamma_gray,
     uint8_t *out,
@@ -1250,14 +1209,14 @@ int atkinson_bubble_clean_to_xtg(
  * - CrossPoint LUT pixel value pv = (bit1 << 1) | bit2:
  *     0 -> White (255), 1 -> DarkGrey (85), 2 -> LightGrey (170), 3 -> Black (0)
  */
-int floyd_serp_to_xth(
+KP_API int floyd_serp_to_xth(
     const uint8_t *gray,
     uint8_t *out,
     int w,
     int h,
     float strength
 ) {
-    if (!gray || !out || !valid_dims(w, h)) return -1;
+    if (!gray || !out || !valid_dims(w, h) || !kp_is_finite_f(strength) || strength < 0.0f || strength > 1.0f) return -1;
     size_t sw = (size_t)w;
     size_t sh = (size_t)h;
     size_t col_bytes = (sh + 7u) / 8u;
@@ -1333,1346 +1292,773 @@ int floyd_serp_to_xth(
     return 0;
 }
 
-/*
- * Single-pass row-major projection & tight bbox trim over [x0, y0, x1, y1).
- * Replaces 6 separate NumPy reductions (any/sum axis 0/1) with one L1-friendly linear scan.
- */
-#if KP_AVX2_DISPATCH
-static KP_TARGET_AVX2 void box_project_flush_u8_to_i32_avx2(const uint8_t *acc, int *dst, int bw) {
-    int c = 0;
-    for (; c <= bw - 8; c += 8) {
-        __m128i b8 = _mm_loadl_epi64((const __m128i *)(acc + c));
-        __m256i i8 = _mm256_cvtepu8_epi32(b8);
-        __m256i cur = _mm256_loadu_si256((const __m256i *)(dst + c));
-        _mm256_storeu_si256((__m256i *)(dst + c), _mm256_add_epi32(cur, i8));
-    }
-    for (; c < bw; c++) dst[c] += (int)acc[c];
-}
-
-static KP_TARGET_AVX2 int box_project_u8_avx2(
-    const uint8_t *content_mask,
-    const uint8_t *dark_mask,
-    int img_w,
-    int x0,
-    int y0,
-    int bw,
-    int bh,
-    int do_dark,
-    int *row_sums,
-    int *col_sums,
-    int *dark_row_sums,
-    int *dark_col_sums,
-    int *out_ty0,
-    int *out_ty1
-) {
-    uint8_t stack_c[2048];
-    uint8_t stack_d[2048];
-    uint8_t *acc_c = (bw <= 2048) ? stack_c : (uint8_t *)malloc((size_t)bw);
-    uint8_t *acc_d = (!do_dark) ? NULL : ((bw <= 2048) ? stack_d : (uint8_t *)malloc((size_t)bw));
-    if (!acc_c || (do_dark && !acc_d)) {
-        if (acc_c && acc_c != stack_c) free(acc_c);
-        if (acc_d && acc_d != stack_d) free(acc_d);
-        return -1;
-    }
-
-    size_t sw = (size_t)img_w;
-    __m256i vzero = _mm256_setzero_si256();
-    __m256i vones = _mm256_set1_epi8(1);
-    int ty0 = -1, ty1 = -1;
-
-    for (int r0 = 0; r0 < bh; r0 += 255) {
-        int r_end = r0 + 255;
-        if (r_end > bh) r_end = bh;
-        memset(acc_c, 0, (size_t)bw);
-        if (do_dark) memset(acc_d, 0, (size_t)bw);
-
-        if (do_dark) {
-            for (int r = r0; r < r_end; r++) {
-                const uint8_t *crow = content_mask + (size_t)(y0 + r) * sw + (size_t)x0;
-                const uint8_t *drow = dark_mask    + (size_t)(y0 + r) * sw + (size_t)x0;
-                __m256i vrsum = _mm256_setzero_si256();
-                __m256i vdsum = _mm256_setzero_si256();
-                int c = 0;
-                for (; c <= bw - 32; c += 32) {
-                    __m256i vc = _mm256_loadu_si256((const __m256i *)(crow + c));
-                    __m256i vd = _mm256_loadu_si256((const __m256i *)(drow + c));
-                    __m256i vcnz = _mm256_andnot_si256(_mm256_cmpeq_epi8(vc, vzero), vones);
-                    __m256i vdnz = _mm256_andnot_si256(_mm256_cmpeq_epi8(vd, vzero), vones);
-                    __m256i vac = _mm256_loadu_si256((const __m256i *)(acc_c + c));
-                    __m256i vad = _mm256_loadu_si256((const __m256i *)(acc_d + c));
-                    _mm256_storeu_si256((__m256i *)(acc_c + c), _mm256_add_epi8(vac, vcnz));
-                    _mm256_storeu_si256((__m256i *)(acc_d + c), _mm256_add_epi8(vad, vdnz));
-                    vrsum = _mm256_add_epi64(vrsum, _mm256_sad_epu8(vcnz, vzero));
-                    vdsum = _mm256_add_epi64(vdsum, _mm256_sad_epu8(vdnz, vzero));
-                }
-                __m128i sr = _mm_add_epi64(_mm256_castsi256_si128(vrsum), _mm256_extracti128_si256(vrsum, 1));
-                __m128i sd = _mm_add_epi64(_mm256_castsi256_si128(vdsum), _mm256_extracti128_si256(vdsum, 1));
-                int rsum = (int)(_mm_cvtsi128_si64(sr) + _mm_cvtsi128_si64(_mm_srli_si128(sr, 8)));
-                int dsum = (int)(_mm_cvtsi128_si64(sd) + _mm_cvtsi128_si64(_mm_srli_si128(sd, 8)));
-                for (; c < bw; c++) {
-                    uint8_t cv = (uint8_t)(crow[c] != 0);
-                    uint8_t dv = (uint8_t)(drow[c] != 0);
-                    rsum += (int)cv;
-                    dsum += (int)dv;
-                    acc_c[c] = (uint8_t)(acc_c[c] + cv);
-                    acc_d[c] = (uint8_t)(acc_d[c] + dv);
-                }
-                row_sums[r] = rsum;
-                dark_row_sums[r] = dsum;
-                if (rsum > 0) {
-                    if (ty0 < 0) ty0 = r;
-                    ty1 = r;
-                }
-            }
-            box_project_flush_u8_to_i32_avx2(acc_c, col_sums, bw);
-            box_project_flush_u8_to_i32_avx2(acc_d, dark_col_sums, bw);
-        } else {
-            for (int r = r0; r < r_end; r++) {
-                const uint8_t *crow = content_mask + (size_t)(y0 + r) * sw + (size_t)x0;
-                __m256i vrsum = _mm256_setzero_si256();
-                int c = 0;
-                for (; c <= bw - 32; c += 32) {
-                    __m256i vc = _mm256_loadu_si256((const __m256i *)(crow + c));
-                    __m256i vcnz = _mm256_andnot_si256(_mm256_cmpeq_epi8(vc, vzero), vones);
-                    __m256i vac = _mm256_loadu_si256((const __m256i *)(acc_c + c));
-                    _mm256_storeu_si256((__m256i *)(acc_c + c), _mm256_add_epi8(vac, vcnz));
-                    vrsum = _mm256_add_epi64(vrsum, _mm256_sad_epu8(vcnz, vzero));
-                }
-                __m128i sr = _mm_add_epi64(_mm256_castsi256_si128(vrsum), _mm256_extracti128_si256(vrsum, 1));
-                int rsum = (int)(_mm_cvtsi128_si64(sr) + _mm_cvtsi128_si64(_mm_srli_si128(sr, 8)));
-                for (; c < bw; c++) {
-                    uint8_t cv = (uint8_t)(crow[c] != 0);
-                    rsum += (int)cv;
-                    acc_c[c] = (uint8_t)(acc_c[c] + cv);
-                }
-                row_sums[r] = rsum;
-                if (rsum > 0) {
-                    if (ty0 < 0) ty0 = r;
-                    ty1 = r;
-                }
-            }
-            box_project_flush_u8_to_i32_avx2(acc_c, col_sums, bw);
-        }
-    }
-
-    if (acc_c != stack_c) free(acc_c);
-    if (acc_d && acc_d != stack_d) free(acc_d);
-    *out_ty0 = ty0;
-    *out_ty1 = ty1;
-    return 0;
-}
-#endif
-
-int box_project_u8(
-    const uint8_t *content_mask,
-    const uint8_t *dark_mask,
-    int img_w,
-    int img_h,
-    int x0,
-    int y0,
-    int x1,
-    int y1,
-    int *row_sums,
-    int *col_sums,
-    int *dark_row_sums,
-    int *dark_col_sums,
-    int *out_trim
-) {
-    if (!content_mask || !row_sums || !col_sums || !out_trim) return -1;
-    if (!valid_dims(img_w, img_h)) return -1;
-    if (x0 < 0 || y0 < 0 || x1 > img_w || y1 > img_h || x1 <= x0 || y1 <= y0) return -1;
-
-    int bw = x1 - x0;
-    int bh = y1 - y0;
-    size_t sw = (size_t)img_w;
-
-    memset(col_sums, 0, (size_t)bw * sizeof(int));
-    int do_dark = (dark_mask != NULL && dark_row_sums != NULL && dark_col_sums != NULL);
-    if (do_dark) {
-        memset(dark_col_sums, 0, (size_t)bw * sizeof(int));
-    }
-
-    int ty0 = -1, ty1 = -1;
-#if KP_AVX2_DISPATCH
-    if (bw >= 32 && kp_has_avx2()) {
-        if (box_project_u8_avx2(
-                content_mask, dark_mask, img_w, x0, y0, bw, bh, do_dark,
-                row_sums, col_sums, dark_row_sums, dark_col_sums, &ty0, &ty1
-            ) == 0) {
-            goto done_project;
-        }
-        memset(col_sums, 0, (size_t)bw * sizeof(int));
-        if (do_dark) memset(dark_col_sums, 0, (size_t)bw * sizeof(int));
-    }
-#endif
-    if (do_dark) {
-        for (int r = 0; r < bh; r++) {
-            const uint8_t *crow = content_mask + (size_t)(y0 + r) * sw + (size_t)x0;
-            const uint8_t *drow = dark_mask    + (size_t)(y0 + r) * sw + (size_t)x0;
-            int rsum = 0;
-            int dsum = 0;
-            for (int c = 0; c < bw; c++) {
-                int cv = (crow[c] != 0);
-                int dv = (drow[c] != 0);
-                rsum += cv;
-                dsum += dv;
-                col_sums[c] += cv;
-                dark_col_sums[c] += dv;
-            }
-            row_sums[r] = rsum;
-            dark_row_sums[r] = dsum;
-            if (rsum > 0) {
-                if (ty0 < 0) ty0 = r;
-                ty1 = r;
-            }
-        }
-    } else {
-        for (int r = 0; r < bh; r++) {
-            const uint8_t *crow = content_mask + (size_t)(y0 + r) * sw + (size_t)x0;
-            int rsum = 0;
-            for (int c = 0; c < bw; c++) {
-                int cv = (crow[c] != 0);
-                rsum += cv;
-                col_sums[c] += cv;
-            }
-            row_sums[r] = rsum;
-            if (rsum > 0) {
-                if (ty0 < 0) ty0 = r;
-                ty1 = r;
-            }
-        }
-    }
-
-#if KP_AVX2_DISPATCH
-done_project:
-#endif
-    if (ty0 < 0) {
-        out_trim[0] = out_trim[1] = out_trim[2] = out_trim[3] = 0;
-        return 0;
-    }
-
-    int tx0 = 0;
-    while (tx0 < bw && col_sums[tx0] == 0) tx0++;
-    int tx1 = bw - 1;
-    while (tx1 > tx0 && col_sums[tx1] == 0) tx1--;
-
-    out_trim[0] = x0 + tx0;
-    out_trim[1] = y0 + ty0;
-    out_trim[2] = x0 + tx1 + 1;
-    out_trim[3] = y0 + ty1 + 1;
-    return 1;
-}
 
 /*
- * Fast 8-connected component bounding-box extractor.
- * Writes [minx, miny, maxx_incl, maxy_incl] into out_boxes. Returns count or -1 on error.
+ * 2-bit XTH Bubble-Clean overlay: preserves pure white (pv=0) speech-bubble paper and crisp pure black (pv=3)
+ * lettering inside bright bubbles + crisp white-on-black dark-box captions while leaving 4-level art untouched.
  */
-int cc_find_bboxes(
-    const uint8_t *mask,
-    int w,
-    int h,
-    int min_side,
-    int min_area,
-    int *out_boxes,
-    int max_boxes
-) {
-    if (!mask || !out_boxes || !valid_dims(w, h) || max_boxes <= 0) return -1;
-    size_t sw = (size_t)w;
-    size_t sh = (size_t)h;
-    size_t n = sw * sh;
-    if (n > SIZE_MAX / sizeof(int)) return -1;
-
-    uint8_t *seen = (uint8_t *)calloc(n, 1);
-    int *stack = (int *)malloc(n * sizeof(int));
-    if (!seen || !stack) {
-        free(seen);
-        free(stack);
-        return -1;
-    }
-
-    int count = 0;
-    for (int sy = 0; sy < h; sy++) {
-        size_t row = (size_t)sy * sw;
-        for (int sx = 0; sx < w; sx++) {
-            size_t start = row + (size_t)sx;
-            if (!mask[start] || seen[start]) continue;
-
-            int top = 0;
-            stack[top++] = (int)start;
-            seen[start] = 1;
-            int mnx = sx, mxx = sx, mny = sy, mxy = sy;
-
-            while (top > 0) {
-                int p = stack[--top];
-                int py = p / w;
-                int px = p - py * w;
-                if (px < mnx) mnx = px;
-                if (px > mxx) mxx = px;
-                if (py < mny) mny = py;
-                if (py > mxy) mxy = py;
-
-                int y0 = (py > 0) ? py - 1 : 0;
-                int y1 = (py + 1 < h) ? py + 1 : h - 1;
-                int x0 = (px > 0) ? px - 1 : 0;
-                int x1 = (px + 1 < w) ? px + 1 : w - 1;
-                for (int ny = y0; ny <= y1; ny++) {
-                    size_t nrow = (size_t)ny * sw;
-                    for (int nx = x0; nx <= x1; nx++) {
-                        size_t q = nrow + (size_t)nx;
-                        if (mask[q] && !seen[q]) {
-                            seen[q] = 1;
-                            stack[top++] = (int)q;
-                        }
-                    }
-                }
-            }
-
-            int bw = mxx - mnx + 1;
-            int bh = mxy - mny + 1;
-            int mside = (bw < bh) ? bw : bh;
-            if (mside >= min_side && (long long)bw * (long long)bh >= (long long)min_area) {
-                if (count < max_boxes) {
-                    out_boxes[count * 4 + 0] = mnx;
-                    out_boxes[count * 4 + 1] = mny;
-                    out_boxes[count * 4 + 2] = mxx;
-                    out_boxes[count * 4 + 3] = mxy;
-                    count++;
-                }
-            }
-        }
-    }
-
-    free(seen);
-    free(stack);
-    return count;
-}
-
-/*
- * Downsample sub-box [x0, y0, x1, y1) by integer `step` (block-OR) in C and extract 8-CC bboxes
- * directly in full-page half-open coordinates [bx0, by0, bx1, by1).
- */
-int cc_find_bboxes_subbox_ds(
-    const uint8_t *mask,
-    int img_w,
-    int img_h,
-    int x0,
-    int y0,
-    int x1,
-    int y1,
-    int step,
-    int min_side_ds,
-    int min_area_ds,
-    int *out_boxes,
-    int max_boxes
-) {
-    if (!mask || !out_boxes || !valid_dims(img_w, img_h) || step <= 0 || step > 64 || max_boxes <= 0) {
-        return -1;
-    }
-    if (x0 < 0 || y0 < 0 || x1 > img_w || y1 > img_h || x1 <= x0 || y1 <= y0) {
-        return -1;
-    }
-    int bw = x1 - x0;
-    int bh = y1 - y0;
-    int sw_ds = (bw + step - 1) / step;
-    int sh_ds = (bh + step - 1) / step;
-    if (!valid_dims(sw_ds, sh_ds)) return -1;
-
-    size_t ds_n = (size_t)sw_ds * (size_t)sh_ds;
-    uint8_t *ds = (uint8_t *)calloc(ds_n, 1);
-    if (!ds) return -1;
-
-    size_t stride = (size_t)img_w;
-    for (int r = 0; r < bh; r++) {
-        const uint8_t *src = mask + (size_t)(y0 + r) * stride + (size_t)x0;
-        uint8_t *dst = ds + (size_t)(r / step) * (size_t)sw_ds;
-        for (int c = 0; c < bw; c++) {
-            if (src[c]) {
-                dst[c / step] = 1;
-            }
-        }
-    }
-
-    int n_found = cc_find_bboxes(ds, sw_ds, sh_ds, min_side_ds, min_area_ds, out_boxes, max_boxes);
-    free(ds);
-    if (n_found < 0) return -1;
-
-    for (int k = 0; k < n_found; k++) {
-        int mnx = out_boxes[k * 4 + 0];
-        int mny = out_boxes[k * 4 + 1];
-        int mxx = out_boxes[k * 4 + 2];
-        int mxy = out_boxes[k * 4 + 3];
-        int bx0 = x0 + mnx * step;
-        int by0 = y0 + mny * step;
-        int bx1 = x0 + (mxx + 1) * step;
-        int by1 = y0 + (mxy + 1) * step;
-        if (bx1 > x1) bx1 = x1;
-        if (by1 > y1) by1 = y1;
-        out_boxes[k * 4 + 0] = bx0;
-        out_boxes[k * 4 + 1] = by0;
-        out_boxes[k * 4 + 2] = bx1;
-        out_boxes[k * 4 + 3] = by1;
-    }
-    return n_found;
-}
-
-/*
- * Full-resolution 8-connected component labeling with per-component [x0, y0, x1, y1, pixel_count].
- */
-int cc_label_u8(
-    const uint8_t *mask,
-    int w,
-    int h,
-    int32_t *out_labels,
-    int *out_bboxes,
-    int max_bboxes
-) {
-    if (!mask || !out_labels || !valid_dims(w, h) || max_bboxes < 0) return -1;
-    if (max_bboxes > 0 && !out_bboxes) return -1;
-
-    size_t sw = (size_t)w;
-    size_t sh = (size_t)h;
-    size_t n = sw * sh;
-    if (n > SIZE_MAX / sizeof(int) || n > SIZE_MAX / sizeof(int32_t)) return -1;
-
-    int *stack = (int *)malloc(n * sizeof(int));
-    if (!stack) return -1;
-
-    memset(out_labels, 0, n * sizeof(int32_t));
-
-    int32_t label = 0;
-    for (int sy = 0; sy < h; sy++) {
-        size_t row = (size_t)sy * sw;
-        for (int sx = 0; sx < w; sx++) {
-            size_t start = row + (size_t)sx;
-            if (!mask[start] || out_labels[start] != 0) continue;
-
-            label++;
-            int top = 0;
-            stack[top++] = (int)start;
-            out_labels[start] = label;
-            int mnx = sx, mxx = sx, mny = sy, mxy = sy;
-            int cnt = 0;
-
-            while (top > 0) {
-                int p = stack[--top];
-                cnt++;
-                int py = p / w;
-                int px = p - py * w;
-                if (px < mnx) mnx = px;
-                if (px > mxx) mxx = px;
-                if (py < mny) mny = py;
-                if (py > mxy) mxy = py;
-
-                int y0 = (py > 0) ? py - 1 : 0;
-                int y1 = (py + 1 < h) ? py + 1 : h - 1;
-                int x0 = (px > 0) ? px - 1 : 0;
-                int x1 = (px + 1 < w) ? px + 1 : w - 1;
-                for (int ny = y0; ny <= y1; ny++) {
-                    size_t nrow = (size_t)ny * sw;
-                    for (int nx = x0; nx <= x1; nx++) {
-                        size_t q = nrow + (size_t)nx;
-                        if (mask[q] && out_labels[q] == 0) {
-                            out_labels[q] = label;
-                            stack[top++] = (int)q;
-                        }
-                    }
-                }
-            }
-
-            if (label <= max_bboxes) {
-                size_t bi = (size_t)(label - 1) * 5u;
-                out_bboxes[bi + 0u] = mnx;
-                out_bboxes[bi + 1u] = mny;
-                out_bboxes[bi + 2u] = mxx + 1;
-                out_bboxes[bi + 3u] = mxy + 1;
-                out_bboxes[bi + 4u] = cnt;
-            }
-        }
-    }
-
-    free(stack);
-    return (int)label;
-}
-
-/*
- * Exact 4-connected exterior flood-fill (discrete Jordan-curve interior/hole fill).
- * Writes out_interior[i] = 1 for barrier pixels and enclosed interior, 0 for reachable exterior.
- */
-int flood_fill_exterior_u8(
-    const uint8_t *barrier,
-    const uint8_t *seeds,
-    uint8_t *out_interior,
+static int apply_bubble_clean_to_xth(
+    const uint8_t *raw_gray,
+    const uint8_t *lut256,
+    uint8_t *out,
     int w,
     int h
 ) {
-    if (!barrier || !out_interior || !valid_dims(w, h)) return -1;
-
     size_t sw = (size_t)w;
     size_t sh = (size_t)h;
-    size_t n = sw * sh;
-    if (n > SIZE_MAX / sizeof(int)) return -1;
+    size_t col_bytes = (sh + 7u) / 8u;
+    size_t plane_size = sw * col_bytes;
+    uint8_t *plane1 = out;
+    uint8_t *plane2 = out + plane_size;
 
-    int *queue = (int *)malloc(n * sizeof(int));
-    if (!queue) return -1;
+    const int r_big = 5;
+    size_t stride_ii = sw + 1u;
+    if (sh + 1u > SIZE_MAX / stride_ii / sizeof(int32_t)) return -1;
+    int32_t *ii_w = (int32_t *)calloc((sh + 1u) * stride_ii, sizeof(int32_t));
+    int32_t *ii_b = (int32_t *)calloc((sh + 1u) * stride_ii, sizeof(int32_t));
+    int32_t *ii_d = (int32_t *)calloc((sh + 1u) * stride_ii, sizeof(int32_t));
+    int32_t *ii_l = (int32_t *)calloc((sh + 1u) * stride_ii, sizeof(int32_t));
+    if (!ii_w || !ii_b || !ii_d || !ii_l) {
+        free(ii_w); free(ii_b); free(ii_d); free(ii_l);
+        return -1;
+    }
 
-    memset(out_interior, 1, n);
-    int head = 0;
-    int tail = 0;
-
-    if (seeds != NULL) {
-        for (size_t i = 0; i < n; i++) {
-            if (seeds[i] && !barrier[i]) {
-                out_interior[i] = 0;
-                queue[tail++] = (int)i;
-            }
-        }
-    } else {
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = raw_gray + (size_t)y * sw;
+        size_t cur_r = (size_t)(y + 1) * stride_ii;
+        size_t prv_r = (size_t)y * stride_ii;
+        int32_t sw_a = 0, sb_a = 0, sd_a = 0, sl_a = 0;
         for (int x = 0; x < w; x++) {
-            size_t top_i = (size_t)x;
-            if (!barrier[top_i] && out_interior[top_i]) {
-                out_interior[top_i] = 0;
-                queue[tail++] = (int)top_i;
-            }
-            size_t bot_i = (size_t)(h - 1) * sw + (size_t)x;
-            if (!barrier[bot_i] && out_interior[bot_i]) {
-                out_interior[bot_i] = 0;
-                queue[tail++] = (int)bot_i;
-            }
+            uint8_t v = lut256 ? lut256[row[x]] : row[x];
+            sw_a += (v >= 235u) ? 1 : 0;
+            sb_a += (v <= 30u) ? 1 : 0;
+            sd_a += (v < 95u) ? 1 : 0;
+            sl_a += (v > 175u) ? 1 : 0;
+            ii_w[cur_r + (size_t)(x + 1)] = ii_w[prv_r + (size_t)(x + 1)] + sw_a;
+            ii_b[cur_r + (size_t)(x + 1)] = ii_b[prv_r + (size_t)(x + 1)] + sb_a;
+            ii_d[cur_r + (size_t)(x + 1)] = ii_d[prv_r + (size_t)(x + 1)] + sd_a;
+            ii_l[cur_r + (size_t)(x + 1)] = ii_l[prv_r + (size_t)(x + 1)] + sl_a;
         }
-        for (int y = 1; y < h - 1; y++) {
-            size_t l_i = (size_t)y * sw;
-            if (!barrier[l_i] && out_interior[l_i]) {
-                out_interior[l_i] = 0;
-                queue[tail++] = (int)l_i;
+    }
+
+    for (int y = 0; y < h; y++) {
+        const uint8_t *row = raw_gray + (size_t)y * sw;
+        size_t byte_in_col = (size_t)(y >> 3);
+        uint8_t bit_mask = (uint8_t)(0x80u >> (y & 7));
+        uint8_t inv_mask = (uint8_t)(~bit_mask);
+        int y0 = (y - r_big > 0) ? (y - r_big) : 0;
+        int y1 = (y + r_big + 1 < h) ? (y + r_big + 1) : h;
+        int y0_3 = (y > 0) ? (y - 1) : 0;
+        int y1_3 = (y + 2 < h) ? (y + 2) : h;
+        size_t r0 = (size_t)y0 * stride_ii;
+        size_t r1 = (size_t)y1 * stride_ii;
+        size_t r0_3 = (size_t)y0_3 * stride_ii;
+        size_t r1_3 = (size_t)y1_3 * stride_ii;
+
+        for (int x = 0; x < w; x++) {
+            int x0 = (x - r_big > 0) ? (x - r_big) : 0;
+            int x1 = (x + r_big + 1 < w) ? (x + r_big + 1) : w;
+            int area = (y1 - y0) * (x1 - x0);
+            int wc = ii_w[r1 + (size_t)x1] - ii_w[r0 + (size_t)x1] - ii_w[r1 + (size_t)x0] + ii_w[r0 + (size_t)x0];
+            int bc = ii_b[r1 + (size_t)x1] - ii_b[r0 + (size_t)x1] - ii_b[r1 + (size_t)x0] + ii_b[r0 + (size_t)x0];
+            int d_big = ii_d[r1 + (size_t)x1] - ii_d[r0 + (size_t)x1] - ii_d[r1 + (size_t)x0] + ii_d[r0 + (size_t)x0];
+            int l_big = ii_l[r1 + (size_t)x1] - ii_l[r0 + (size_t)x1] - ii_l[r1 + (size_t)x0] + ii_l[r0 + (size_t)x0];
+
+            int x0_3 = (x > 0) ? (x - 1) : 0;
+            int x1_3 = (x + 2 < w) ? (x + 2) : w;
+            int d3 = ii_d[r1_3 + (size_t)x1_3] - ii_d[r0_3 + (size_t)x1_3] - ii_d[r1_3 + (size_t)x0_3] + ii_d[r0_3 + (size_t)x0_3];
+            int l3 = ii_l[r1_3 + (size_t)x1_3] - ii_l[r0_3 + (size_t)x1_3] - ii_l[r1_3 + (size_t)x0_3] + ii_l[r0_3 + (size_t)x0_3];
+
+            uint8_t v = lut256 ? lut256[row[x]] : row[x];
+            int force_pv = -1;
+            if (wc * 100 >= area * 52 && d_big > 0) {
+                /* Inside bright speech bubble with real text contrast: preserve white paper & crisp dark glyph cores,
+                 * while leaving intermediate 4-level anti-aliasing fringes (95..224) untouched. */
+                if (v >= 225u) {
+                    force_pv = 0;
+                } else if (d3 > 0 && v < 95u) {
+                    force_pv = 3;
+                }
+            } else if (bc * 100 >= area * 55 && l_big > 0) {
+                /* Inside solid dark caption box with real light text contrast: preserve deep black & crisp white cores. */
+                if (v <= 35u) {
+                    force_pv = 3;
+                } else if (l3 > 0 && v > 175u) {
+                    force_pv = 0;
+                }
             }
-            size_t r_i = (size_t)y * sw + (size_t)(w - 1);
-            if (!barrier[r_i] && out_interior[r_i]) {
-                out_interior[r_i] = 0;
-                queue[tail++] = (int)r_i;
+            if (force_pv >= 0) {
+                size_t off = (size_t)(w - 1 - x) * col_bytes + byte_in_col;
+                if (force_pv & 2) plane1[off] |= bit_mask; else plane1[off] &= inv_mask;
+                if (force_pv & 1) plane2[off] |= bit_mask; else plane2[off] &= inv_mask;
             }
         }
     }
 
-    while (head < tail) {
-        int p = queue[head++];
-        int py = p / w;
-        int px = p - py * w;
-        if (px > 0) {
-            int q = p - 1;
-            if (!barrier[q] && out_interior[q]) {
-                out_interior[q] = 0;
-                queue[tail++] = q;
-            }
-        }
-        if (px + 1 < w) {
-            int q = p + 1;
-            if (!barrier[q] && out_interior[q]) {
-                out_interior[q] = 0;
-                queue[tail++] = q;
-            }
-        }
-        if (py > 0) {
-            int q = p - w;
-            if (!barrier[q] && out_interior[q]) {
-                out_interior[q] = 0;
-                queue[tail++] = q;
-            }
-        }
-        if (py + 1 < h) {
-            int q = p + w;
-            if (!barrier[q] && out_interior[q]) {
-                out_interior[q] = 0;
-                queue[tail++] = q;
-            }
-        }
-    }
-
-    free(queue);
+    free(ii_w); free(ii_b); free(ii_d); free(ii_l);
     return 0;
 }
 
-/* Zero-copy 4-way unrolled 256-bin histogram over sub-rectangle [x0..x1) x [y0..y1). */
-int hist_u8_rect(
-    const uint8_t *gray,
-    int w,
-    int h,
-    int x0,
-    int y0,
-    int x1,
-    int y1,
-    int32_t *hist256
-) {
-    if (!gray || !hist256 || !valid_dims(w, h)) return -1;
-    if (x0 < 0 || y0 < 0 || x1 > w || y1 > h || x0 >= x1 || y0 >= y1) return -1;
-
-    int32_t h0[256], h1[256], h2[256], h3[256];
-    memset(h0, 0, sizeof(h0));
-    memset(h1, 0, sizeof(h1));
-    memset(h2, 0, sizeof(h2));
-    memset(h3, 0, sizeof(h3));
-
-    size_t sw = (size_t)w;
-    int bw = x1 - x0;
-    int bw4 = bw & ~3;
-    for (int y = y0; y < y1; y++) {
-        const uint8_t *restrict row = gray + (size_t)y * sw + (size_t)x0;
-        int x = 0;
-        for (; x < bw4; x += 4) {
-            h0[row[x]]++;
-            h1[row[x + 1]]++;
-            h2[row[x + 2]]++;
-            h3[row[x + 3]]++;
-        }
-        for (; x < bw; x++) {
-            h0[row[x]]++;
-        }
-    }
-    for (int i = 0; i < 256; i++) {
-        hist256[i] = h0[i] + h1[i] + h2[i] + h3[i];
-    }
-    return 0;
-}
-
-int lut_apply_u8(
-    const uint8_t *src,
+/*
+ * Unified 2-bit XTH dithering (Floyd, Ostromoukhov 2001, Atkinson, Hybrid-Floyd, Hybrid-Ostro)
+ * with fused gamma LUT and optional calibrated 4-level reflectance centroids.
+ */
+KP_API int dither_lut_to_xth(
+    const uint8_t *raw_gray,
     const uint8_t *lut256,
-    uint8_t *dst,
-    int n
-) {
-    if (!src || !lut256 || !dst || n < 0) return -1;
-    int n4 = n & ~3;
-    int i = 0;
-    for (; i < n4; i += 4) {
-        dst[i]     = lut256[src[i]];
-        dst[i + 1] = lut256[src[i + 1]];
-        dst[i + 2] = lut256[src[i + 2]];
-        dst[i + 3] = lut256[src[i + 3]];
-    }
-    for (; i < n; i++) {
-        dst[i] = lut256[src[i]];
-    }
-    return 0;
-}
-
-/*
- * Coarse Sparse-Radon slanted-gutter detector across n_degs slopes:
- * - Collects active (gut_ds & pm_ds) coordinates once into compact int16 pairs
- * - Evaluates all angles in L1 cache with zero per-angle allocations
- * - Exact match with Python `_diagonal.py` coarse Radon candidate ranking!
- */
-int radon_coarse_u8(
-    const uint8_t *gut_ds,
-    const uint8_t *pm_ds,
-    int w_d,
-    int h_d,
-    const float *tan_degs,
-    int n_degs,
-    int y_lo,
-    int y_hi,
-    int min_span,
-    int min_votes,
-    int max_rw,
-    float *out_scores,
-    int *out_deg_idx,
-    int *out_yc,
-    int max_out
-) {
-    if (!gut_ds || !tan_degs || !out_scores || !out_deg_idx || !out_yc) return -1;
-    if (!valid_dims(w_d, h_d) || n_degs <= 0 || max_out <= 0) return -1;
-    if (y_lo < 0 || y_hi < y_lo || y_hi >= h_d || min_span <= 0 || min_votes <= 0) return -1;
-
-    size_t sw = (size_t)w_d;
-    size_t sh = (size_t)h_d;
-    size_t n_pix = sw * sh;
-    int pad_r = w_d + h_d + 4;
-    int n_bins = 2 * pad_r + h_d;
-    int y_len = y_hi - y_lo + 1;
-
-    /* Count active pixels first so buffer fits tight in L1/L2 */
-    size_t n_act = 0;
-    if (pm_ds) {
-        for (size_t i = 0; i < n_pix; i++) {
-            if (gut_ds[i] && pm_ds[i]) n_act++;
-        }
-    } else {
-        for (size_t i = 0; i < n_pix; i++) {
-            if (gut_ds[i]) n_act++;
-        }
-    }
-    if ((int)n_act < min_votes) return 0;
-
-    int *py_g = (int *)malloc(n_act * sizeof(int));
-    int *px_g = (int *)malloc(n_act * sizeof(int));
-    int *dy = (int *)malloc((size_t)w_d * sizeof(int));
-    int *votes = (int *)malloc((size_t)n_bins * sizeof(int));
-    float *frac_buf = (float *)malloc((size_t)y_len * sizeof(float));
-    uint8_t *good_mask = (uint8_t *)malloc((size_t)y_len);
-    if (!py_g || !px_g || !dy || !votes || !frac_buf || !good_mask) {
-        free(py_g); free(px_g); free(dy); free(votes); free(frac_buf); free(good_mask);
-        return -1;
-    }
-
-    size_t pos = 0;
-    for (int y = 0; y < h_d; y++) {
-        size_t off = (size_t)y * sw;
-        const uint8_t *gr = gut_ds + off;
-        if (pm_ds) {
-            const uint8_t *mr = pm_ds + off;
-            for (int x = 0; x < w_d; x++) {
-                if (gr[x] && mr[x]) {
-                    py_g[pos] = y;
-                    px_g[pos] = x;
-                    pos++;
-                }
-            }
-        } else {
-            for (int x = 0; x < w_d; x++) {
-                if (gr[x]) {
-                    py_g[pos] = y;
-                    px_g[pos] = x;
-                    pos++;
-                }
-            }
-        }
-    }
-
-    float cx_d = (float)w_d * 0.5f;
-    int out_n = 0;
-
-    for (int di = 0; di < n_degs; di++) {
-        float slope = tan_degs[di];
-        int dy_min = 0, dy_max = 0;
-        for (int x = 0; x < w_d; x++) {
-            int d = round_half_even_f(slope * ((float)x - cx_d));
-            dy[x] = d;
-            if (d < dy_min) dy_min = d;
-            if (d > dy_max) dy_max = d;
-        }
-        int b_lo = pad_r - dy_max;
-        int b_hi = pad_r + (h_d - 1) - dy_min;
-        if (b_lo < 0) b_lo = 0;
-        if (b_hi >= n_bins) b_hi = n_bins - 1;
-        memset(votes + b_lo, 0, (size_t)(b_hi - b_lo + 1) * sizeof(int));
-
-        for (size_t k = 0; k < n_act; k++) {
-            int bin = py_g[k] - dy[px_g[k]] + pad_r;
-            if (bin >= 0 && bin < n_bins) votes[bin]++;
-        }
-
-        int any_good = 0;
-        for (int o = 0; o < y_len; o++) {
-            int v = votes[pad_r + y_lo + o];
-            if (v < min_votes) {
-                good_mask[o] = 0;
-                frac_buf[o] = 0.0f;
-                continue;
-            }
-            int yc = y_lo + o;
-            int span_cnt = 0;
-            if (pm_ds) {
-                for (int x = 0; x < w_d; x++) {
-                    int yy = yc + dy[x];
-                    if (yy >= 0 && yy < h_d && pm_ds[(size_t)yy * sw + (size_t)x]) span_cnt++;
-                }
-            } else {
-                for (int x = 0; x < w_d; x++) {
-                    int yy = yc + dy[x];
-                    if (yy >= 0 && yy < h_d) span_cnt++;
-                }
-            }
-            if (span_cnt >= min_span) {
-                float fr = (float)v / (float)span_cnt;
-                frac_buf[o] = fr;
-                if (fr >= 0.85f) {
-                    good_mask[o] = 1;
-                    any_good = 1;
-                } else {
-                    good_mask[o] = 0;
-                }
-            } else {
-                good_mask[o] = 0;
-                frac_buf[o] = 0.0f;
-            }
-        }
-        if (!any_good) continue;
-
-        int o = 0;
-        while (o < y_len) {
-            if (!good_mask[o]) {
-                o++;
-                continue;
-            }
-            int rs = o;
-            float f_peak = frac_buf[o];
-            o++;
-            while (o < y_len && good_mask[o]) {
-                if (frac_buf[o] > f_peak) f_peak = frac_buf[o];
-                o++;
-            }
-            int re = o;
-            int rw = re - rs;
-            if (rw <= max_rw && out_n < max_out) {
-                int yc_mid = y_lo + (rs + re - 1) / 2;
-                float penalty = (rw > 6) ? (0.008f * (float)(rw - 6)) : 0.0f;
-                out_scores[out_n] = f_peak - penalty;
-                out_deg_idx[out_n] = di;
-                out_yc[out_n] = yc_mid;
-                out_n++;
-            }
-        }
-    }
-
-    free(py_g);
-    free(px_g);
-    free(dy);
-    free(votes);
-    free(frac_buf);
-    free(good_mask);
-    return out_n;
-}
-
-/*
- * Early-aborting bilinear rotated row-gutter scorer for small-angle skew detection:
- * - Matches Pillow's centered `Image.rotate(ang, BILINEAR, fillcolor=fill_bg)` coordinate mapping
- * - Early-breaks each row as soon as non-gutter pixel count exceeds floor(0.015 * w) (~4px at w=320!)
- */
-static int64_t kp_floor_div65536_i64(int64_t v) {
-    if (v >= 0) return v >> 16;
-    return -(((-v) + 65535) >> 16);
-}
-
-int skew_gutter_scores_u8(
-    const uint8_t *sm,
+    uint8_t *out,
     int w,
     int h,
-    int y_lo,
-    int y_hi,
-    int fill_bg,
-    const float *cos_a,
-    const float *sin_a,
-    int n_angles,
-    int *out_scores
+    int mode,
+    float strength,
+    const float *levels4
 ) {
-    if (!sm || !cos_a || !sin_a || !out_scores || !valid_dims(w, h)) return -1;
-    if (y_lo < 0 || y_hi < y_lo || y_hi > h || n_angles <= 0) return -1;
+    if (!raw_gray || !out || !valid_dims(w, h) || mode < 0 || mode > 4) return -1;
+    if (!kp_is_finite_f(strength) || strength < 0.0f || strength > 1.0f) return -1;
+    size_t sw = (size_t)w;
+    size_t sh = (size_t)h;
+    size_t col_bytes = (sh + 7u) / 8u;
+    if (sw > SIZE_MAX / col_bytes / 2u) return -1;
+    size_t plane_size = sw * col_bytes;
 
-    /* Pillow rotate(ang_ccw) inverse maps dst (x+0.5, y+0.5) -> src by rotating by +ang_ccw:
-     *   dx = x + 0.5 - cx, dy = y + 0.5 - cy
-     *   sx = cx + cos*dx - sin*dy - 0.5
-     *   sy = cy + sin*dx + cos*dy - 0.5
-     * Uses 64-bit Q16 fixed-point so valid_dims up to 32768x32768 never overflow signed int32! */
-    const double cx = (double)w * 0.5;
-    const double cy = (double)h * 0.5;
-    const int max_bad = (int)((double)w * 0.015 + 1e-12);
-    const int dark_mode = (fill_bg == 0);
-    const size_t sw = (size_t)w;
-
-    for (int ai = 0; ai < n_angles; ai++) {
-        const double ca = (double)cos_a[ai];
-        const double sa = (double)sin_a[ai];
-        const int64_t dxx = (int64_t)(ca * 65536.0);
-        const int64_t dyx = (int64_t)(sa * 65536.0);
-        int score = 0;
-
-        for (int y = y_lo; y < y_hi; y++) {
-            double ry = (double)y + 0.5 - cy;
-            double sx0 = cx + ca * (0.5 - cx) - sa * ry - 0.5;
-            double sy0 = cy + sa * (0.5 - cx) + ca * ry - 0.5;
-            int64_t sx_fp = (int64_t)(sx0 * 65536.0);
-            int64_t sy_fp = (int64_t)(sy0 * 65536.0);
-            int bad = 0;
-
-            for (int x = 0; x < w; x++) {
-                int64_t ix64 = kp_floor_div65536_i64(sx_fp);
-                int64_t iy64 = kp_floor_div65536_i64(sy_fp);
-                int val;
-                if (ix64 >= 0 && ix64 < (int64_t)(w - 1) && iy64 >= 0 && iy64 < (int64_t)(h - 1)) {
-                    int ix = (int)ix64;
-                    int iy = (int)iy64;
-                    int fx = (int)((sx_fp - (ix64 * 65536)) >> 8);
-                    int fy = (int)((sy_fp - (iy64 * 65536)) >> 8);
-                    int ifx = 256 - fx;
-                    int ify = 256 - fy;
-                    const uint8_t *r0 = sm + (size_t)iy * sw + (size_t)ix;
-                    const uint8_t *r1 = r0 + sw;
-                    int top = r0[0] * ifx + r0[1] * fx;
-                    int bot = r1[0] * ifx + r1[1] * fx;
-                    val = (top * ify + bot * fy + 32768) >> 16;
-                } else if (ix64 >= -1 && ix64 < (int64_t)w && iy64 >= -1 && iy64 < (int64_t)h) {
-                    int ix = (int)ix64;
-                    int iy = (int)iy64;
-                    /* Edge pixels clamped to valid neighbor or fill_bg (matches Pillow edge border) */
-                    int cx_i = (ix < 0) ? 0 : ((ix >= w) ? (w - 1) : ix);
-                    int cy_i = (iy < 0) ? 0 : ((iy >= h) ? (h - 1) : iy);
-                    val = (int)sm[(size_t)cy_i * sw + (size_t)cx_i];
-                } else {
-                    val = fill_bg;
-                }
-                if (dark_mode ? (val > 32) : (val < 205)) {
-                    bad++;
-                    if (bad > max_bad) break;
-                }
-                sx_fp += dxx;
-                sy_fp += dyx;
-            }
-            if (bad <= max_bad) score++;
+    float lv[4] = {0.0f, 85.0f, 170.0f, 255.0f};
+    if (levels4) {
+        for (int i = 0; i < 4; i++) {
+            if (!kp_is_finite_f(levels4[i]) || levels4[i] < 0.0f || levels4[i] > 255.0f) return -1;
         }
-        out_scores[ai] = score;
+        if (!(levels4[0] < levels4[1] && levels4[1] < levels4[2] && levels4[2] < levels4[3])) return -1;
+        for (int i = 0; i < 4; i++) lv[i] = levels4[i];
     }
-    return 0;
-}
+    const float t01 = 0.5f * (lv[0] + lv[1]);
+    const float t12 = 0.5f * (lv[1] + lv[2]);
+    const float t23 = 0.5f * (lv[2] + lv[3]);
+    static const uint8_t xth_lut[4] = {3u, 1u, 2u, 0u};
 
-int radon_downsample_u8(
-    const uint8_t *sub,
-    int stride,
-    int bw,
-    int bh,
-    int ds,
-    int is_white_bg,
-    uint8_t *out_gut_ds
-) {
-    if (!sub || !out_gut_ds || !valid_dims(bw, bh) || stride < bw) return -1;
-    if (ds <= 0 || ds > KOMAPRESS_MAX_DIM) return -1;
-    int sw = bw / ds;
-    int sh = bh / ds;
-    if (sw <= 0 || sh <= 0) return -1;
-    int64_t block_area = (int64_t)ds * (int64_t)ds;
-    /* Exact integer equivalence to mean >= 0.62 (white) or >= 0.65 (dark): count * 100 >= pct * area */
-    int64_t pct = is_white_bg ? 62 : 65;
-    int64_t req = (pct * block_area + 99) / 100;
-    size_t st = (size_t)stride;
-    for (int gy = 0; gy < sh; gy++) {
-        int y0 = gy * ds;
-        uint8_t *out_row = out_gut_ds + (size_t)gy * (size_t)sw;
-        for (int gx = 0; gx < sw; gx++) {
-            int x0 = gx * ds;
-            int64_t cnt = 0;
-            for (int dy = 0; dy < ds; dy++) {
-                const uint8_t *r = sub + (size_t)(y0 + dy) * st + (size_t)x0;
-                if (is_white_bg) {
-                    for (int dx = 0; dx < ds; dx++) cnt += (r[dx] >= 215);
-                } else {
-                    for (int dx = 0; dx < ds; dx++) cnt += (r[dx] <= 28);
+    int is_atkinson = (mode == 2);
+    int is_ostro = (mode == 1 || mode == 4);
+    int is_bubble = (mode == 3 || mode == 4);
+
+    size_t buf_stride = sw + 4u;
+    size_t n_rows = is_atkinson ? 3u : 2u;
+    if (buf_stride > SIZE_MAX / n_rows / sizeof(float)) return -1;
+    float *ring = (float *)calloc(n_rows * buf_stride, sizeof(float));
+    if (!ring) return -1;
+
+    uint8_t *plane1 = out;
+    uint8_t *plane2 = out + plane_size;
+    memset(out, 0, plane_size * 2u);
+
+    float ostro_w[256][3];
+    if (is_ostro) {
+        /* Multi-level Ostromoukhov: normalize each luma into its active quantization sub-interval [lv[k], lv[k+1]]. */
+        for (int i = 0; i < 256; i++) {
+            double fi = (double)i;
+            int ti = 0;
+            if (fi > (double)lv[0] && fi < (double)lv[3]) {
+                double lo = (double)lv[0], hi = (double)lv[1];
+                if (fi >= (double)lv[2]) {
+                    lo = (double)lv[2]; hi = (double)lv[3];
+                } else if (fi >= (double)lv[1]) {
+                    lo = (double)lv[1]; hi = (double)lv[2];
                 }
+                double t = (hi > lo) ? ((fi - lo) / (hi - lo)) : 0.0;
+                int si = kp_round_half_even_d(t * 255.0);
+                if (si < 0) si = 0;
+                if (si > 255) si = 255;
+                ti = (si <= 127) ? si : (255 - si);
             }
-            out_row[gx] = (uint8_t)(cnt >= req);
+            float sc = strength / (float)OSTRO_COEFF[ti][3];
+            ostro_w[i][0] = (float)OSTRO_COEFF[ti][0] * sc;
+            ostro_w[i][1] = (float)OSTRO_COEFF[ti][1] * sc;
+            ostro_w[i][2] = (float)OSTRO_COEFF[ti][2] * sc;
         }
     }
-    return 0;
-}
 
-static int uf_find_int(int *parent, int i) {
-    while (parent[i] != i) {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-    }
-    return i;
-}
+    float *r0 = ring;
+    float *r1 = ring + buf_stride;
+    float *r2 = is_atkinson ? (ring + 2u * buf_stride) : NULL;
+    const float k_floyd = strength * (1.0f / 16.0f);
+    const float k_atk = strength * (1.0f / 8.0f);
 
-int folio_cluster_bboxes(
-    const int *bboxes5,
-    int n,
-    int max_fh,
-    int *out_parent
-) {
-    if (!bboxes5 || !out_parent || n < 0 || max_fh < 0) return -1;
-    for (int i = 0; i < n; i++) out_parent[i] = i;
-    if (n <= 1) return 0;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src_row = raw_gray + (size_t)y * sw;
+        size_t byte_in_col = (size_t)(y >> 3);
+        uint8_t bit_mask = (uint8_t)(0x80u >> (y & 7));
+        int ltr = ((y & 1) == 0);
+        int x_start = ltr ? 0 : (w - 1);
+        int x_end = ltr ? w : -1;
+        int dx = ltr ? 1 : -1;
 
-    int k_cap = round_half_even_f(0.60f * (float)max_fh);
-    if (k_cap < 6) k_cap = 6;
-    int v_lim = round_half_even_f(0.25f * (float)max_fh);
-    if (v_lim < 3) v_lim = 3;
-
-    for (int i = 0; i < n; i++) {
-        const int *a = bboxes5 + (size_t)i * 5u;
-        int ay0 = a[1], ax1 = a[2], ay1 = a[3];
-        int ah = ay1 - ay0;
-        int x_lim = ax1 + k_cap;
-        int y_lo_lim = ay0 - v_lim;
-        int y_hi_lim = ay1 + v_lim;
-        int ri = uf_find_int(out_parent, i);
-        for (int j = i + 1; j < n; j++) {
-            const int *b = bboxes5 + (size_t)j * 5u;
-            int bx0 = b[0];
-            if (bx0 > x_lim) break;
-            int by0 = b[1], by1 = b[3];
-            if (by0 > y_hi_lim || by1 < y_lo_lim) continue;
-            int rj = uf_find_int(out_parent, j);
-            if (ri == rj) continue;
-            int bh = by1 - by0;
-            int mh = (ah >= bh) ? ah : bh;
-            int min_h = (ah <= bh) ? ah : bh;
-            int v_ov = ((ay1 <= by1) ? ay1 : by1) - ((ay0 >= by0) ? ay0 : by0);
-            int d_bot = ay1 - by1;
-            if (d_bot < 0) d_bot = -d_bot;
-            int v_tol = round_half_even_f(0.25f * (float)mh);
-            if (v_tol < 3) v_tol = 3;
-            /* Exact integer check for v_ov < 0.40 * min_h: 5 * v_ov < 2 * min_h */
-            if (5 * v_ov < 2 * min_h && d_bot > v_tol) continue;
-            int gap_x = (bx0 > ax1) ? (bx0 - ax1) : 0;
-            int max_kern = round_half_even_f(0.60f * (float)mh);
-            if (max_kern < 6) max_kern = 6;
-            if (gap_x <= max_kern) {
-                out_parent[rj] = ri;
+        for (int x = x_start; x != x_end; x += dx) {
+            int iv = (int)(lut256 ? lut256[src_row[x]] : src_row[x]);
+            /* Lean-4 proved BIBO stability: clamp input into calibrated [lv[0], lv[3]] gamut
+             * so pure-white (255) / pure-black (0) margins never cause unbounded integrator windup. */
+            float clamped_iv = (float)iv;
+            if (clamped_iv < lv[0]) clamped_iv = lv[0];
+            if (clamped_iv > lv[3]) clamped_iv = lv[3];
+            float old_p = clamped_iv + r0[x + 2];
+            int q = (old_p < t01) ? 0 : ((old_p < t12) ? 1 : ((old_p < t23) ? 2 : 3));
+            uint8_t pv = xth_lut[q];
+            if (pv != 0u) {
+                size_t off = (size_t)(w - 1 - x) * col_bytes + byte_in_col;
+                if (pv & 2u) plane1[off] |= bit_mask;
+                if (pv & 1u) plane2[off] |= bit_mask;
+            }
+            float raw_err = old_p - lv[q];
+            if (is_ostro) {
+                r0[x + 2 + dx] += raw_err * ostro_w[iv][0];
+                r1[x + 2 - dx] += raw_err * ostro_w[iv][1];
+                r1[x + 2]      += raw_err * ostro_w[iv][2];
+            } else if (is_atkinson) {
+                float e = raw_err * k_atk;
+                r0[x + 2 + dx]     += e;
+                r0[x + 2 + 2 * dx] += e;
+                r1[x + 2 - dx]     += e;
+                r1[x + 2]          += e;
+                r1[x + 2 + dx]     += e;
+                r2[x + 2]          += e;
+            } else {
+                float e = raw_err * k_floyd;
+                r0[x + 2 + dx] += e * 7.0f;
+                r1[x + 2 - dx] += e * 3.0f;
+                r1[x + 2]      += e * 5.0f;
+                r1[x + 2 + dx] += e;
             }
         }
-    }
-    for (int i = 0; i < n; i++) {
-        out_parent[i] = uf_find_int(out_parent, i);
-    }
-    return 0;
-}
 
-int radon_sample_strip_u8(
-    const uint8_t *img,
-    int row_stride,
-    int col_stride,
-    int wf,
-    int hf,
-    const int *xs_in,
-    const int *y_in,
-    int l_in,
-    int half_s,
-    int is_white_bg,
-    uint8_t *out_strip,
-    float *out_row_gut
-) {
-    if (!img || !xs_in || !y_in || !out_strip || !out_row_gut) return -1;
-    if (!valid_dims(wf, hf) || l_in <= 0 || l_in > KOMAPRESS_MAX_DIM) return -1;
-    if (half_s < 0 || half_s > KOMAPRESS_MAX_DIM || row_stride <= 0 || col_stride <= 0) return -1;
-    for (int c = 0; c < l_in; c++) {
-        if (xs_in[c] < 0 || xs_in[c] >= wf) return -1;
-    }
-
-    int n_rows = 2 * half_s + 1;
-    float inv_l = 1.0f / (float)l_in;
-    int hf_m1 = hf - 1;
-    ptrdiff_t rs = (ptrdiff_t)row_stride;
-    ptrdiff_t cs = (ptrdiff_t)col_stride;
-
-    for (int r = 0; r < n_rows; r++) {
-        int off = r - half_s;
-        uint8_t *restrict dst = out_strip + (size_t)r * (size_t)l_in;
-        int gut_cnt = 0;
-        if (is_white_bg) {
-            for (int c = 0; c < l_in; c++) {
-                int64_t yy64 = (int64_t)y_in[c] + (int64_t)off;
-                int yy = (yy64 < 0) ? 0 : ((yy64 > hf_m1) ? hf_m1 : (int)yy64);
-                uint8_t v = img[(ptrdiff_t)yy * rs + (ptrdiff_t)xs_in[c] * cs];
-                dst[c] = v;
-                gut_cnt += (v >= 212);
-            }
+        if (is_atkinson) {
+            float *tmp = r0;
+            r0 = r1;
+            r1 = r2;
+            r2 = tmp;
+            memset(r2, 0, buf_stride * sizeof(float));
         } else {
-            for (int c = 0; c < l_in; c++) {
-                int64_t yy64 = (int64_t)y_in[c] + (int64_t)off;
-                int yy = (yy64 < 0) ? 0 : ((yy64 > hf_m1) ? hf_m1 : (int)yy64);
-                uint8_t v = img[(ptrdiff_t)yy * rs + (ptrdiff_t)xs_in[c] * cs];
-                dst[c] = v;
-                gut_cnt += (v <= 26);
-            }
+            float *tmp = r0;
+            r0 = r1;
+            r1 = tmp;
+            memset(r1, 0, buf_stride * sizeof(float));
         }
-        out_row_gut[r] = (float)gut_cnt * inv_l;
+    }
+
+    free(ring);
+    if (is_bubble) {
+        return apply_bubble_clean_to_xth(raw_gray, lut256, out, w, h);
     }
     return 0;
 }
 
-/* Freestanding high-precision sin(x) for x >= 0 (max error < 1e-7, zero libm dependency -> wasm32 safe!) */
-static double kp_sin_d(double x) {
-    const double pi = 3.14159265358979323846;
-    const double two_pi = 6.28318530717958647692;
-    const double half_pi = 1.57079632679489661923;
-    if (x < 0.0) x = -x;
-    long long k = (long long)(x / two_pi);
-    x -= (double)k * two_pi;
-    double sign = 1.0;
-    if (x > pi) {
-        x -= pi;
-        sign = -1.0;
-    }
-    if (x > half_pi) x = pi - x;
-    double x2 = x * x;
-    /* 11th-order Taylor polynomial on [0, pi/2] -> error < 1e-9 */
-    double res = x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 * (1.0 / 362880.0 - x2 / 39916800.0)))));
-    return sign * res;
-}
 
-static double kp_lanczos3_w(double x) {
-    if (x < 0.0) x = -x;
-    if (x < 1e-9) return 1.0;
-    if (x >= 3.0) return 0.0;
-    double px = 3.14159265358979323846 * x;
-    double px3 = px / 3.0;
-    return (kp_sin_d(px) / px) * (kp_sin_d(px3) / px3);
-}
+/* =========================================================================
+ * XTG/XTH Bitplane Codecs & In-Place Progress-Bar / Page-Number Overlays
+ * ========================================================================= */
 
-static double kp_bicubic_w(double x) {
-    if (x < 0.0) x = -x;
-    if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
-    if (x < 2.0) return (((-0.5 * x + 2.5) * x) - 4.0) * x + 2.0;
-    return 0.0;
-}
-
-static int kp_build_resample_coeffs(
-    int in_size,
-    int out_size,
-    int is_lanczos,
-    int **out_bounds,
-    int16_t **out_kk
+KP_API int decode_xtg_to_u8(
+    const uint8_t *payload,
+    uint8_t *out_gray,
+    int w,
+    int h
 ) {
-    double scale = (double)in_size / (double)out_size;
-    double fscale = (scale > 1.0) ? scale : 1.0;
-    double support = (is_lanczos ? 3.0 : 2.0) * fscale;
-    int sup_ceil = (int)support;
-    if ((double)sup_ceil < support) sup_ceil++;
-    int ksize = sup_ceil * 2 + 1;
-    int *bounds = (int *)malloc((size_t)out_size * 2u * sizeof(int));
-    int16_t *kk = (int16_t *)calloc((size_t)out_size * (size_t)ksize, sizeof(int16_t));
-    double *tmp = (double *)malloc((size_t)ksize * sizeof(double));
-    if (!bounds || !kk || !tmp) {
-        free(bounds); free(kk); free(tmp);
-        return -1;
-    }
-    for (int xx = 0; xx < out_size; xx++) {
-        double center = ((double)xx + 0.5) * scale;
-        int xmin = (int)(center - support + 0.5);
-        if (xmin < 0) xmin = 0;
-        int xmax = (int)(center + support + 0.5);
-        if (xmax > in_size) xmax = in_size;
-        int cnt = xmax - xmin;
-        if (cnt <= 0) {
-            xmin = (xmin >= in_size) ? (in_size - 1) : xmin;
-            cnt = 1;
-            tmp[0] = 1.0;
-            kk[(size_t)xx * (size_t)ksize] = 16384;
-            bounds[xx * 2] = xmin;
-            bounds[xx * 2 + 1] = 1;
-            continue;
+    if (!payload || !out_gray || !valid_dims(w, h)) return -1;
+    size_t rb = ((size_t)w + 7u) / 8u;
+    int full_bytes = w >> 3;
+    int rem_bits = w & 7;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src = payload + (size_t)y * rb;
+        uint8_t *dst = out_gray + (size_t)y * (size_t)w;
+        for (int bx = 0; bx < full_bytes; bx++) {
+            uint8_t b = src[bx];
+            uint8_t *d = dst + (size_t)bx * 8u;
+            d[0] = (b & 0x80u) ? 255u : 0u;
+            d[1] = (b & 0x40u) ? 255u : 0u;
+            d[2] = (b & 0x20u) ? 255u : 0u;
+            d[3] = (b & 0x10u) ? 255u : 0u;
+            d[4] = (b & 0x08u) ? 255u : 0u;
+            d[5] = (b & 0x04u) ? 255u : 0u;
+            d[6] = (b & 0x02u) ? 255u : 0u;
+            d[7] = (b & 0x01u) ? 255u : 0u;
         }
-        double ww = 0.0;
-        for (int i = 0; i < cnt; i++) {
-            double dx = ((double)(xmin + i) - center + 0.5) / fscale;
-            double w = is_lanczos ? kp_lanczos3_w(dx) : kp_bicubic_w(dx);
-            tmp[i] = w;
-            ww += w;
-        }
-        int16_t *k = kk + (size_t)xx * (size_t)ksize;
-        double inv = (ww != 0.0) ? (16384.0 / ww) : 0.0;
-        /* Error-diffusion tap quantization preserves exact sum(k[i]) == 16384 even on 32768->1 downscales! */
-        double qerr = 0.0;
-        for (int i = 0; i < cnt; i++) {
-            double v = tmp[i] * inv + qerr;
-            int q = (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
-            qerr = v - (double)q;
-            k[i] = (int16_t)q;
-        }
-        bounds[xx * 2] = xmin;
-        bounds[xx * 2 + 1] = cnt;
-    }
-    free(tmp);
-    *out_bounds = bounds;
-    *out_kk = kk;
-    return ksize;
-}
-
-static uint8_t kp_clamp_q14_u8(int32_t acc) {
-    if (acc <= 0) return 0u;
-    int32_t v = acc >> 14;
-    return (uint8_t)(v > 255 ? 255 : v);
-}
-
-static int resize_u8_separable_scalar(
-    const uint8_t *src,
-    int src_stride,
-    int sw,
-    int sh,
-    uint8_t *dst,
-    int dst_stride,
-    int dw,
-    int dh,
-    int is_lanczos
-) {
-    int *hb = NULL, *vb = NULL;
-    int16_t *hk = NULL, *vk = NULL;
-    int hksize = kp_build_resample_coeffs(sw, dw, is_lanczos, &hb, &hk);
-    int vksize = kp_build_resample_coeffs(sh, dh, is_lanczos, &vb, &vk);
-    if (hksize <= 0 || vksize <= 0) {
-        free(hb); free(hk); free(vb); free(vk);
-        return -1;
-    }
-    size_t tmp_sz = (size_t)sh * (size_t)dw;
-    uint8_t *tmp = (uint8_t *)malloc(tmp_sz);
-    if (!tmp) {
-        free(hb); free(hk); free(vb); free(vk);
-        return -1;
-    }
-    for (int y = 0; y < sh; y++) {
-        const uint8_t *restrict srow = src + (size_t)y * (size_t)src_stride;
-        uint8_t *restrict trow = tmp + (size_t)y * (size_t)dw;
-        for (int x = 0; x < dw; x++) {
-            int xmin = hb[x * 2], cnt = hb[x * 2 + 1];
-            const int16_t *k = hk + (size_t)x * (size_t)hksize;
-            const uint8_t *sp = srow + xmin;
-            int32_t acc = 8192;
-            for (int i = 0; i < cnt; i++) acc += (int32_t)sp[i] * (int32_t)k[i];
-            trow[x] = kp_clamp_q14_u8(acc);
-        }
-    }
-    for (int y = 0; y < dh; y++) {
-        int ymin = vb[y * 2], cnt = vb[y * 2 + 1];
-        const int16_t *k = vk + (size_t)y * (size_t)vksize;
-        uint8_t *restrict drow = dst + (size_t)y * (size_t)dst_stride;
-        for (int x = 0; x < dw; x++) {
-            int32_t acc = 8192;
-            for (int i = 0; i < cnt; i++) {
-                acc += (int32_t)tmp[(size_t)(ymin + i) * (size_t)dw + (size_t)x] * (int32_t)k[i];
+        if (rem_bits > 0) {
+            uint8_t b = src[full_bytes];
+            uint8_t *d = dst + (size_t)full_bytes * 8u;
+            for (int k = 0; k < rem_bits; k++) {
+                d[k] = ((b >> (7 - k)) & 1u) ? 255u : 0u;
             }
-            drow[x] = kp_clamp_q14_u8(acc);
         }
     }
-    free(tmp); free(hb); free(hk); free(vb); free(vk);
     return 0;
 }
 
-#if KP_AVX2_DISPATCH
-KP_TARGET_AVX2 static int resize_u8_separable_avx2(
-    const uint8_t *src,
-    int src_stride,
-    int sw,
-    int sh,
-    uint8_t *dst,
-    int dst_stride,
-    int dw,
-    int dh,
-    int is_lanczos
+KP_API int decode_xth_to_u8(
+    const uint8_t *payload,
+    uint8_t *out_gray,
+    int w,
+    int h
 ) {
-    int *hb = NULL, *vb = NULL;
-    int16_t *hk = NULL, *vk = NULL;
-    int hksize = kp_build_resample_coeffs(sw, dw, is_lanczos, &hb, &hk);
-    int vksize = kp_build_resample_coeffs(sh, dh, is_lanczos, &vb, &vk);
-    if (hksize <= 0 || vksize <= 0) {
-        free(hb); free(hk); free(vb); free(vk);
-        return -1;
-    }
-
-    /* Unified H -> V pass order matches scalar, WASM, and Pillow bit-for-bit across all architectures! */
-    const __m256i v_half = _mm256_set1_epi32(8192);
-    uint8_t *tmp = (uint8_t *)malloc((size_t)sh * (size_t)dw);
-    if (!tmp) {
-        free(hb); free(hk); free(vb); free(vk);
-        return -1;
-    }
-    int y = 0;
-    for (; y + 4 <= sh; y += 4) {
-        const uint8_t *r0 = src + (size_t)y * (size_t)src_stride;
-        const uint8_t *r1 = r0 + (size_t)src_stride;
-        const uint8_t *r2 = r1 + (size_t)src_stride;
-        const uint8_t *r3 = r2 + (size_t)src_stride;
-        uint8_t *t0 = tmp + (size_t)y * (size_t)dw;
-        uint8_t *t1 = t0 + (size_t)dw;
-        uint8_t *t2 = t1 + (size_t)dw;
-        uint8_t *t3 = t2 + (size_t)dw;
-        for (int x = 0; x < dw; x++) {
-            int xmin = hb[x * 2], cnt = hb[x * 2 + 1];
-            const int16_t *k = hk + (size_t)x * (size_t)hksize;
-            int32_t a0 = 8192, a1 = 8192, a2 = 8192, a3 = 8192;
-            int i = 0;
-            for (; i + 8 <= cnt; i += 8) {
-                __m128i w8 = _mm_loadu_si128((const __m128i *)(k + i));
-                __m128i p0 = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(r0 + xmin + i))), w8);
-                __m128i p1 = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(r1 + xmin + i))), w8);
-                __m128i p2 = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(r2 + xmin + i))), w8);
-                __m128i p3 = _mm_madd_epi16(_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i *)(r3 + xmin + i))), w8);
-                __m128i s01 = _mm_hadd_epi32(p0, p1);
-                __m128i s23 = _mm_hadd_epi32(p2, p3);
-                __m128i s0123 = _mm_hadd_epi32(s01, s23);
-                a0 += _mm_extract_epi32(s0123, 0);
-                a1 += _mm_extract_epi32(s0123, 1);
-                a2 += _mm_extract_epi32(s0123, 2);
-                a3 += _mm_extract_epi32(s0123, 3);
-            }
-            for (; i < cnt; i++) {
-                int32_t kw = (int32_t)k[i];
-                a0 += (int32_t)r0[xmin + i] * kw;
-                a1 += (int32_t)r1[xmin + i] * kw;
-                a2 += (int32_t)r2[xmin + i] * kw;
-                a3 += (int32_t)r3[xmin + i] * kw;
-            }
-            t0[x] = kp_clamp_q14_u8(a0);
-            t1[x] = kp_clamp_q14_u8(a1);
-            t2[x] = kp_clamp_q14_u8(a2);
-            t3[x] = kp_clamp_q14_u8(a3);
+    if (!payload || !out_gray || !valid_dims(w, h)) return -1;
+    static const uint8_t xth_lut[4] = {255u, 85u, 170u, 0u};
+    size_t cb = ((size_t)h + 7u) / 8u;
+    size_t plane_sz = (size_t)w * cb;
+    const uint8_t *p1 = payload;
+    const uint8_t *p2 = payload + plane_sz;
+    for (int x = 0; x < w; x++) {
+        size_t col_off = (size_t)(w - 1 - x) * cb;
+        const uint8_t *c1 = p1 + col_off;
+        const uint8_t *c2 = p2 + col_off;
+        for (int y = 0; y < h; y++) {
+            size_t by = (size_t)(y >> 3);
+            unsigned int sh = (unsigned int)(7 - (y & 7));
+            unsigned int pv = (((unsigned int)(c1[by] >> sh) & 1u) << 1)
+                            | ((unsigned int)(c2[by] >> sh) & 1u);
+            out_gray[(size_t)y * (size_t)w + (size_t)x] = xth_lut[pv];
         }
     }
-    for (; y < sh; y++) {
-        const uint8_t *r0 = src + (size_t)y * (size_t)src_stride;
-        uint8_t *t0 = tmp + (size_t)y * (size_t)dw;
-        for (int x = 0; x < dw; x++) {
-            int xmin = hb[x * 2], cnt = hb[x * 2 + 1];
-            const int16_t *k = hk + (size_t)x * (size_t)hksize;
-            int32_t a0 = 8192;
-            for (int i = 0; i < cnt; i++) a0 += (int32_t)r0[xmin + i] * (int32_t)k[i];
-            t0[x] = kp_clamp_q14_u8(a0);
-        }
-    }
-    for (int yd = 0; yd < dh; yd++) {
-        int ymin = vb[yd * 2], cnt = vb[yd * 2 + 1];
-        const int16_t *k = vk + (size_t)yd * (size_t)vksize;
-        uint8_t *restrict drow = dst + (size_t)yd * (size_t)dst_stride;
-        int x = 0;
-        for (; x + 16 <= dw; x += 16) {
-            __m256i acc0 = v_half;
-            __m256i acc1 = v_half;
-            for (int i = 0; i < cnt; i++) {
-                __m256i kw = _mm256_set1_epi32((int32_t)k[i]);
-                __m128i p16 = _mm_loadu_si128((const __m128i *)(tmp + (size_t)(ymin + i) * (size_t)dw + (size_t)x));
-                __m256i p0 = _mm256_cvtepu8_epi32(p16);
-                __m256i p1 = _mm256_cvtepu8_epi32(_mm_srli_si128(p16, 8));
-                acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(p0, kw));
-                acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(p1, kw));
-            }
-            acc0 = _mm256_srai_epi32(acc0, 14);
-            acc1 = _mm256_srai_epi32(acc1, 14);
-            __m256i p16v = _mm256_permute4x64_epi64(_mm256_packs_epi32(acc0, acc1), 0xD8);
-            __m128i out16 = _mm_packus_epi16(_mm256_castsi256_si128(p16v), _mm256_extracti128_si256(p16v, 1));
-            _mm_storeu_si128((__m128i *)(drow + x), out16);
-        }
-        for (; x < dw; x++) {
-            int32_t acc = 8192;
-            for (int i = 0; i < cnt; i++) {
-                acc += (int32_t)tmp[(size_t)(ymin + i) * (size_t)dw + (size_t)x] * (int32_t)k[i];
-            }
-            drow[x] = kp_clamp_q14_u8(acc);
-        }
-    }
-    free(tmp); free(hb); free(hk); free(vb); free(vk);
     return 0;
 }
-#endif
 
-int resize_u8_separable(
-    const uint8_t *src,
-    int src_stride,
-    int sw,
-    int sh,
-    uint8_t *dst,
-    int dst_stride,
-    int dw,
-    int dh,
-    int is_lanczos
+/* Crisp 5x7 bitmap font (digits 0..9 and '/') matching overlay.py bit-for-bit. */
+static const uint8_t KP_FONT_5X7[11][7] = {
+    {0x0eu, 0x11u, 0x13u, 0x15u, 0x19u, 0x11u, 0x0eu}, /* '0' */
+    {0x04u, 0x0cu, 0x04u, 0x04u, 0x04u, 0x04u, 0x0eu}, /* '1' */
+    {0x0eu, 0x11u, 0x01u, 0x06u, 0x08u, 0x10u, 0x1fu}, /* '2' */
+    {0x0eu, 0x11u, 0x01u, 0x06u, 0x01u, 0x11u, 0x0eu}, /* '3' */
+    {0x02u, 0x06u, 0x0au, 0x12u, 0x1fu, 0x02u, 0x02u}, /* '4' */
+    {0x1fu, 0x10u, 0x1eu, 0x01u, 0x01u, 0x11u, 0x0eu}, /* '5' */
+    {0x06u, 0x08u, 0x10u, 0x1eu, 0x11u, 0x11u, 0x0eu}, /* '6' */
+    {0x1fu, 0x01u, 0x02u, 0x04u, 0x08u, 0x08u, 0x08u}, /* '7' */
+    {0x0eu, 0x11u, 0x11u, 0x0eu, 0x11u, 0x11u, 0x0eu}, /* '8' */
+    {0x0eu, 0x11u, 0x11u, 0x0fu, 0x01u, 0x02u, 0x0cu}, /* '9' */
+    {0x01u, 0x02u, 0x02u, 0x04u, 0x08u, 0x08u, 0x10u}, /* '/' */
+};
+
+static int kp_format_uint(int val, char *buf) {
+    char tmp[16];
+    int n = 0;
+    unsigned int u = (val < 0) ? 0u : (unsigned int)val;
+    do {
+        tmp[n++] = (char)('0' + (u % 10u));
+        u /= 10u;
+    } while (u > 0u);
+    for (int i = 0; i < n; i++) buf[i] = tmp[n - 1 - i];
+    return n;
+}
+
+static int kp_format_page_label(int page_index, int total_pages, char *label) {
+    /* Use uint64_t addition so page_index == INT_MAX never triggers signed 32-bit overflow. */
+    uint64_t p1 = (uint64_t)(unsigned int)page_index + 1u;
+    char tmp[24];
+    int n = 0;
+    do {
+        tmp[n++] = (char)('0' + (p1 % 10u));
+        p1 /= 10u;
+    } while (p1 > 0u);
+    for (int i = 0; i < n; i++) label[i] = tmp[n - 1 - i];
+    label[n++] = '/';
+    n += kp_format_uint(total_pages, label + n);
+    label[n] = '\0';
+    return n;
+}
+
+KP_API int render_page_number_chip_u8(
+    int page_index,
+    int total_pages,
+    uint8_t *out_chip,
+    int *out_w,
+    int *out_h,
+    int max_bytes
 ) {
-    if (!src || !dst || !valid_dims(sw, sh) || !valid_dims(dw, dh)) return -1;
-    if (src_stride < sw || dst_stride < dw) return -1;
-    if (sw == dw && sh == dh) {
-        for (int y = 0; y < sh; y++) {
-            memcpy(dst + (size_t)y * (size_t)dst_stride, src + (size_t)y * (size_t)src_stride, (size_t)sw);
+    if (page_index < 0 || total_pages <= 0 || page_index >= total_pages) return -1;
+    char label[40];
+    int len = kp_format_page_label(page_index, total_pages, label);
+    int ch_w = len * 5 + (len > 0 ? len - 1 : 0) + 6;
+    int ch_h = 11;
+    if (out_w) *out_w = ch_w;
+    if (out_h) *out_h = ch_h;
+    if (!out_chip) return 0;
+    if (max_bytes < ch_w * ch_h) return -1;
+
+    memset(out_chip, 255, (size_t)ch_w * (size_t)ch_h);
+    int x = 3;
+    for (int i = 0; i < len; i++) {
+        char ch = label[i];
+        int gi = (ch >= '0' && ch <= '9') ? (int)(ch - '0') : ((ch == '/') ? 10 : -1);
+        if (gi >= 0) {
+            for (int ry = 0; ry < 7; ry++) {
+                uint8_t bits = KP_FONT_5X7[gi][ry];
+                uint8_t *row = out_chip + (size_t)(2 + ry) * (size_t)ch_w + (size_t)x;
+                for (int rx = 0; rx < 5; rx++) {
+                    if ((bits >> (4 - rx)) & 1u) row[rx] = 0u;
+                }
+            }
+        }
+        x += 6;
+    }
+    return 0;
+}
+
+static inline void kp_stamp_phys_px(
+    uint8_t *buf, int w, int h, size_t rb, size_t cb, size_t plane_sz,
+    int target_fmt, int px, int py, uint8_t val
+) {
+    if (px < 0 || px >= w || py < 0 || py >= h) return;
+    if (target_fmt == 0) {
+        buf[(size_t)py * (size_t)w + (size_t)px] = val;
+    } else if (target_fmt == 1) {
+        size_t idx = (size_t)py * rb + (size_t)(px >> 3);
+        uint8_t bit = (uint8_t)(0x80u >> (px & 7));
+        if (val >= 128u) buf[idx] |= bit;
+        else buf[idx] = (uint8_t)(buf[idx] & (uint8_t)(~bit));
+    } else {
+        size_t col_idx = (size_t)(w - 1 - px);
+        size_t boff = col_idx * cb + (size_t)(py >> 3);
+        uint8_t bit = (uint8_t)(0x80u >> (py & 7));
+        uint8_t nb = (uint8_t)(~bit);
+        int b1 = (val < 43u || (val >= 128u && val < 213u));
+        int b2 = (val < 128u);
+        if (b1) buf[boff] |= bit;
+        else buf[boff] = (uint8_t)(buf[boff] & nb);
+        if (b2) buf[plane_sz + boff] |= bit;
+        else buf[plane_sz + boff] = (uint8_t)(buf[plane_sz + boff] & nb);
+    }
+}
+
+static void kp_stamp_vis_rect(
+    uint8_t *buf, int w, int h, int target_fmt, int rot_mode,
+    const uint8_t *rect, int rw, int rh, int vx0, int vy0
+) {
+    size_t rb = ((size_t)w + 7u) / 8u;
+    size_t cb = ((size_t)h + 7u) / 8u;
+    size_t plane_sz = (size_t)w * cb;
+    for (int ry = 0; ry < rh; ry++) {
+        int vy = vy0 + ry;
+        const uint8_t *rrow = rect + (size_t)ry * (size_t)rw;
+        for (int rx = 0; rx < rw; rx++) {
+            int vx = vx0 + rx;
+            int px, py;
+            if (rot_mode == 1) {
+                px = w - 1 - vy;
+                py = vx;
+            } else if (rot_mode == 2) {
+                px = vy;
+                py = h - 1 - vx;
+            } else {
+                px = vx;
+                py = vy;
+            }
+            kp_stamp_phys_px(buf, w, h, rb, cb, plane_sz, target_fmt, px, py, rrow[rx]);
+        }
+    }
+}
+
+static uint8_t *kp_alloc_bar_strip(
+    int logical_w, int page_index, int total_pages,
+    const int *chapter_starts, int n_chapters, int bar_height, int bit_depth
+) {
+    int total_h = bar_height + 1;
+    uint8_t *strip = (uint8_t *)malloc((size_t)logical_w * (size_t)total_h);
+    if (!strip) return NULL;
+    uint8_t track_val = (bit_depth == 1) ? 255u : 170u;
+    memset(strip, 255, (size_t)logical_w); /* row 0: 1px white contrast halo */
+    memset(strip + (size_t)logical_w, track_val, (size_t)logical_w * (size_t)bar_height);
+
+    if (bit_depth == 1 && bar_height >= 2) {
+        memset(strip + (size_t)(total_h - 1) * (size_t)logical_w, 0, (size_t)logical_w);
+        for (int y = 1; y < total_h; y++) {
+            strip[(size_t)y * (size_t)logical_w] = 0u;
+            strip[(size_t)y * (size_t)logical_w + (size_t)(logical_w - 1)] = 0u;
+        }
+    }
+
+    double frac = ((double)page_index + 1.0) / (double)total_pages;
+    if (frac < 0.0) frac = 0.0;
+    if (frac > 1.0) frac = 1.0;
+    int filled_w = kp_round_half_even_d((double)logical_w * frac);
+    if (filled_w < 1) filled_w = 1;
+    if (filled_w > logical_w) filled_w = logical_w;
+    for (int y = 1; y < total_h; y++) {
+        memset(strip + (size_t)y * (size_t)logical_w, 0, (size_t)filled_w);
+    }
+
+    for (int i = 0; i < n_chapters; i++) {
+        int cs = chapter_starts[i];
+        if (cs > 0 && cs < total_pages) {
+            int tx = kp_round_half_even_d((double)logical_w * (double)cs / (double)total_pages);
+            if (tx < 1) tx = 1;
+            if (tx > logical_w - 2) tx = logical_w - 2;
+            uint8_t tick = (tx < filled_w) ? 255u : 0u;
+            for (int y = 1; y < total_h; y++) {
+                strip[(size_t)y * (size_t)logical_w + (size_t)tx] = tick;
+            }
+        }
+    }
+    return strip;
+}
+
+KP_API int stamp_overlay_c(
+    uint8_t *buf,
+    int w,
+    int h,
+    int target_fmt,
+    int bit_depth,
+    int page_index,
+    int total_pages,
+    const int *chapter_starts,
+    int n_chapters,
+    int bar_height,
+    int skip_cover,
+    int rot_mode,
+    int show_progress_bar,
+    int show_page_numbers,
+    int inset_top,
+    int inset_right,
+    int inset_bottom,
+    int inset_left,
+    int corner_pad
+) {
+    if (!buf || !valid_dims(w, h)) return -1;
+    if (target_fmt < 0 || target_fmt > 2) return -1;
+    if (bit_depth != 1 && bit_depth != 2) return -1;
+    if (rot_mode < 0 || rot_mode > 2) return -1;
+    if (n_chapters < 0 || (n_chapters > 0 && !chapter_starts)) return -1;
+
+    if (!show_progress_bar && !show_page_numbers) return 0;
+    if (total_pages <= 0) return 0;
+    if (show_progress_bar && bar_height <= 0) {
+        if (!show_page_numbers) return 0;
+        show_progress_bar = 0;
+    }
+    if (page_index < 0 || page_index >= total_pages) return -1;
+    if (skip_cover && page_index == 0 && total_pages > 1) return 0;
+
+    int lw = (rot_mode != 0) ? h : w;
+    int lh = (rot_mode != 0) ? w : h;
+    int it = (inset_top > 0) ? inset_top : 0;
+    int ir = (inset_right > 0) ? inset_right : 0;
+    int ib = (inset_bottom > 0) ? inset_bottom : 0;
+    int il = (inset_left > 0) ? inset_left : 0;
+    int l_it = it, l_ir = ir, l_ib = ib, l_il = il;
+    if (rot_mode == 1) {
+        l_it = ir; l_ir = ib; l_ib = il; l_il = it;
+    } else if (rot_mode == 2) {
+        l_it = il; l_ir = it; l_ib = ir; l_il = ib;
+    }
+    int64_t cp = (corner_pad > 0) ? (int64_t)corner_pad : 0LL;
+    int64_t xl64 = ((int64_t)l_il > cp) ? (int64_t)l_il : cp;
+    int64_t xr_pad = ((int64_t)l_ir > cp) ? (int64_t)l_ir : cp;
+    int64_t xr64 = (int64_t)lw - xr_pad;
+    int64_t avail_lw64 = xr64 - xl64;
+    int64_t y_bot64 = (int64_t)lh - (int64_t)l_ib;
+    int64_t avail_lh64 = y_bot64 - (int64_t)l_it;
+    if (avail_lw64 < 16LL || avail_lh64 < 8LL || xl64 < 0LL || xr64 > (int64_t)lw || y_bot64 <= 0LL || y_bot64 > (int64_t)lh) return 0;
+    int x_left = (int)xl64;
+    int x_right = (int)xr64;
+    int avail_lw = (int)avail_lw64;
+    int y_bot = (int)y_bot64;
+    int avail_lh = (int)avail_lh64;
+
+    /* Guard bar_height in int64_t so bar_height == INT_MAX never wraps negative or overflows allocation */
+    int64_t bar_total_h64 = (int64_t)bar_height + 1LL;
+
+    /* Case 1: Progress bar only */
+    if (show_progress_bar && !show_page_numbers) {
+        if (avail_lw < 16 || bar_total_h64 <= 0LL || (int64_t)avail_lh < bar_total_h64 + 4LL) return 0;
+        int total_h = (int)bar_total_h64;
+        uint8_t *strip = kp_alloc_bar_strip(avail_lw, page_index, total_pages, chapter_starts, n_chapters, bar_height, bit_depth);
+        if (!strip) return -1;
+        kp_stamp_vis_rect(buf, w, h, target_fmt, rot_mode, strip, avail_lw, total_h, x_left, y_bot - total_h);
+        free(strip);
+        return 1;
+    }
+
+    int ch_w = 0, ch_h = 0;
+    if (render_page_number_chip_u8(page_index, total_pages, NULL, &ch_w, &ch_h, 0) != 0) return -1;
+    uint8_t chip[40 * 6 * 11 + 64];
+    if (ch_w * ch_h > (int)sizeof(chip)) return -1;
+    if (render_page_number_chip_u8(page_index, total_pages, chip, &ch_w, &ch_h, (int)sizeof(chip)) != 0) return -1;
+
+    /* Case 2: Page numbers only */
+    if (show_page_numbers && !show_progress_bar) {
+        if (avail_lw < ch_w + 4 || avail_lh < ch_h + 4) return 0;
+        kp_stamp_vis_rect(buf, w, h, target_fmt, rot_mode, chip, ch_w, ch_h, x_right - ch_w, y_bot - ch_h);
+        return 1;
+    }
+
+    /* Case 3: Progress bar + page number combined on bottom edge (zero overlap) */
+    int64_t max_h64 = (bar_total_h64 > (int64_t)ch_h) ? bar_total_h64 : (int64_t)ch_h;
+    if (avail_lw < ch_w + 20 || bar_total_h64 <= 0LL || (int64_t)avail_lh < max_h64 + 4LL) {
+        if (avail_lw >= 16 && bar_total_h64 > 0LL && (int64_t)avail_lh >= bar_total_h64 + 4LL) {
+            int bar_total_h = (int)bar_total_h64;
+            uint8_t *strip = kp_alloc_bar_strip(avail_lw, page_index, total_pages, chapter_starts, n_chapters, bar_height, bit_depth);
+            if (!strip) return -1;
+            kp_stamp_vis_rect(buf, w, h, target_fmt, rot_mode, strip, avail_lw, bar_total_h, x_left, y_bot - bar_total_h);
+            free(strip);
+            return 1;
         }
         return 0;
     }
-#if KP_AVX2_DISPATCH
-    if (kp_has_avx2()) {
-        return resize_u8_separable_avx2(src, src_stride, sw, sh, dst, dst_stride, dw, dh, is_lanczos);
+    int bar_total_h = (int)bar_total_h64;
+
+    int bar_w = avail_lw - ch_w;
+    uint8_t *bar_strip = kp_alloc_bar_strip(bar_w, page_index, total_pages, chapter_starts, n_chapters, bar_height, bit_depth);
+    if (!bar_strip) return -1;
+    kp_stamp_vis_rect(buf, w, h, target_fmt, rot_mode, bar_strip, bar_w, bar_total_h, x_left, y_bot - bar_total_h);
+    kp_stamp_vis_rect(buf, w, h, target_fmt, rot_mode, chip, ch_w, ch_h, x_right - ch_w, y_bot - ch_h);
+    free(bar_strip);
+    return 1;
+}
+
+/* =========================================================================
+ * Gamma LUT, Lossless 1-Bit XTG 90-Degree Rotation & Complete Page Renderer
+ * ========================================================================= */
+
+KP_API int kp_gamma_lut_u8(double gamma, uint8_t *out_lut256) {
+    if (!out_lut256 || !kp_is_finite_d(gamma) || gamma <= 0.0) return -1;
+    out_lut256[0] = 0u;
+    out_lut256[255] = 255u;
+    for (int i = 1; i < 255; i++) {
+        double v = kp_pow_d((double)i / 255.0, gamma) * 255.0;
+        out_lut256[i] = (uint8_t)kp_clamp_i(kp_round_half_even_d(v), 0, 255);
     }
-#endif
-    return resize_u8_separable_scalar(src, src_stride, sw, sh, dst, dst_stride, dw, dh, is_lanczos);
+    return 0;
+}
+
+KP_API int kp_rotate_xtg_bits_90(
+    const uint8_t *src_xtg,
+    int sw,
+    int sh,
+    int rot_dir, /* 0=none, 1=cw (rot90 k=3), 2=ccw (rot90 k=1) */
+    uint8_t *dst_xtg
+) {
+    if (!src_xtg || !dst_xtg || !valid_dims(sw, sh) || rot_dir < 0 || rot_dir > 2) return -1;
+    size_t s_rb = ((size_t)sw + 7u) / 8u;
+    if (rot_dir == 0) {
+        memcpy(dst_xtg, src_xtg, s_rb * (size_t)sh);
+        return 0;
+    }
+    int dw = sh, dh = sw;
+    size_t d_rb = ((size_t)dw + 7u) / 8u;
+    memset(dst_xtg, 0, d_rb * (size_t)dh);
+
+    if (rot_dir == 1) {
+        /* 90 deg CW: (sx, sy) -> (dx = sh - 1 - sy, dy = sx) */
+        for (int sy = 0; sy < sh; sy++) {
+            const uint8_t *srow = src_xtg + (size_t)sy * s_rb;
+            int dx = sh - 1 - sy;
+            int d_byte = dx >> 3;
+            uint8_t d_mask = (uint8_t)(0x80u >> (dx & 7));
+            for (int sx = 0; sx < sw; sx++) {
+                if (srow[sx >> 3] & (uint8_t)(0x80u >> (sx & 7))) {
+                    dst_xtg[(size_t)sx * d_rb + (size_t)d_byte] |= d_mask;
+                }
+            }
+        }
+    } else {
+        /* 90 deg CCW: (sx, sy) -> (dx = sy, dy = sw - 1 - sx) */
+        for (int sy = 0; sy < sh; sy++) {
+            const uint8_t *srow = src_xtg + (size_t)sy * s_rb;
+            int dx = sy;
+            int d_byte = dx >> 3;
+            uint8_t d_mask = (uint8_t)(0x80u >> (dx & 7));
+            for (int sx = 0; sx < sw; sx++) {
+                if (srow[sx >> 3] & (uint8_t)(0x80u >> (sx & 7))) {
+                    dst_xtg[(size_t)(sw - 1 - sx) * d_rb + (size_t)d_byte] |= d_mask;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void kp_put_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void kp_put_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+KP_API int kp_render_canvas_to_page_u8(
+    const uint8_t *canvas,
+    int cw,
+    int ch,
+    int target_w,
+    int target_h,
+    int bit_depth,
+    int dither_mode, /* 0=floyd, 1=ostromoukhov, 2=atkinson, 3=hybrid, 4=hybrid_ostro */
+    double gamma,
+    float strength,
+    float thr,
+    const float *xth_levels4,
+    int landscape_rot, /* 1=cw, 2=ccw */
+    uint8_t *out_blob,
+    int max_bytes
+) {
+    if (!canvas || !out_blob || !valid_dims(cw, ch) || !valid_dims(target_w, target_h)) return -1;
+    if (max_bytes < 22 || (bit_depth != 1 && bit_depth != 2) || dither_mode < 0 || dither_mode > 4) return -1;
+    int needs_rotate = (cw == target_h && ch == target_w && target_w != target_h);
+    if (!needs_rotate && (cw != target_w || ch != target_h)) return -1;
+
+    uint8_t lut[256];
+    if (kp_gamma_lut_u8(gamma, lut) != 0) return -1;
+
+    size_t data_sz = (bit_depth == 1)
+        ? (((size_t)target_w + 7u) / 8u) * (size_t)target_h
+        : (size_t)target_w * (((size_t)target_h + 7u) / 8u) * 2u;
+    size_t total_sz = 22u + data_sz;
+    if (total_sz > (size_t)max_bytes || total_sz > (size_t)INT_MAX) return -1;
+
+    /* 22-byte XTG/XTH page header */
+    out_blob[0] = 'X';
+    out_blob[1] = 'T';
+    out_blob[2] = (bit_depth == 1) ? 'G' : 'H';
+    out_blob[3] = 0;
+    kp_put_u16_le(out_blob + 4, (uint16_t)target_w);
+    kp_put_u16_le(out_blob + 6, (uint16_t)target_h);
+    out_blob[8] = 0;
+    out_blob[9] = 0;
+    kp_put_u32_le(out_blob + 10, (uint32_t)data_sz);
+    memset(out_blob + 14, 0, 8u);
+
+    uint8_t *payload = out_blob + 22u;
+    int rot_dir = (landscape_rot == 2) ? 2 : 1;
+
+    if (bit_depth == 1) {
+        size_t vis_sz = (((size_t)cw + 7u) / 8u) * (size_t)ch;
+        uint8_t *dst_bits = needs_rotate ? (uint8_t *)malloc(vis_sz) : payload;
+        if (!dst_bits) return -1;
+        int rc = -1;
+        if (dither_mode == 4) rc = hybrid_ostro_lut_to_xtg(canvas, lut, dst_bits, cw, ch, strength, thr);
+        else if (dither_mode == 3) rc = hybrid_floyd_lut_to_xtg(canvas, lut, dst_bits, cw, ch, strength, thr);
+        else if (dither_mode == 1) rc = ostromoukhov_lut_to_xtg(canvas, lut, dst_bits, cw, ch, strength, thr);
+        else if (dither_mode == 2) rc = atkinson_lut_to_xtg(canvas, lut, dst_bits, cw, ch, strength, thr);
+        else rc = floyd_lut_to_xtg(canvas, lut, dst_bits, cw, ch, strength, thr);
+        if (rc != 0) {
+            if (needs_rotate) free(dst_bits);
+            return -1;
+        }
+        if (needs_rotate) {
+            rc = kp_rotate_xtg_bits_90(dst_bits, cw, ch, rot_dir, payload);
+            free(dst_bits);
+            if (rc != 0) return -1;
+        }
+        return (int)total_sz;
+    }
+
+    const uint8_t *src_xth = canvas;
+    uint8_t *rot_buf = NULL;
+    if (needs_rotate) {
+        rot_buf = (uint8_t *)malloc((size_t)cw * (size_t)ch);
+        if (!rot_buf) return -1;
+        if (rotate_u8_90(canvas, cw, ch, rot_dir, rot_buf) != 0) {
+            free(rot_buf);
+            return -1;
+        }
+        src_xth = rot_buf;
+    }
+    int rc = dither_lut_to_xth(src_xth, lut, payload, target_w, target_h, dither_mode, strength, xth_levels4);
+    free(rot_buf);
+    return (rc == 0) ? (int)total_sz : -1;
 }

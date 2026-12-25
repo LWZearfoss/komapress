@@ -8,18 +8,23 @@ import subprocess
 import sys
 import time
 import zipfile
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
+from typing import TypeVar
 
+import numpy as np
 from PIL import Image
 
-from komapress._native import is_native_available
+from komapress._capi import is_native_available
+from komapress._pipeline import effective_insets, rotate_insets_for_landscape
 from komapress.config import EncoderConfig
 from komapress.detectors import list_detectors
 from komapress.devices import get_device_preset, list_device_presets
 from komapress.exporters import build_cbz_volume, build_epub_volume
 from komapress.image_ops import is_valid_archive_image, natural_sort_key
 from komapress.metadata import extract_comic_metadata, merge_comic_metadata
+from komapress.overlay import stamp_overlay_on_gray
 from komapress.sources import ARCHIVE_EXTS
 from komapress.xtc import (
     _resolve_detector,
@@ -59,14 +64,71 @@ def _discover_inputs(inputs: list[Path]) -> list[tuple[str, Path]]:
     return out
 
 
-def _encode_chapter_proc(args: tuple[Path, EncoderConfig, int]) -> list[bytes]:
-    path, cfg, page_workers = args
-    return encode_chapter_source(path, cfg, workers=page_workers)
+_EncT = TypeVar("_EncT")
 
 
-def _encode_canvases_proc(args: tuple[Path, EncoderConfig, int]) -> list[Image.Image]:
-    path, cfg, page_workers = args
-    return encode_chapter_canvases(path, cfg, workers=page_workers)
+def _encode_chapter_proc(args: tuple[Path, EncoderConfig, int, bool]) -> list[bytes]:
+    path, cfg, page_workers, is_first = args
+    return encode_chapter_source(path, cfg, workers=page_workers, is_first_chapter=is_first)
+
+
+def _encode_canvases_proc(args: tuple[Path, EncoderConfig, int, bool]) -> list[Image.Image]:
+    path, cfg, page_workers, is_first = args
+    return encode_chapter_canvases(path, cfg, workers=page_workers, is_first_chapter=is_first)
+
+
+def _encode_chapters_parallel(
+    sources: list[tuple[str, Path]],
+    cfg: EncoderConfig,
+    *,
+    shared_detector,
+    chap_workers: int,
+    page_workers: int,
+    direct_fn: Callable[..., list[_EncT]],
+    proc_fn: Callable[[tuple[Path, EncoderConfig, int, bool]], list[_EncT]],
+) -> list[tuple[str, list[_EncT]]]:
+    """Encode chapters across threads/processes while marking only chapter 0 as `is_first_chapter=True`."""
+    if chap_workers == 1:
+        return [
+            (lbl, direct_fn(p, cfg, detector=shared_detector, workers=page_workers, is_first_chapter=(idx == 0)))
+            for idx, (lbl, p) in enumerate(sources)
+        ]
+    if shared_detector is None:
+        proc_pool: ProcessPoolExecutor | None = None
+        try:
+            proc_pool = ProcessPoolExecutor(max_workers=chap_workers)
+        except (OSError, PermissionError):
+            proc_pool = None
+        if proc_pool is not None:
+            with proc_pool:
+                res = list(
+                    proc_pool.map(
+                        proc_fn, [(p, cfg, page_workers, idx == 0) for idx, (_, p) in enumerate(sources)]
+                    )
+                )
+            return [(lbl, items) for (lbl, _), items in zip(sources, res, strict=True)]
+        with ThreadPoolExecutor(max_workers=chap_workers) as pool:
+            futs = [
+                (
+                    lbl,
+                    pool.submit(
+                        direct_fn, p, cfg, detector=None, workers=page_workers, is_first_chapter=(idx == 0)
+                    ),
+                )
+                for idx, (lbl, p) in enumerate(sources)
+            ]
+            return [(lbl, fut.result()) for lbl, fut in futs]
+    with ThreadPoolExecutor(max_workers=chap_workers) as pool:
+        futs = [
+            (
+                lbl,
+                pool.submit(
+                    direct_fn, p, cfg, detector=shared_detector, workers=page_workers, is_first_chapter=(idx == 0)
+                ),
+            )
+            for idx, (lbl, p) in enumerate(sources)
+        ]
+        return [(lbl, fut.result()) for lbl, fut in futs]
 
 
 def _parse_bezel_insets(raw: str) -> tuple[int, int, int, int]:
@@ -77,8 +139,16 @@ def _parse_bezel_insets(raw: str) -> tuple[int, int, int, int]:
     return (vals[0], vals[1], vals[2], vals[3])
 
 
+def _parse_xth_levels(raw: str) -> tuple[float, float, float, float]:
+    parts = [p.strip() for p in raw.split(",")]
+    if len(parts) != 4:
+        raise ValueError(f"--xth-levels must be 4 comma-separated floats 'L0,L1,L2,L3', got {raw!r}")
+    vals = tuple(float(p) for p in parts)
+    return (vals[0], vals[1], vals[2], vals[3])
+
+
 def _cmd_devices(_args: argparse.Namespace) -> int:
-    print(f"Native C11 accelerator: {'active' if is_native_available() else 'pure-NumPy fallback'}\n")
+    print(f"Native C11 accelerator: {'active' if is_native_available() else 'unavailable'}\n")
     print(f"{'Preset':14s} {'Resolution':11s} {'PPI':>4s}  {'Bezel TRBL':13s} {'Device'}")
     print("-" * 78)
     for d in list_device_presets():
@@ -172,10 +242,18 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         split_wide_panels=args.split_wide_panels,
         embed_thumbnail=args.embed_thumbnail,
         detector=args.detector,
-        detector_model=args.model,
         pdf_target_height=args.pdf_height,
         bezel_insets=bezel_insets,
         footer_corner_pad=footer_corner_pad,
+        descreen_halftones=not args.no_descreen,
+        flat_field_illumination=not args.no_flat_field,
+        contrast_preserving_color=not args.no_contrast_color,
+        typography_aware_pack=args.typography_pack,
+        status_bar_reserve_top=args.status_bar_top,
+        status_bar_reserve_bottom=args.status_bar_bottom,
+        keep_cover_upright=args.keep_cover_upright,
+        spread_mode=args.spread_mode,
+        xth_levels=_parse_xth_levels(args.xth_levels) if args.xth_levels else None,
     )
 
     out_path = Path(args.output)
@@ -201,44 +279,52 @@ def _cmd_convert(args: argparse.Namespace) -> int:
     language = args.language or merged_meta.language
 
     if out_fmt in ("cbz", "epub"):
-        if chap_workers == 1:
-            encoded_c = [
-                (lbl, encode_chapter_canvases(p, cfg, detector=shared_detector, workers=page_workers))
-                for lbl, p in sources
-            ]
-        elif shared_detector is None:
-            proc_pool: ProcessPoolExecutor | None = None
-            try:
-                proc_pool = ProcessPoolExecutor(max_workers=chap_workers)
-            except (OSError, PermissionError):
-                proc_pool = None
-            if proc_pool is not None:
-                with proc_pool:
-                    res_c = list(proc_pool.map(_encode_canvases_proc, [(p, cfg, page_workers) for _, p in sources]))
-                encoded_c = [(lbl, cs) for (lbl, _), cs in zip(sources, res_c, strict=True)]
-            else:
-                with ThreadPoolExecutor(max_workers=chap_workers) as pool:
-                    futs_c = [
-                        (lbl, pool.submit(encode_chapter_canvases, p, cfg, detector=None, workers=page_workers))
-                        for lbl, p in sources
-                    ]
-                    encoded_c = [(lbl, fut.result()) for lbl, fut in futs_c]
-        else:
-            with ThreadPoolExecutor(max_workers=chap_workers) as pool:
-                futs_c = [
-                    (
-                        lbl,
-                        pool.submit(
-                            encode_chapter_canvases, p, cfg, detector=shared_detector, workers=page_workers
-                        ),
-                    )
-                    for lbl, p in sources
-                ]
-                encoded_c = [(lbl, fut.result()) for lbl, fut in futs_c]
+        encoded_c = _encode_chapters_parallel(
+            sources,
+            cfg,
+            shared_detector=shared_detector,
+            chap_workers=chap_workers,
+            page_workers=page_workers,
+            direct_fn=encode_chapter_canvases,
+            proc_fn=_encode_canvases_proc,
+        )
         encoded_c = [(lbl, cs) for lbl, cs in encoded_c if cs]
         if not encoded_c:
             print("Error: no readable pages were produced from inputs.", file=sys.stderr)
             return 1
+        if cfg.progress_bar or cfg.page_numbers:
+            total_c = sum(len(cs) for _, cs in encoded_c)
+            chap_starts_c: list[int] = []
+            acc_c = 0
+            for _, cs in encoded_c:
+                chap_starts_c.append(acc_c)
+                acc_c += len(cs)
+            eff_ins = effective_insets(cfg)
+            land_ins = rotate_insets_for_landscape(eff_ins, cfg.landscape_rotation) if cfg.width < cfg.height else eff_ins
+            stamped_c: list[tuple[str, list[Image.Image]]] = []
+            g_idx = 0
+            for lbl, cs in encoded_c:
+                out_cs: list[Image.Image] = []
+                for im in cs:
+                    im_ins = land_ins if (im.width > im.height and cfg.width < cfg.height) else eff_ins
+                    arr_s = stamp_overlay_on_gray(
+                        np.asarray(im.convert("L"), dtype=np.uint8),
+                        g_idx,
+                        total_c,
+                        chapter_starts=chap_starts_c,
+                        bar_height=cfg.progress_bar_height,
+                        bit_depth=cfg.bit_depth,
+                        skip_cover=cfg.progress_bar_skip_cover,
+                        landscape_rotation=None,
+                        show_progress_bar=cfg.progress_bar,
+                        show_page_numbers=cfg.page_numbers,
+                        insets=im_ins,
+                        corner_pad=cfg.footer_corner_pad,
+                    )
+                    out_cs.append(Image.fromarray(arr_s, mode="L"))
+                    g_idx += 1
+                stamped_c.append((lbl, out_cs))
+            encoded_c = stamped_c
         if out_fmt == "cbz":
             page_count, chap_count = build_cbz_volume(
                 out_path,
@@ -263,7 +349,11 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             )
         dt = time.perf_counter() - t0
         size_mb = out_path.stat().st_size / (1024 * 1024)
-        vis_w, vis_h = (cfg.height, cfg.width) if cfg.layout_mode == "landscape_halves" else (cfg.width, cfg.height)
+        vis_w, vis_h = (
+            (cfg.height, cfg.width)
+            if (cfg.layout_mode == "landscape_halves" and cfg.width < cfg.height)
+            else (cfg.width, cfg.height)
+        )
         print(
             f"Wrote {out_path} ({page_count} screens, {chap_count} chapters, "
             f"{vis_w}x{vis_h} {out_fmt.upper()}/{args.image_format} {cfg.layout_mode}, "
@@ -280,41 +370,15 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             print(f"Exported {count} preview PNGs to {prev_dir}")
         return 0
 
-    if chap_workers == 1:
-        encoded = [
-            (lbl, encode_chapter_source(p, cfg, detector=shared_detector, workers=page_workers))
-            for lbl, p in sources
-        ]
-    elif shared_detector is None:
-        proc_pool_x: ProcessPoolExecutor | None = None
-        try:
-            proc_pool_x = ProcessPoolExecutor(max_workers=chap_workers)
-        except (OSError, PermissionError):
-            proc_pool_x = None
-        if proc_pool_x is not None:
-            with proc_pool_x:
-                res_p = list(proc_pool_x.map(_encode_chapter_proc, [(p, cfg, page_workers) for _, p in sources]))
-            encoded = [(lbl, pgs) for (lbl, _), pgs in zip(sources, res_p, strict=True)]
-        else:
-            with ThreadPoolExecutor(max_workers=chap_workers) as pool:
-                futs = [
-                    (lbl, pool.submit(encode_chapter_source, p, cfg, detector=None, workers=page_workers))
-                    for lbl, p in sources
-                ]
-                encoded = [(lbl, fut.result()) for lbl, fut in futs]
-    else:
-        with ThreadPoolExecutor(max_workers=chap_workers) as pool:
-            futs = [
-                (
-                    lbl,
-                    pool.submit(
-                        encode_chapter_source, p, cfg, detector=shared_detector, workers=page_workers
-                    ),
-                )
-                for lbl, p in sources
-            ]
-            encoded = [(lbl, fut.result()) for lbl, fut in futs]
-
+    encoded = _encode_chapters_parallel(
+        sources,
+        cfg,
+        shared_detector=shared_detector,
+        chap_workers=chap_workers,
+        page_workers=page_workers,
+        direct_fn=encode_chapter_source,
+        proc_fn=_encode_chapter_proc,
+    )
     encoded = [(lbl, pgs) for lbl, pgs in encoded if pgs]
     if not encoded:
         print("Error: no readable pages were produced from inputs.", file=sys.stderr)
@@ -417,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dither",
         choices=("hybrid", "hybrid_ostro", "ostromoukhov", "floyd", "atkinson"),
         default="hybrid",
-        help="1-bit dithering strategy (default: hybrid; hybrid_ostro uses Ostromoukhov 2001 + bubble-clean).",
+        help="1-bit XTC & 2-bit XTCH dithering strategy (default: hybrid; hybrid_ostro uses Ostromoukhov 2001 + bubble-clean).",
     )
     p_conv.add_argument("--gamma", type=float, default=1.06, help="Tone gamma curve (default: 1.06).")
     p_conv.add_argument("--strength", type=float, default=0.94, help="Dither error diffusion strength (default: 0.94).")
@@ -445,6 +509,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Sub-split ultra-wide full-width panoramic panels into zoomed RTL/LTR halves.",
     )
     p_conv.add_argument("--landscape-rot", choices=("cw", "ccw"), default="cw", help="Rotation for landscape_halves.")
+    p_conv.add_argument(
+        "--spread-mode",
+        choices=("split", "auto_rotate", "upright"),
+        default="split",
+        help="Double-page spread handling: split (default), auto_rotate continuous splashes 90 deg, or upright.",
+    )
+    p_conv.add_argument("--no-descreen", action="store_true", help="Disable periodicity-gated screentone pre-descreening.")
+    p_conv.add_argument("--no-flat-field", action="store_true", help="Disable margin-gated spine-shadow illumination flattening.")
+    p_conv.add_argument("--no-contrast-color", action="store_true", help="Disable contrast-preserving RGB decolorization.")
+    p_conv.add_argument(
+        "--typography-pack",
+        action="store_true",
+        help="Boost panel zoom floor on dense small-dialogue panels for e-ink legibility.",
+    )
+    p_conv.add_argument(
+        "--status-bar-top",
+        type=int,
+        default=0,
+        help="Reserve top px band for native CrossPoint status bar (default: 0).",
+    )
+    p_conv.add_argument(
+        "--status-bar-bottom",
+        type=int,
+        default=0,
+        help="Reserve bottom px band for native CrossPoint status bar (default: 0).",
+    )
+    p_conv.add_argument(
+        "--keep-cover-upright",
+        action="store_true",
+        help="Keep page 0 upright in portrait even when --layout landscape_halves is used.",
+    )
+    p_conv.add_argument(
+        "--xth-levels",
+        default="",
+        help="Optional 4 calibrated ascending reflectance centroids 'L0,L1,L2,L3' for 2-bit XTCH (e.g. '0,65,185,255').",
+    )
     p_conv.add_argument("--title", default="", help="Volume title embedded in metadata (auto-reads ComicInfo/EPUB).")
     p_conv.add_argument("--author", default="", help="Author embedded in metadata (auto-reads ComicInfo/EPUB).")
     p_conv.add_argument("--publisher", default="", help="Publisher embedded in metadata.")
@@ -479,11 +579,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--detector",
         default="classical",
         help=f"Panel detector backend (built-in: {', '.join(list_detectors())}; default: classical).",
-    )
-    p_conv.add_argument(
-        "--model",
-        default="",
-        help="Optional ONNX model file path when using --detector onnx.",
     )
     p_conv.add_argument(
         "--pdf-height",

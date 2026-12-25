@@ -12,6 +12,8 @@ dist/
 .eggs/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.hypothesis/
 .venv/
 venv/
 

@@ -8,14 +8,21 @@ on:
 
 jobs:
   c-sanitizers:
-    name: C11 Strict (-Wconversion) + ASan + UBSan
+    name: C11 Strict (-Wconversion) + ASan + UBSan + ARM64 NEON
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Compile strict C11 shared library (-Wall -Wextra -Werror -Wpedantic -Wconversion)
-        run: gcc -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -fPIC -shared csrc/eink_fast.c -o src/komapress/_eink_fast.so
-      - name: Run C11 AddressSanitizer & UndefinedBehaviorSanitizer tests
+      - name: Compile strict C11 shared library (12-unit AVX2 + Forced Scalar -DKP_DISABLE_AVX2)
+        run: |
+          SRCS="csrc/kp_audit.c csrc/kp_dither.c csrc/kp_geom.c csrc/kp_image.c csrc/kp_masking.c csrc/kp_pack.c csrc/kp_panels.c csrc/kp_pipeline.c csrc/kp_preprocess.c csrc/kp_veto.c csrc/kp_vision.c csrc/kp_xtc.c"
+          gcc -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Icsrc -Icsrc/include -fPIC -shared $SRCS -lm -o src/komapress/_eink_fast.so
+          gcc -O3 -std=c11 -ffp-contract=off -DKP_DISABLE_AVX2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Icsrc -Icsrc/include -fPIC -shared $SRCS -lm -o /tmp/_eink_fast_scalar.so
+      - name: Run 10 native C11 ASan/UBSan test suites & 17-op fuzzer (AVX2 + Forced Scalar)
         run: make test-san
+      - name: Cross-compile ARM64 NEON C11 path (-Wconversion -Wshadow)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang
+          make test-neon
 
   architecture:
     name: Code Architecture, Anti-Entropy & Hygiene Gate
@@ -25,10 +32,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install ruff
-        run: python -m pip install --upgrade pip ruff
+      - name: Install ruff & mypy
+        run: python -m pip install --upgrade pip ruff mypy numpy Pillow
       - name: Lint with ruff
         run: ruff check src tests benchmarks scripts
+      - name: Static type check all source modules with mypy
+        run: mypy src
       - name: Run AST architecture, DAG & hygiene gate
         run: python scripts/check_architecture.py
 
@@ -40,23 +49,21 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Build sdist and wheel with required native C11 extension
-        env:
-          KOMAPRESS_REQUIRE_NATIVE: "1"
+      - name: Build sdist and wheel with mandatory native C11 extension
         run: |
           python -m pip install --upgrade pip build setuptools wheel
           python -m build
-          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/eink_fast.h"
+          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/include/komapress.h"
+          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/kp_internal.h"
+          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/kp_pipeline.c"
           python -m zipfile -l dist/komapress-*.whl | grep -q "_eink_fast"
       - name: Verify clean install directly from sdist
-        env:
-          KOMAPRESS_REQUIRE_NATIVE: "1"
         run: |
           python -m pip install dist/komapress-*.tar.gz
           python -c "import komapress; assert komapress.is_native_available()"
 
   python-tests:
-    name: Python ${{ matrix.python-version }} (Native C11 + Pure-NumPy)
+    name: Python ${{ matrix.python-version }} (Native C11)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -67,19 +74,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install komapress (non-editable wheel + dev deps, native C11 required)
-        env:
-          KOMAPRESS_REQUIRE_NATIVE: "1"
+      - name: Install komapress (mandatory C11 extension + dev deps)
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install ".[dev]"
       - name: Verify native C11 accelerator loaded
         run: python -c "import komapress; assert komapress.is_native_available()"
-      - name: Run pytest suite (Native C11)
-        run: pytest -v
-      - name: Run pytest suite (Pure-NumPy fallback)
-        env:
-          KOMAPRESS_DISABLE_NATIVE: "1"
+      - name: Run pytest suite
         run: pytest -v
       - name: Lint with ruff
         run: ruff check src tests benchmarks scripts
@@ -87,18 +88,24 @@ jobs:
         run: komapress devices
 
   wasm-web:
-    name: WebAssembly (C11 wasm32) & Browser Modules
+    name: WebAssembly SIMD128 (C11 wasm32) & Browser Modules
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Verify reproducible C11 -> wasm32 build & browser module parity
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Verify reproducible C11 -> wasm32 SIMD128 build, browser parity & Python<->JS differential parity
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
           make wasm
           node tests/test_wasm_parity.mjs
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install ".[dev]"
+          pytest -v tests/test_py_js_parity.py
 
   benchmarks:
     name: Performance, Complexity & Memory Gate
@@ -109,10 +116,26 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install komapress with native C11 accelerator
-        env:
-          KOMAPRESS_REQUIRE_NATIVE: "1"
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install .
       - name: Run deterministic performance, complexity & peak-memory gate
-        run: python benchmarks/bench_ci.py --check
+        run: |
+          python benchmarks/bench_ci.py --check
+          python benchmarks/ocr_eval.py
+
+  playwright-e2e:
+    name: Web Studio Playwright Chromium E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build single SIMD128 WASM and run Chromium Playwright E2E
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
+          make wasm
+          npm install --no-save playwright
+          npx playwright install chromium
+          node tests/e2e/test_web_studio.spec.mjs

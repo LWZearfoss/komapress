@@ -17,12 +17,17 @@ This document encodes the engineering principles, review architecture, and testi
    - Keep geometric predicates orthogonal and readable (small focused helpers rather than 250-line monolithic branches).
    - Actively fight code entropy: whenever a bug fix tempts you to stack another conditional onto an existing heuristic, pause and simplify or unify the underlying model instead.
    - Maintain shared constants (e.g., `WEBTOON_ASPECT_RATIO`) and single-responsibility modules.
-3. **Cross-Runtime Parity (C11 Native, Pure-NumPy Fallback, WebAssembly & Browser Studio):**
-   - Any behavior change in `src/komapress/` must stay consistent across:
-     1. Native C11 extension (`csrc/`),
-     2. Pure-NumPy fallback (`KOMAPRESS_DISABLE_NATIVE=1`),
-     3. Browser WebAssembly + JS pipeline (`web/src/`).
-   - Whenever an algorithm change alters rendered `.xtc`/`.xtch` bytes, bump the `EncoderConfig.cache_signature()` epoch prefix (e.g., `kp1:` -> `kp2:`) so downstream caches invalidate deterministically.
+3. **Single-Source 7-Layer C11 Engine + Cross-Runtime Parity (Native x86-64 AVX2, ARM64 NEON, & WASM SIMD128):**
+   - ALL algorithmic logic lives in ONE 12-unit, strictly acyclic 7-layer freestanding C11 library (`csrc/include/komapress.h`, 117 `KP_API` exports):
+     - **L0 Foundation:** `csrc/kp_internal.h`, `csrc/wasm_runtime.c`
+     - **L1 Kernels:** `csrc/kp_geom.c` (1D runs, borders, polygons), `csrc/kp_vision.c` (CCL, morphology, Radon, folio clustering), `csrc/kp_image.c` (Lanczos-3, descreen, flat-field, levels, trimming)
+     - **L2 Preprocessing:** `csrc/kp_preprocess.c` (deskew, spread splitting, 2D CC folio pruning)
+     - **L3 Vetoes & Masking:** `csrc/kp_veto.c` (bubble/frame/neck vetoes), `csrc/kp_masking.c` (Jordan-curve overlap exclusion, footnotes, seam-overhang rescue)
+     - **L4 Detection:** `csrc/kp_panels.c` (3-pass XY-cut, 8-CC pinwheels, diagonal Radon cuts, Suri webtoon strips)
+     - **L5 Packing, Rendering & Container:** `csrc/kp_pack.c` (reading-order DAG, Global DP packer, compositor, landscape slicer), `csrc/kp_dither.c` (5-mode 1-bit/2-bit dithering, overlays), `csrc/kp_xtc.c` (XTC/XTCH container codec & validator)
+     - **L6 Pipeline & QA:** `csrc/kp_pipeline.c` (device presets, `kp_process_page_u8`), `csrc/kp_audit.c` (10-axis orthogonal QA auditor & scorer)
+   - Compiled to mandatory native wheels (`x86-64` AVX2 + `ARM64` NEON) and ONE standalone WebAssembly SIMD128 binary (`web/wasm/eink_fast.wasm`). Python (`src/komapress/`) and Browser JS (`web/src/`) are thin I/O, CLI, archive, and UI shells over the C11 engine.
+   - Whenever an algorithm change alters rendered `.xtc`/`.xtch` bytes, bump the `EncoderConfig.cache_signature()` epoch prefix (e.g., `kp5:` -> `kp6:`) so downstream caches invalidate deterministically.
 
 ---
 
@@ -44,17 +49,14 @@ Every significant algorithmic or release change must pass an iterative **Impleme
 
 ## 3. Testing Doctrine
 
-Tests in `tests/` must combine five complementary layers:
+Tests combine five complementary layers — with ALL algorithmic, mathematical, and regression suites written natively in C11 (`csrc/tests/`), and Python/Node suites testing I/O boundaries and cross-runtime parity:
 
-1. **Deterministic Unit & Contract Tests:** Exact verification of XTC/XTCH binary format, C11 vs. NumPy bit-exact parity, dithering, overlays, and CLI/exporter workflows.
-2. **Combinatorial Multi-Hazard Fuzzing (`tests/test_fuzz_adversarial.py`):** Seeded synthetic page generators composing simultaneous hazards under `np.errstate(all="raise")` (zero `NaN`s, zero `RuntimeWarning`s).
-3. **Metamorphic Invariants (`tests/test_metamorphic_iou.py`):**
-   - Idempotency (`trim_margins(trim_margins(x)) == trim_margins(x)`),
-   - Outer padding/margin shift invariance,
-   - DPI/resolution scale invariance (`0.75x` .. `2.0x`),
-   - RTL <-> LTR horizontal mirror symmetry invariance,
-   - Photometric / paper-tint / gamma / JPEG Q75 compression robustness.
-4. **Ground-Truth IoU & Negative Controls:** Quantitative panel IoU (`>= 0.92`) and reading-order fidelity on structured layouts, paired with negative controls (full-bleed splashes, dark skies, unframed prose, spaced cover credits, pale embossed covers) that must *never* false-split or false-erase.
+1. **Native C11 Unit, Regression & Metamorphic Suites (`csrc/tests/*.c` under `make test-san`):** 10 standalone ASan+UBSan suites (`test_foundation`, `test_dither_and_overlay`, `test_vision_and_image`, `test_preprocess`, `test_veto_and_mask`, `test_panels_and_diagonal`, `test_layout_and_pack`, `test_xtc_codec`, `test_audit_and_regress`, `test_metamorphic_fuzz`) + 17-op standalone fuzzer (`csrc/fuzz_eink_fast.c`), verified on BOTH AVX2 and forced scalar (`-DKP_DISABLE_AVX2`).
+2. **Metamorphic & Formal Invariants (`csrc/tests/test_metamorphic_fuzz.c` & `formal/KomapressModel.lean`):**
+   - Lean 4 machine-checked proofs for DAG totality/acyclicity, mirror symmetry, DP optimality, ink conservation, and bezel bounds;
+   - Idempotency (`trim_margins(trim_margins(x)) == trim_margins(x)`), outer margin shift invariance, DPI scale invariance, RTL <-> LTR mirror symmetry, and 500-seed property fuzzing.
+3. **Cross-Runtime WASM & Python↔JS Differential Parity (`tests/test_wasm_parity.mjs`, `tests/test_py_js_parity.py`, `tests/e2e/test_web_studio.spec.mjs`):** Exact parity between native C11 and freestanding `wasm32` SIMD128, including a 50-page sequential bounded-heap zero-leak test (`wasm_active_bytes() === 0`).
+4. **Python Boundary & Archive Security (`tests/test_*.py`):** Pillow 16-bit/tRNS/EXIF/CMYK decoding, ZIP decompression bomb / percent-encoded EPUB / duplicate-entry security, streaming disk `inspect_xtc`, CLI/CBZ/EPUB exporters, custom detector plugins, and benchmark dataset loaders.
 5. **Copyright & Privacy Hygiene:** **Never** commit copyrighted manga images, personal file paths, hostnames, or private identifiers into git. All tests in the repository must use purely synthetic procedural fixtures.
 
 ---
@@ -63,12 +65,12 @@ Tests in `tests/` must combine five complementary layers:
 
 Every commit or release tag must pass all 9 CI checks cleanly:
 
-1. Strict C11 compilation (`-std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow`)
-2. AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`) on C test harness
-3. Native C11 `pytest` (100% green)
-4. Pure-NumPy fallback `KOMAPRESS_DISABLE_NATIVE=1 pytest` (100% green)
-5. `ruff check src tests benchmarks scripts` (zero warnings)
-6. Wheel & sdist build + clean sdist install smoke test
-7. Browser WebAssembly & JS parity check (`make wasm` + `node tests/test_wasm_parity.mjs`)
+1. Strict C11 compilation (`-std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow`, both AVX2 & `-DKP_DISABLE_AVX2` scalar) + ARM64 NEON cross-compile (`make test-neon`)
+2. AddressSanitizer + UndefinedBehaviorSanitizer + 512-input fuzz-smoke (`make test-san`)
+3. Mandatory C11 `pytest` (100% green)
+4. `ruff check src tests benchmarks scripts` & `mypy src` (zero errors)
+5. Wheel & sdist build + clean sdist install smoke test
+6. Browser WebAssembly SIMD128 & JS parity check (`make wasm` + `node tests/test_wasm_parity.mjs` + `tests/test_py_js_parity.py`)
+7. Live Playwright Chromium E2E (`node tests/e2e/test_web_studio.spec.mjs`)
 8. Performance, complexity-scaling & peak-memory benchmark gate (`make bench` / `python benchmarks/bench_ci.py --check`)
 9. Code architecture, acyclic DAG & hygiene gate (`make arch` / `python scripts/check_architecture.py`)

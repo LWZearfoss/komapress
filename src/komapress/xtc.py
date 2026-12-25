@@ -8,7 +8,7 @@ import os
 import struct
 import threading
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,36 +17,28 @@ from typing import TypeVar
 import numpy as np
 from PIL import Image
 
-from komapress._native import floyd_serp_to_xtg
-from komapress.config import EncoderConfig
-from komapress.detectors import PanelDetector, get_detector
-from komapress.dither import render_canvas_to_page
-from komapress.image_ops import (
-    decode_gray_image,
-    estimate_skew_angle,
-    is_blank_page,
-    normalize_levels,
-    prune_page_numbers,
-    split_spread_smart,
-    trim_margins,
+from komapress._capi import xtc_build_mem, xtc_build_thumbnail_u8, xtc_validate_mem
+from komapress._pipeline import (
+    EncodedPage,
+    decode_and_split_spreads,
+    effective_insets,
+    layout_base_page,
+    preprocess_base_page,
 )
+from komapress._pipeline import resolve_detector as _resolve_detector
+from komapress.config import EncoderConfig, LandscapeRotation
+from komapress.detectors import PanelDetector
+from komapress.dither import render_canvas_to_page
+from komapress.image_ops import is_blank_page
 from komapress.overlay import (
     XTC_PAGE_HEADER_SIZE,
     XTG_HEADER_FMT,
     XTG_MAGIC,
     XTH_MAGIC,
-    stamp_progress_bar_on_page,
 )
 from komapress.overlay import decode_page_blob as decode_page_blob
 from komapress.overlay import decode_xtg_page as decode_xtg_page
 from komapress.overlay import decode_xth_page as decode_xth_page
-from komapress.packer import (
-    compose_screen_u8,
-    pack_upright_dp,
-    rotate_insets_for_landscape,
-    smart_split_landscape_halves,
-)
-from komapress.panels import PanelRegion, detect_panel_regions, infer_canvas_bg
 from komapress.sources import iter_source_images
 
 log = logging.getLogger("komapress")
@@ -59,6 +51,10 @@ XTC_HEADER_SIZE = 56
 XTC_METADATA_SIZE = 256
 XTC_CHAPTER_SIZE = 96
 XTC_PAGE_ENTRY_SIZE = 16
+
+_CACHE_V2_MAGIC = b"KPC2"
+_ROT_TO_BYTE: dict[LandscapeRotation | None, int] = {None: 0, "cw": 1, "ccw": 2}
+_BYTE_TO_ROT: dict[int, LandscapeRotation | None] = {0: None, 1: "cw", 2: "ccw"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,40 +92,35 @@ class XtcMetadata:
     thumb_height: int = 0
 
 
-def _resolve_detector(cfg: EncoderConfig, detector: PanelDetector | None) -> PanelDetector | None:
-    if detector is not None:
-        return detector
-    key = cfg.detector.strip().lower()
-    if key == "classical":
-        return None
-    if key == "onnx":
-        return get_detector("onnx", model_path=cfg.detector_model)
-    kwargs = {"model_path": cfg.detector_model} if cfg.detector_model else {}
-    return get_detector(key, **kwargs)
-
-
-def _detect_regions(
-    bp: Image.Image | np.ndarray, cfg: EncoderConfig, detector: PanelDetector | None
-) -> tuple[list[PanelRegion], int]:
-    if detector is not None:
-        pil_bp = bp if isinstance(bp, Image.Image) else Image.fromarray(bp, mode="L")
-        return detector.detect(pil_bp, rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height)
-    return detect_panel_regions(
-        bp,
-        rtl=cfg.rtl,
-        target_w=cfg.width,
-        target_h=cfg.height,
-        diagonal_panels=cfg.diagonal_panels,
-        split_wide_panels=cfg.split_wide_panels,
-    )
-
-
-def _footer_reserve_px(cfg: EncoderConfig, screen_h: int) -> int:
-    """Reserve clean bottom clearance when progress bar or page numbers are stamped."""
-    bar_h = (cfg.progress_bar_height + 2) if cfg.progress_bar else 0
-    num_h = 12 if cfg.page_numbers else 0
-    reserve = max(bar_h, num_h)
-    return min(reserve, screen_h // 8) if reserve > 0 else 0
+def _encode_image_to_arrays_with_rot(
+    img_bytes: bytes,
+    config: EncoderConfig | None = None,
+    *,
+    detector: PanelDetector | None = None,
+    is_cover: bool = False,
+) -> list[tuple[np.ndarray, LandscapeRotation | None]]:
+    """Run single-source decode -> spread split -> preprocess -> layout pipeline, preserving per-page rotation."""
+    cfg = config or EncoderConfig()
+    eff_det = _resolve_detector(cfg, detector)
+    _gray_arr, base_pages, is_wide_input, _was_split, _split_x = decode_and_split_spreads(img_bytes, cfg)
+    is_wide_unsplit = is_wide_input and len(base_pages) == 1
+    out: list[tuple[np.ndarray, LandscapeRotation | None]] = []
+    for half_idx, bp_raw in enumerate(base_pages):
+        if cfg.skip_blank_pages and is_blank_page(bp_raw):
+            continue
+        prep = preprocess_base_page(bp_raw, cfg)
+        if prep.blank_post:
+            continue
+        res = layout_base_page(
+            prep.bp_norm,
+            cfg,
+            eff_det,
+            is_cover=(is_cover and half_idx == 0),
+            is_wide_unsplit=is_wide_unsplit,
+        )
+        for canvas in res.canvases:
+            out.append((canvas, res.landscape_rotation))
+    return out
 
 
 def _encode_image_to_arrays(
@@ -137,171 +128,28 @@ def _encode_image_to_arrays(
     config: EncoderConfig | None = None,
     *,
     detector: PanelDetector | None = None,
+    is_cover: bool = False,
 ) -> list[np.ndarray]:
     """Run full decode -> spread split -> folio prune -> trim -> normalize -> panel/layout pipeline."""
-    cfg = config or EncoderConfig()
-    eff_det = _resolve_detector(cfg, detector)
-    gray_arr = np.asarray(decode_gray_image(img_bytes), dtype=np.uint8)
-    h, w = gray_arr.shape
-    if cfg.split_spreads and w > h * 1.15:
-        base_pages = split_spread_smart(gray_arr, rtl=cfg.rtl)
-    else:
-        base_pages = [gray_arr]
-
-    it, ir, ib, il = cfg.bezel_insets
-    vis_w = max(1, cfg.width - il - ir)
-    vis_h = max(1, cfg.height - it - ib)
-    footer_res = _footer_reserve_px(cfg, vis_h)
-    pack_h = max(1, vis_h - footer_res)
-    canvases: list[np.ndarray] = []
-    for bp in base_pages:
-        if cfg.skip_blank_pages and is_blank_page(bp):
-            continue
-        bp_orig = bp
-        if cfg.prune_page_numbers:
-            bp = prune_page_numbers(bp)
-        bp_trimmed = trim_margins(bp, pad=cfg.margin_pad)
-        bp = normalize_levels(bp_trimmed)
-        if cfg.skip_blank_pages and (bp_trimmed is not bp_orig) and is_blank_page(bp):
-            continue
-        if cfg.layout_mode == "smart_panels":
-            regions, bg_val = _detect_regions(bp, cfg, eff_det)
-            boxes = [list(r.box) for r in regions]
-            screens = pack_upright_dp(
-                bp,
-                boxes,
-                rtl=cfg.rtl,
-                target_w=vis_w,
-                target_h=pack_h,
-                target_zoom=cfg.target_zoom,
-                max_zoom=cfg.max_zoom,
-                min_solo_ratio=cfg.min_solo_ratio,
-                gap=cfg.panel_gap,
-            )
-            # Automatic crooked-scan deskew: ONLY when straight packing collapsed to 1 whole screen
-            # (either p=1 or unsplit full-width strips from mild 1.0..1.6 deg skew) AND a small global
-            # rotation unlocks genuine multi-panel zoomed screens!
-            if cfg.auto_deskew and len(screens) == 1 and screens[0][2] == "whole":
-                ang = estimate_skew_angle(bp)
-                if ang != 0.0:
-                    rot_raw = np.asarray(
-                        Image.fromarray(bp, mode="L").rotate(
-                            ang, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=bg_val
-                        ),
-                        dtype=np.uint8,
-                    )
-                    # On black-gutter pages preserve enough outer black border so panel detection's
-                    # perimeter black-gutter check succeeds after rotation.
-                    rot_pad = (
-                        max(cfg.margin_pad, int(round(0.025 * min(rot_raw.shape))))
-                        if bg_val == 0
-                        else cfg.margin_pad
-                    )
-                    rot = trim_margins(rot_raw, pad=rot_pad)
-                    r_regions, r_bg = _detect_regions(rot, cfg, eff_det)
-                    r_boxes = [list(r.box) for r in r_regions]
-                    if len(r_boxes) >= max(3, len(boxes) + 2):
-                        r_screens = pack_upright_dp(
-                            rot,
-                            r_boxes,
-                            rtl=cfg.rtl,
-                            target_w=vis_w,
-                            target_h=pack_h,
-                            target_zoom=cfg.target_zoom,
-                            max_zoom=cfg.max_zoom,
-                            min_solo_ratio=cfg.min_solo_ratio,
-                            gap=cfg.panel_gap,
-                        )
-                        if len(r_screens) >= 2:
-                            bp, regions, boxes, bg_val, screens = rot, r_regions, r_boxes, r_bg, r_screens
-            bh_bp, bw_bp = bp.shape
-            whole_fallback = (
-                len(screens) == 1
-                and screens[0][2] == "whole"
-                and screens[0][0] == [[0, 0, bw_bp, bh_bp]]
-            )
-            pos = 0
-            for grp, scs, layout in screens:
-                if whole_fallback or pos + len(grp) > len(regions):
-                    grp_polys = None
-                    grp_masks = None
-                else:
-                    grp_polys = [regions[pos + m].polygon for m in range(len(grp))]
-                    grp_masks = [regions[pos + m].mask for m in range(len(grp))]
-                    pos += len(grp)
-                canvases.append(
-                    compose_screen_u8(
-                        bp,
-                        grp,
-                        scs,
-                        layout,
-                        rtl=cfg.rtl,
-                        target_w=cfg.width,
-                        target_h=cfg.height,
-                        gap=cfg.panel_gap,
-                        bg=bg_val,
-                        polygons=grp_polys,
-                        masks=grp_masks,
-                        bottom_reserve=footer_res,
-                        insets=cfg.bezel_insets,
-                    )
-                )
-        elif cfg.layout_mode == "landscape_halves":
-            land_w, land_h = cfg.height, cfg.width
-            l_rot = cfg.landscape_rotation if cfg.width != cfg.height else None
-            l_insets = rotate_insets_for_landscape(cfg.bezel_insets, l_rot)
-            l_it, l_ir, l_ib, l_il = l_insets
-            land_vis_w = max(1, land_w - l_il - l_ir)
-            land_vis_h = max(1, land_h - l_it - l_ib)
-            land_res = _footer_reserve_px(cfg, land_vis_h)
-            land_pack_h = max(1, land_vis_h - land_res)
-            slices = smart_split_landscape_halves(bp, pad=cfg.margin_pad)
-            for sl in slices:
-                sh, sw = sl.shape
-                bg_val = infer_canvas_bg(sl)
-                sc = min(land_vis_w / float(max(1, sw)), land_pack_h / float(max(1, sh)))
-                canvases.append(
-                    compose_screen_u8(
-                        sl, [[0, 0, sw, sh]], [sc], "whole",
-                        rtl=cfg.rtl, target_w=land_w, target_h=land_h, gap=0, bg=bg_val,
-                        bottom_reserve=land_res,
-                        insets=l_insets,
-                    )
-                )
-        else:  # "whole"
-            gh, gw = bp.shape
-            bg_val = infer_canvas_bg(bp)
-            sc = min(vis_w / float(max(1, gw)), pack_h / float(max(1, gh)))
-            canvases.append(
-                compose_screen_u8(
-                    bp, [[0, 0, gw, gh]], [sc], "whole",
-                    rtl=cfg.rtl, target_w=cfg.width, target_h=cfg.height, gap=0, bg=bg_val,
-                    bottom_reserve=footer_res,
-                    insets=cfg.bezel_insets,
-                )
-            )
-    return canvases
+    return [a for a, _ in _encode_image_to_arrays_with_rot(img_bytes, config, detector=detector, is_cover=is_cover)]
 
 
 def encode_image_to_canvases(
-    img_bytes: bytes,
-    config: EncoderConfig | None = None,
-    *,
-    detector: PanelDetector | None = None,
+    img_bytes: bytes, config: EncoderConfig | None = None, *, detector: PanelDetector | None = None, is_cover: bool = False
 ) -> list[Image.Image]:
     """Run full decode -> spread split -> folio prune -> trim -> normalize -> panel/layout pipeline."""
-    return [Image.fromarray(a, mode="L") for a in _encode_image_to_arrays(img_bytes, config, detector=detector)]
+    return [Image.fromarray(a, mode="L") for a in _encode_image_to_arrays(img_bytes, config, detector=detector, is_cover=is_cover)]
 
 
 def encode_image_bytes(
-    img_bytes: bytes,
-    config: EncoderConfig | None = None,
-    *,
-    detector: PanelDetector | None = None,
+    img_bytes: bytes, config: EncoderConfig | None = None, *, detector: PanelDetector | None = None, is_cover: bool = False
 ) -> list[bytes]:
     """Convert raw comic/manga image bytes into 1+ CrossPoint XTG (1-bit) or XTH (2-bit) page blobs."""
     cfg = config or EncoderConfig()
-    return [render_canvas_to_page(a, cfg) for a in _encode_image_to_arrays(img_bytes, cfg, detector=detector)]
+    return [
+        EncodedPage(render_canvas_to_page(a, cfg), landscape_rotation=rot)
+        for a, rot in _encode_image_to_arrays_with_rot(img_bytes, cfg, detector=detector, is_cover=is_cover)
+    ]
 
 
 _T = TypeVar("_T")
@@ -311,16 +159,18 @@ def _encode_source_stream(
     source_path: Path,
     cfg: EncoderConfig,
     workers: int,
-    fn: Callable[[bytes], list[_T]],
+    fn: Callable[[bytes, bool], list[_T]],
+    *,
+    is_first_chapter: bool = True,
 ) -> list[_T]:
     """Stream-encode images from `source_path` with bounded sliding-window multi-threading."""
     n_workers = max(1, int(workers))
     items = iter_source_images(source_path, pdf_target_height=cfg.pdf_target_height)
     out: list[_T] = []
     if n_workers <= 1:
-        for label, raw_bytes in items:
+        for idx, (label, raw_bytes) in enumerate(items):
             try:
-                out.extend(fn(raw_bytes))
+                out.extend(fn(raw_bytes, is_first_chapter and idx == 0))
             except Exception as exc:
                 log.warning("Skipping unreadable image %s in %s: %s", label, source_path.name, exc)
         return out
@@ -334,8 +184,8 @@ def _encode_source_stream(
             log.warning("Skipping unreadable image %s in %s: %s", p_lbl, source_path.name, exc)
 
     with ThreadPoolExecutor(max_workers=n_workers) as pool:
-        for label, raw_bytes in items:
-            pending.append((label, pool.submit(fn, raw_bytes)))
+        for idx, (label, raw_bytes) in enumerate(items):
+            pending.append((label, pool.submit(fn, raw_bytes, is_first_chapter and idx == 0)))
             if len(pending) >= n_workers * 2:
                 _drain_one()
         while pending:
@@ -349,12 +199,17 @@ def encode_chapter_canvases(
     *,
     detector: PanelDetector | None = None,
     workers: int = 1,
+    is_first_chapter: bool = True,
 ) -> list[Image.Image]:
     """Encode a directory, image, CBZ/ZIP, EPUB, PDF, or CBR archive into rendered grayscale canvases."""
     cfg = config or EncoderConfig()
     eff_det = _resolve_detector(cfg, detector)
     return _encode_source_stream(
-        source_path, cfg, workers, lambda b: encode_image_to_canvases(b, cfg, detector=eff_det)
+        source_path,
+        cfg,
+        workers,
+        lambda b, cov: encode_image_to_canvases(b, cfg, detector=eff_det, is_cover=cov),
+        is_first_chapter=is_first_chapter,
     )
 
 
@@ -364,12 +219,17 @@ def encode_chapter_source(
     *,
     detector: PanelDetector | None = None,
     workers: int = 1,
+    is_first_chapter: bool = True,
 ) -> list[bytes]:
     """Encode a directory, single image, CBZ/ZIP, EPUB comic, PDF, or CBR/RAR archive into XTG/XTH pages."""
     cfg = config or EncoderConfig()
     eff_det = _resolve_detector(cfg, detector)
     return _encode_source_stream(
-        source_path, cfg, workers, lambda b: encode_image_bytes(b, cfg, detector=eff_det)
+        source_path,
+        cfg,
+        workers,
+        lambda b, cov: encode_image_bytes(b, cfg, detector=eff_det, is_cover=cov),
+        is_first_chapter=is_first_chapter,
     )
 
 
@@ -380,6 +240,7 @@ def get_or_encode_chapter_cached(
     *,
     detector: PanelDetector | None = None,
     workers: int = 1,
+    is_first_chapter: bool = True,
 ) -> list[bytes]:
     """Encode a chapter with thread-safe, config-versioned atomic disk caching."""
     cfg = config or EncoderConfig()
@@ -397,30 +258,44 @@ def get_or_encode_chapter_cached(
         st = source_path.stat()
         stat_sig = f"{source_path.resolve()}:{st.st_size}:{st.st_mtime_ns}"
 
-    key = hashlib.sha1(f"{stat_sig}:{cfg.cache_signature()}".encode()).hexdigest()
+    cov_tag = f":cov={int(is_first_chapter)}" if cfg.keep_cover_upright else ""
+    key = hashlib.sha1(f"{stat_sig}:{cfg.cache_signature()}{cov_tag}".encode()).hexdigest()
     cache_file = cache_dir / f"{key}{ext}"
 
     if cache_file.exists():
         raw = cache_file.read_bytes()
-        if len(raw) >= 4:
+        if len(raw) >= 8 and raw[:4] == _CACHE_V2_MAGIC:
+            count = struct.unpack("<I", raw[4:8])[0]
+            if len(raw) == 8 + count + count * page_sz:
+                rots = raw[8 : 8 + count]
+                base = 8 + count
+                return [
+                    EncodedPage(
+                        raw[base + i * page_sz : base + (i + 1) * page_sz],
+                        landscape_rotation=_BYTE_TO_ROT.get(rots[i], None),
+                    )
+                    for i in range(count)
+                ]
+        elif len(raw) >= 4:
             count = struct.unpack("<I", raw[:4])[0]
             if len(raw) == 4 + count * page_sz:
                 return [raw[4 + i * page_sz : 4 + (i + 1) * page_sz] for i in range(count)]
 
-    pages = encode_chapter_source(source_path, cfg, detector=detector, workers=workers)
+    pages = encode_chapter_source(
+        source_path, cfg, detector=detector, workers=workers, is_first_chapter=is_first_chapter
+    )
     tmp = cache_file.with_name(f"{cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with tmp.open("wb") as f:
-        f.write(struct.pack("<I", len(pages)))
+        if cfg.spread_mode == "auto_rotate" or cfg.keep_cover_upright:
+            f.write(_CACHE_V2_MAGIC)
+            f.write(struct.pack("<I", len(pages)))
+            f.write(bytes(_ROT_TO_BYTE.get(getattr(p, "landscape_rotation", None), 0) for p in pages))
+        else:
+            f.write(struct.pack("<I", len(pages)))
         for p in pages:
             f.write(p)
     os.replace(tmp, cache_file)
     return pages
-
-
-def _padded_utf8(text: str, size: int) -> bytes:
-    """Encode UTF-8 safely without splitting multi-byte codepoints at the `size - 1` boundary."""
-    raw = text.encode("utf-8", errors="ignore")[: size - 1].decode("utf-8", errors="ignore").encode("utf-8")
-    return raw + b"\x00" * (size - len(raw))
 
 
 def _build_cover_thumbnail_xtg(
@@ -428,22 +303,14 @@ def _build_cover_thumbnail_xtg(
     max_side: int = 200,
     landscape_rotation: str | None = None,
 ) -> tuple[bytes, int, int]:
-    """Build an upright downscaled 1-bit XTG cover thumbnail from page 0 for stock Xteink `thumbOffset`."""
-    arr = decode_page_blob(page0_blob)
-    if landscape_rotation == "cw":
-        arr = np.rot90(arr, k=1)
-    elif landscape_rotation == "ccw":
-        arr = np.rot90(arr, k=3)
-    src = Image.fromarray(arr, mode="L")
-    sw, sh = src.size
-    scale = min(1.0, float(max_side) / float(max(1, sw, sh)))
-    tw = max(8, int(round(sw * scale)))
-    th = max(8, int(round(sh * scale)))
-    thumb = src.resize((tw, th), Image.Resampling.LANCZOS)
-    t_arr = np.ascontiguousarray(thumb, dtype=np.uint8)
-    raw = floyd_serp_to_xtg(t_arr, 0.94, 128.0).tobytes()
-    header = struct.pack(XTG_HEADER_FMT, XTG_MAGIC, tw, th, 0, 0, len(raw), 0)
-    return header + raw, tw, th
+    """Build an upright downscaled 1-bit XTG cover thumbnail from page 0 via single-source C11."""
+    rot_mode = 1 if landscape_rotation == "cw" else (2 if landscape_rotation == "ccw" else 0)
+    return xtc_build_thumbnail_u8(page0_blob, max_side=max_side, rot_mode=rot_mode)
+
+
+def validate_xtc_bytes(data: bytes) -> dict[str, object]:
+    """Strictly validate an in-memory CrossPoint v2.1.0 XTC/XTCH volume via C11."""
+    return xtc_validate_mem(data)
 
 
 def build_xtc_volume(
@@ -464,8 +331,9 @@ def build_xtc_volume(
     progress_bar_skip_cover: bool | None = None,
     page_numbers: bool | None = None,
     embed_thumbnail: bool | None = None,
+    page_rotations: Sequence[LandscapeRotation | None] | None = None,
 ) -> tuple[int, int]:
-    """Assemble encoded XTG/XTH page blobs into a CrossPoint v2.1.0 compliant `.xtc`/`.xtch` volume."""
+    """Assemble encoded XTG/XTH page blobs into a CrossPoint v2.1.0 compliant `.xtc`/`.xtch` volume via C11."""
     cfg = config or EncoderConfig()
     eff_bd = cfg.bit_depth if bit_depth is None else bit_depth
     eff_w = cfg.width if width is None else width
@@ -517,259 +385,186 @@ def build_xtc_volume(
     if len(all_pages) > 65535:
         raise ValueError(f"XTC max pageCount is 65535, got {len(all_pages)}")
 
-    metadata_offset = XTC_HEADER_SIZE
-    chapter_offset = metadata_offset + XTC_METADATA_SIZE
-    chapters_size = len(chap_records) * XTC_CHAPTER_SIZE
-    page_table_offset = chapter_offset + chapters_size
-    page_table_size = len(all_pages) * XTC_PAGE_ENTRY_SIZE
-    data_offset = page_table_offset + page_table_size
-
-    file_magic = XTC_MAGIC if eff_bd == 1 else XTCH_MAGIC
-    read_dir = 1 if eff_rtl else 0
-
-    rot_arg = cfg.landscape_rotation if (cfg.layout_mode == "landscape_halves" and eff_w != eff_h) else None
-
-    thumb_blob_info: tuple[bytes, int, int] | None = None
-    if eff_thumb:
-        thumb_blob_info = _build_cover_thumbnail_xtg(all_pages[0], landscape_rotation=rot_arg)
-
-    if eff_bar or eff_page_nums:
-        chap_starts_0 = [start_1 - 1 for _, start_1, _ in chap_records]
-        total_n = len(all_pages)
-        all_pages = [
-            stamp_progress_bar_on_page(
-                blob,
-                idx,
-                total_n,
-                chapter_starts=chap_starts_0,
-                bar_height=eff_bar_h,
-                skip_cover=eff_skip_cover,
-                landscape_rotation=rot_arg,
-                show_progress_bar=eff_bar,
-                show_page_numbers=eff_page_nums,
-                insets=cfg.bezel_insets,
-                corner_pad=cfg.footer_corner_pad,
-            )
-            for idx, blob in enumerate(all_pages)
-        ]
-
-    page_table = bytearray()
-    cur_off = data_offset
-    for page_data in all_pages:
-        page_table += struct.pack("<QIHH", cur_off, len(page_data), eff_w, eff_h)
-        cur_off += len(page_data)
-
-    thumb_section = b""
-    thumb_offset = 0
-    if thumb_blob_info is not None:
-        thumb_blob, tw, th = thumb_blob_info
-        thumb_offset = cur_off
-        thumb_entry = struct.pack("<QIHH", thumb_offset + XTC_PAGE_ENTRY_SIZE, len(thumb_blob), tw, th)
-        thumb_section = thumb_entry + thumb_blob
-
-    header = struct.pack(
-        XTC_HEADER_FMT,
-        file_magic,
-        1,  # versionMajor
-        0,  # versionMinor
-        len(all_pages),
-        read_dir,
-        1,  # hasMetadata
-        1 if eff_thumb else 0,  # hasThumbnails
-        1 if chap_records else 0,  # hasChapters
-        0,  # currentPage
-        metadata_offset,
-        page_table_offset,
-        data_offset,
-        thumb_offset,
-        chapter_offset if chap_records else 0,
+    default_rot: LandscapeRotation | None = (
+        cfg.landscape_rotation if (cfg.layout_mode == "landscape_halves" and eff_w < eff_h) else None
     )
 
-    metadata = (
-        _padded_utf8(title, 128)
-        + _padded_utf8(author, 64)
-        + _padded_utf8(publisher, 32)
-        + _padded_utf8(language, 16)
-        + struct.pack("<IHH", 0, 0, min(65535, len(chap_records)))
-        + (b"\x00" * 8)
+    def _page_rot_int(idx: int, blob: bytes) -> int:
+        if page_rotations is not None and idx < len(page_rotations):
+            r = page_rotations[idx]
+        elif isinstance(blob, EncodedPage):
+            r = blob.landscape_rotation
+        else:
+            r = None if (idx == 0 and cfg.keep_cover_upright) else default_rot
+        return _ROT_TO_BYTE.get(r, 0)
+
+    raw_xtc = xtc_build_mem(
+        bit_depth=eff_bd,
+        width=eff_w,
+        height=eff_h,
+        rtl=eff_rtl,
+        title=title,
+        author=author,
+        publisher=publisher,
+        language=language,
+        created_ts=0,
+        chapters=chap_records,
+        page_blobs=all_pages,
+        page_rots=[_page_rot_int(idx, blob) for idx, blob in enumerate(all_pages)],
+        show_progress_bar=eff_bar,
+        bar_height=eff_bar_h,
+        skip_cover=eff_skip_cover,
+        show_page_numbers=eff_page_nums,
+        insets=effective_insets(cfg),
+        corner_pad=cfg.footer_corner_pad,
+        embed_thumbnail=eff_thumb,
     )
-    chapter_bytes = bytearray()
-    for name, start_1, end_1 in chap_records:
-        chapter_bytes += _padded_utf8(name, 80)
-        chapter_bytes += struct.pack("<HH", start_1, end_1)
-        chapter_bytes += b"\x00" * 12
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = output_path.with_name(f"{output_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with tmp.open("wb") as f:
-        f.write(header)
-        f.write(metadata)
-        f.write(chapter_bytes)
-        f.write(page_table)
-        for page_data in all_pages:
-            f.write(page_data)
-        if thumb_section:
-            f.write(thumb_section)
+        f.write(raw_xtc)
     os.replace(tmp, output_path)
     return len(all_pages), len(chap_records)
 
 
 # ---- Strict CrossPoint XTC/XTCH Spec Reader ----
 
+def _read_exact(fh, offset: int, size: int) -> bytes:
+    fh.seek(offset)
+    buf = fh.read(size)
+    if len(buf) != size:
+        raise ValueError(f"Unexpected EOF reading {size} bytes at offset {offset}")
+    return buf
+
+
 def inspect_xtc(path: Path) -> XtcMetadata:
-    """Parse and strictly validate a CrossPoint `.xtc`/`.xtch` container (mirrors XtcParser.cpp)."""
-    data = path.read_bytes()
-    file_size = len(data)
+    """Parse and strictly validate a CrossPoint `.xtc`/`.xtch` container in O(1) streaming RAM."""
+    file_size = path.stat().st_size
     if file_size < XTC_HEADER_SIZE:
         raise ValueError(f"File too small for XTC header ({file_size} bytes)")
 
-    (
-        magic,
-        ver_maj,
-        ver_min,
-        page_count,
-        read_dir,
-        has_meta,
-        has_thumbs,
-        has_chapters,
-        _cur_page,
-        meta_off,
-        pt_off,
-        data_off,
-        thumb_off,
-        chap_off,
-    ) = struct.unpack(XTC_HEADER_FMT, data[:XTC_HEADER_SIZE])
+    with path.open("rb") as fh:
+        hdr = _read_exact(fh, 0, XTC_HEADER_SIZE)
+        (
+            magic, ver_maj, ver_min, page_count, read_dir,
+            has_meta, has_thumbs, has_chapters, _cur_page,
+            meta_off, pt_off, data_off, thumb_off, chap_off,
+        ) = struct.unpack(XTC_HEADER_FMT, hdr)
 
-    if magic not in (XTC_MAGIC, XTCH_MAGIC):
-        raise ValueError(f"Invalid XTC magic: {magic!r}")
-    if (ver_maj, ver_min) not in ((1, 0), (0, 1)):
-        raise ValueError(f"Unsupported XTC version: {ver_maj}.{ver_min}")
-    if page_count == 0:
-        raise ValueError("XTC pageCount is 0")
+        if magic not in (XTC_MAGIC, XTCH_MAGIC):
+            raise ValueError(f"Invalid XTC magic: {magic!r}")
+        if (ver_maj, ver_min) not in ((1, 0), (0, 1)):
+            raise ValueError(f"Unsupported XTC version: {ver_maj}.{ver_min}")
+        if page_count == 0:
+            raise ValueError("XTC pageCount is 0")
 
-    bit_depth = 2 if magic == XTCH_MAGIC else 1
+        bit_depth = 2 if magic == XTCH_MAGIC else 1
+        title = author = publisher = language = ""
+        meta_chap_count = 0
+        if has_meta:
+            if meta_off < XTC_HEADER_SIZE or meta_off + XTC_METADATA_SIZE > file_size:
+                raise ValueError("Metadata block exceeds file bounds")
+            mb = _read_exact(fh, meta_off, XTC_METADATA_SIZE)
+            title = mb[:128].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+            author = mb[128:192].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+            publisher = mb[192:224].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+            language = mb[224:240].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+            meta_chap_count = struct.unpack("<H", mb[246:248])[0]
 
-    title = ""
-    author = ""
-    publisher = ""
-    language = ""
-    if has_meta:
-        if meta_off + XTC_METADATA_SIZE > file_size:
-            raise ValueError("Metadata block exceeds file bounds")
-        title = data[meta_off : meta_off + 128].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
-        author = data[meta_off + 128 : meta_off + 192].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
-        publisher = data[meta_off + 192 : meta_off + 224].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
-        language = data[meta_off + 224 : meta_off + 240].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+        pt_size = page_count * XTC_PAGE_ENTRY_SIZE
+        if pt_off < XTC_HEADER_SIZE or pt_off + pt_size > file_size:
+            raise ValueError("Page table exceeds file bounds")
 
-    pt_size = page_count * XTC_PAGE_ENTRY_SIZE
-    if pt_off < 48 or pt_off + pt_size > file_size:
-        raise ValueError("Page table exceeds file bounds")
-
-    expected_page_magic = XTG_MAGIC if bit_depth == 1 else XTH_MAGIC
-    pages: list[XtcPageEntry] = []
-    for i in range(page_count):
-        off = pt_off + i * XTC_PAGE_ENTRY_SIZE
-        p_off, p_sz, p_w, p_h = struct.unpack("<QIHH", data[off : off + XTC_PAGE_ENTRY_SIZE])
-        if p_w == 0 or p_h == 0:
-            raise ValueError(f"Page {i} has zero dimension ({p_w}x{p_h})")
-        if p_off < XTC_HEADER_SIZE or p_sz < XTC_PAGE_HEADER_SIZE or p_off + p_sz > file_size:
-            raise ValueError(f"Page {i} payload [{p_off}:{p_off + p_sz}] exceeds file size {file_size}")
-        p_magic, hdr_w, hdr_h, _cm, _comp, dsz, _csum = struct.unpack(
-            XTG_HEADER_FMT, data[p_off : p_off + XTC_PAGE_HEADER_SIZE]
-        )
-        expected_dsz = ((hdr_w + 7) // 8) * hdr_h if bit_depth == 1 else hdr_w * ((hdr_h + 7) // 8) * 2
-        if (
-            p_magic != expected_page_magic
-            or hdr_w == 0
-            or hdr_h == 0
-            or hdr_w != p_w
-            or hdr_h != p_h
-            or dsz != expected_dsz
-            or p_sz != XTC_PAGE_HEADER_SIZE + expected_dsz
-        ):
-            raise ValueError(
-                f"Page {i} header corrupt: magic={p_magic!r} (expected {expected_page_magic!r}), "
-                f"dims={hdr_w}x{hdr_h} vs table {p_w}x{p_h}, dsz={dsz} vs expected {expected_dsz}"
+        pt_raw = _read_exact(fh, pt_off, pt_size)
+        expected_page_magic = XTG_MAGIC if bit_depth == 1 else XTH_MAGIC
+        pages: list[XtcPageEntry] = []
+        for i in range(page_count):
+            p_off, p_sz, p_w, p_h = struct.unpack_from("<QIHH", pt_raw, i * XTC_PAGE_ENTRY_SIZE)
+            if p_w == 0 or p_h == 0:
+                raise ValueError(f"Page {i} has zero dimension ({p_w}x{p_h})")
+            if p_w > 32768 or p_h > 32768:
+                raise ValueError(f"Page {i} has excessive dimension ({p_w}x{p_h})")
+            if p_off < XTC_HEADER_SIZE or p_sz < XTC_PAGE_HEADER_SIZE or p_off + p_sz > file_size:
+                raise ValueError(f"Page {i} payload [{p_off}:{p_off + p_sz}] exceeds file size {file_size}")
+            p_magic, hdr_w, hdr_h, cm, comp, dsz, _csum = struct.unpack(
+                XTG_HEADER_FMT, _read_exact(fh, p_off, XTC_PAGE_HEADER_SIZE)
             )
-        pages.append(XtcPageEntry(offset=p_off, size=p_sz, width=p_w, height=p_h))
+            expected_dsz = ((hdr_w + 7) // 8) * hdr_h if bit_depth == 1 else hdr_w * ((hdr_h + 7) // 8) * 2
+            if (
+                p_magic != expected_page_magic or hdr_w == 0 or hdr_h == 0 or hdr_w > 32768 or hdr_h > 32768
+                or hdr_w != p_w or hdr_h != p_h or cm != 0 or comp != 0 or dsz != expected_dsz
+                or p_sz != XTC_PAGE_HEADER_SIZE + expected_dsz
+            ):
+                raise ValueError(f"Page {i} header corrupt: magic={p_magic!r}, dims={hdr_w}x{hdr_h}, cm={cm}, comp={comp}, dsz={dsz}")
+            pages.append(XtcPageEntry(offset=p_off, size=p_sz, width=p_w, height=p_h))
 
-    chapters: list[XtcChapter] = []
-    if has_chapters == 1 and pt_off >= XTC_HEADER_SIZE and chap_off != 0:
-        if chap_off < XTC_HEADER_SIZE or chap_off >= file_size:
-            raise ValueError(f"Chapter table offset {chap_off} out of bounds for file size {file_size}")
-        max_off = pt_off if pt_off > chap_off else (data_off if data_off > chap_off else file_size)
-        chap_count = max(0, (max_off - chap_off) // XTC_CHAPTER_SIZE)
-        for i in range(chap_count):
-            off = chap_off + i * XTC_CHAPTER_SIZE
-            raw_ch = data[off : off + XTC_CHAPTER_SIZE]
-            name = raw_ch[:80].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
-            start_1, end_1 = struct.unpack("<HH", raw_ch[0x50:0x54])
-            if not name and start_1 == 0 and end_1 == 0:
-                break
-            start_0 = max(0, start_1 - 1)
-            end_0 = min(page_count - 1, max(0, end_1 - 1))
-            if start_0 <= end_0 < page_count:
-                chapters.append(XtcChapter(name=name, start_page=start_0, end_page=end_0))
+        chapters: list[XtcChapter] = []
+        if has_chapters == 1 and pt_off >= XTC_HEADER_SIZE and chap_off != 0:
+            if chap_off < XTC_HEADER_SIZE or chap_off >= file_size:
+                raise ValueError(f"Chapter table offset {chap_off} out of bounds for file size {file_size}")
+            max_off = pt_off if pt_off > chap_off else (data_off if data_off > chap_off else file_size)
+            chap_count = min(65535, max(0, (max_off - chap_off) // XTC_CHAPTER_SIZE))
+            if meta_chap_count > 0:
+                chap_count = min(chap_count, meta_chap_count)
+            if chap_count > 0:
+                fh.seek(chap_off)
+                for _ in range(chap_count):
+                    raw_ch = fh.read(XTC_CHAPTER_SIZE)
+                    if len(raw_ch) != XTC_CHAPTER_SIZE:
+                        break
+                    name = raw_ch[:80].split(b"\x00", 1)[0].decode("utf-8", errors="strict")
+                    start_1, end_1 = struct.unpack("<HH", raw_ch[0x50:0x54])
+                    if not name and start_1 == 0 and end_1 == 0:
+                        break
+                    if start_1 == 0 or end_1 == 0 or start_1 > end_1 or end_1 > page_count:
+                        continue
+                    chapters.append(XtcChapter(name=name, start_page=start_1 - 1, end_page=end_1 - 1))
 
-    thumb_w = 0
-    thumb_h = 0
-    has_thumbnails = False
-    if has_thumbs:
-        min_data_off = max(XTC_HEADER_SIZE, pt_off + pt_size)
-        if thumb_off < min_data_off or thumb_off + XTC_PAGE_ENTRY_SIZE > file_size:
-            raise ValueError(f"Thumbnail table offset {thumb_off} out of bounds for file size {file_size}")
-        t_off, t_sz, t_w, t_h = struct.unpack("<QIHH", data[thumb_off : thumb_off + XTC_PAGE_ENTRY_SIZE])
-        if t_w == 0 or t_h == 0:
-            raise ValueError(f"Thumbnail has zero dimension ({t_w}x{t_h})")
-        if t_off < min_data_off or t_sz < XTC_PAGE_HEADER_SIZE or t_off + t_sz > file_size:
-            raise ValueError(f"Thumbnail payload [{t_off}:{t_off + t_sz}] exceeds file size {file_size}")
-        t_magic, thdr_w, thdr_h, _tcm, _tcomp, tdsz, _tcsum = struct.unpack(
-            XTG_HEADER_FMT, data[t_off : t_off + XTC_PAGE_HEADER_SIZE]
-        )
-        t_expected = ((thdr_w + 7) // 8) * thdr_h
-        if (
-            t_magic != XTG_MAGIC
-            or thdr_w == 0
-            or thdr_h == 0
-            or thdr_w != t_w
-            or thdr_h != t_h
-            or tdsz != t_expected
-            or t_sz != XTC_PAGE_HEADER_SIZE + t_expected
-        ):
-            raise ValueError("Thumbnail XTG header corrupt")
-        has_thumbnails = True
-        thumb_w = t_w
-        thumb_h = t_h
+        thumb_w = thumb_h = 0
+        has_thumbnails = False
+        if has_thumbs:
+            min_data_off = max(XTC_HEADER_SIZE, pt_off + pt_size)
+            if thumb_off < min_data_off or thumb_off + XTC_PAGE_ENTRY_SIZE > file_size:
+                raise ValueError(f"Thumbnail table offset {thumb_off} out of bounds for file size {file_size}")
+            t_off, t_sz, t_w, t_h = struct.unpack("<QIHH", _read_exact(fh, thumb_off, XTC_PAGE_ENTRY_SIZE))
+            if t_w == 0 or t_h == 0:
+                raise ValueError(f"Thumbnail has zero dimension ({t_w}x{t_h})")
+            if t_w > 32768 or t_h > 32768:
+                raise ValueError(f"Thumbnail has excessive dimension ({t_w}x{t_h})")
+            if t_off < min_data_off or t_sz < XTC_PAGE_HEADER_SIZE or t_off + t_sz > file_size:
+                raise ValueError(f"Thumbnail payload [{t_off}:{t_off + t_sz}] exceeds file size {file_size}")
+            t_magic, thdr_w, thdr_h, tcm, tcomp, tdsz, _tcsum = struct.unpack(
+                XTG_HEADER_FMT, _read_exact(fh, t_off, XTC_PAGE_HEADER_SIZE)
+            )
+            t_expected = ((thdr_w + 7) // 8) * thdr_h
+            if (
+                t_magic != XTG_MAGIC or thdr_w == 0 or thdr_h == 0 or thdr_w > 32768 or thdr_h > 32768
+                or thdr_w != t_w or thdr_h != t_h or tcm != 0 or tcomp != 0 or tdsz != t_expected
+                or t_sz != XTC_PAGE_HEADER_SIZE + t_expected
+            ):
+                raise ValueError("Thumbnail XTG header corrupt")
+            has_thumbnails, thumb_w, thumb_h = True, t_w, t_h
 
     return XtcMetadata(
-        magic=magic,
-        version=(ver_maj, ver_min),
-        bit_depth=bit_depth,
-        page_count=page_count,
-        read_direction=read_dir,
-        width=pages[0].width,
-        height=pages[0].height,
-        title=title,
-        author=author,
-        chapters=tuple(chapters),
-        pages=tuple(pages),
-        publisher=publisher,
-        language=language,
-        has_thumbnails=has_thumbnails,
-        thumb_width=thumb_w,
-        thumb_height=thumb_h,
+        magic=magic, version=(ver_maj, ver_min), bit_depth=bit_depth, page_count=page_count,
+        read_direction=read_dir, width=pages[0].width, height=pages[0].height,
+        title=title, author=author, chapters=tuple(chapters), pages=tuple(pages),
+        publisher=publisher, language=language, has_thumbnails=has_thumbnails,
+        thumb_width=thumb_w, thumb_height=thumb_h,
     )
 
 
 def read_xtc_thumbnail(path: Path) -> np.ndarray | None:
-    """Read and decode the embedded 1-bit cover thumbnail from an XTC/XTCH file, or None if absent."""
+    """Read and decode the embedded 1-bit cover thumbnail in O(1) RAM, or None if absent."""
     meta = inspect_xtc(path)
     if not meta.has_thumbnails:
         return None
-    data = path.read_bytes()
-    thumb_off = struct.unpack_from("<Q", data, 0x28)[0]
-    t_off, t_sz, _tw, _th = struct.unpack_from("<QIHH", data, thumb_off)
-    return decode_xtg_page(data[t_off : t_off + t_sz])
+    with path.open("rb") as fh:
+        thumb_off = struct.unpack("<Q", _read_exact(fh, 0x28, 8))[0]
+        t_off, t_sz, _tw, _th = struct.unpack("<QIHH", _read_exact(fh, thumb_off, XTC_PAGE_ENTRY_SIZE))
+        blob = _read_exact(fh, t_off, t_sz)
+    return decode_xtg_page(blob)
 
 
 def read_xtc_page(path: Path, page_index: int) -> np.ndarray:

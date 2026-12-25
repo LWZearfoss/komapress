@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Literal
+from typing import Any, Literal
 
 LayoutMode = Literal["smart_panels", "whole", "landscape_halves"]
 DitherMode = Literal["hybrid", "hybrid_ostro", "ostromoukhov", "floyd", "atkinson"]
 LandscapeRotation = Literal["cw", "ccw"]
+SpreadMode = Literal["split", "auto_rotate", "upright"]
 BitDepth = Literal[1, 2]
 
 DEFAULT_WIDTH = 552
@@ -50,10 +51,18 @@ class EncoderConfig:
     split_wide_panels: bool = False
     embed_thumbnail: bool = False
     detector: str = "classical"
-    detector_model: str = ""
     pdf_target_height: int = 1600
     bezel_insets: tuple[int, int, int, int] = (0, 0, 0, 0)
     footer_corner_pad: int = 0
+    descreen_halftones: bool = True
+    flat_field_illumination: bool = True
+    contrast_preserving_color: bool = True
+    typography_aware_pack: bool = False
+    status_bar_reserve_top: int = 0
+    status_bar_reserve_bottom: int = 0
+    keep_cover_upright: bool = False
+    spread_mode: SpreadMode = "split"
+    xth_levels: tuple[float, float, float, float] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.width, int) or isinstance(self.width, bool) or not (1 <= self.width <= 32768):
@@ -98,8 +107,6 @@ class EncoderConfig:
             raise ValueError(f"pdf_target_height must be an int in [200, 8000], got {self.pdf_target_height!r}")
         if not isinstance(self.detector, str) or not self.detector.strip():
             raise ValueError(f"detector must be a non-empty string, got {self.detector!r}")
-        if not isinstance(self.detector_model, str):
-            raise ValueError(f"detector_model must be a string, got {self.detector_model!r}")
         if (
             not isinstance(self.bezel_insets, tuple)
             or len(self.bezel_insets) != 4
@@ -118,6 +125,32 @@ class EncoderConfig:
             or (self.footer_corner_pad > 0 and self.footer_corner_pad >= min(self.width, self.height) // 3)
         ):
             raise ValueError(f"footer_corner_pad must be a non-negative int < min(W,H)//3, got {self.footer_corner_pad!r}")
+        if self.spread_mode not in ("split", "auto_rotate", "upright"):
+            raise ValueError(f"Invalid spread_mode: {self.spread_mode!r}")
+        for name, val in (
+            ("status_bar_reserve_top", self.status_bar_reserve_top),
+            ("status_bar_reserve_bottom", self.status_bar_reserve_bottom),
+        ):
+            if not isinstance(val, int) or isinstance(val, bool) or val < 0 or (val > 0 and val >= self.height // 4):
+                raise ValueError(f"{name} must be an int in [0, height//4), got {val!r}")
+        eff_v = (it + self.status_bar_reserve_top) + (ib + self.status_bar_reserve_bottom)
+        if eff_v > 0 and eff_v >= self.height // 2:
+            raise ValueError(
+                f"Combined bezel_insets + status_bar reserves ({eff_v}px) leave too little height for {self.height}px"
+            )
+        if self.xth_levels is not None:
+            if (
+                not isinstance(self.xth_levels, tuple)
+                or len(self.xth_levels) != 4
+                or any(
+                    not isinstance(v, (int, float))
+                    or isinstance(v, bool)
+                    or not (math.isfinite(float(v)) and 0.0 <= float(v) <= 255.0)
+                    for v in self.xth_levels
+                )
+                or not (self.xth_levels[0] < self.xth_levels[1] < self.xth_levels[2] < self.xth_levels[3])
+            ):
+                raise ValueError(f"xth_levels must be 4 strictly ascending floats in [0, 255], got {self.xth_levels!r}")
 
     @property
     def row_bytes(self) -> int:
@@ -150,7 +183,7 @@ class EncoderConfig:
     def cache_signature(self) -> str:
         """Deterministic string capturing every parameter that affects rendered bytes."""
         sig = (
-            f"kp5:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
+            f"kp6:{self.width}x{self.height}:bd={self.bit_depth}:rtl={int(self.rtl)}"
             f":lm={self.layout_mode}:dm={self.dither_mode}:g={self.gamma:.4f}"
             f":s={self.dither_strength:.4f}:t={self.threshold:.2f}:sp={int(self.split_spreads)}"
             f":gap={self.panel_gap}:tz={self.target_zoom:.3f}:mz={self.max_zoom:.3f}"
@@ -172,10 +205,30 @@ class EncoderConfig:
             sig += f":pb={self.progress_bar_height}"
         if self.page_numbers:
             sig += ":pn=1"
-        if self.detector != "classical" or self.detector_model:
-            sig += f":det={self.detector}:{self.detector_model}"
+        if (self.progress_bar or self.page_numbers) and not self.progress_bar_skip_cover:
+            sig += ":pbsc=0"
+        if self.embed_thumbnail:
+            sig += ":th=1"
+        if self.detector != "classical":
+            sig += f":det={self.detector}"
+        if not self.descreen_halftones:
+            sig += ":dsc=0"
+        if not self.flat_field_illumination:
+            sig += ":ff=0"
+        if not self.contrast_preserving_color:
+            sig += ":cpc=0"
+        if self.typography_aware_pack:
+            sig += ":typ=1"
+        if self.status_bar_reserve_top > 0 or self.status_bar_reserve_bottom > 0:
+            sig += f":sbr={self.status_bar_reserve_top},{self.status_bar_reserve_bottom}"
+        if self.keep_cover_upright:
+            sig += ":kcu=1"
+        if self.spread_mode != "split":
+            sig += f":spm={self.spread_mode}"
+        if self.xth_levels is not None:
+            sig += ":xlv=" + ",".join(f"{float(v):.2f}" for v in self.xth_levels)
         return sig
 
-    def with_overrides(self, **kwargs: object) -> EncoderConfig:
+    def with_overrides(self, **kwargs: Any) -> EncoderConfig:
         """Return a new EncoderConfig with selected fields replaced."""
         return replace(self, **kwargs)

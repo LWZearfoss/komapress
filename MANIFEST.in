@@ -1,3 +1,6 @@
 include LICENSE README.md Makefile pyproject.toml setup.py
 include csrc/*.h csrc/*.c
+recursive-include csrc/include *.h
+recursive-include csrc/wasm_shim *.h
+recursive-include csrc/tests *.h *.c
 recursive-include tests *.py

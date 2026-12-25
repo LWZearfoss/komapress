@@ -1,0 +1,1575 @@
+#include "kp_internal.h"
+
+/* =========================================================================
+ * L2 Page Preprocessing: 90-deg Rotate, Skew Estimation, Spread Splitting,
+ * Speech-Bubble Fold Avoidance, and 2D-CC Print Folio Pruning.
+ * ========================================================================= */
+
+KP_API int rotate_u8_90(const uint8_t *src, int w, int h, int dir, uint8_t *dst) {
+    if (!src || !dst || !valid_dims(w, h) || dir < 0 || dir > 2) return -1;
+    if (dir == 0) {
+        if (dst != src) memcpy(dst, src, (size_t)w * (size_t)h);
+        return 0;
+    }
+    int nw = h;
+    int nh = w;
+    if (dir == 1) {
+        /* 90 deg CW: (x, y) -> (h - 1 - y, x) */
+        for (int y = 0; y < h; y++) {
+            int dst_x = nw - 1 - y;
+            const uint8_t *srow = src + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                dst[(size_t)x * (size_t)nw + (size_t)dst_x] = srow[x];
+            }
+        }
+    } else {
+        /* 90 deg CCW: (x, y) -> (y, w - 1 - x) */
+        for (int y = 0; y < h; y++) {
+            const uint8_t *srow = src + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                dst[(size_t)(nh - 1 - x) * (size_t)nw + (size_t)y] = srow[x];
+            }
+        }
+    }
+    return 0;
+}
+
+/* Pillow-compatible separable area-scaled triangle (BILINEAR) resampler for fast skew estimation. */
+static int kp_resize_triangle_u8(const uint8_t *src, int sw, int sh, uint8_t *dst, int dw, int dh) {
+    int *xb = (int *)malloc((size_t)dw * 2u * sizeof(int));
+    int *yb = (int *)malloc((size_t)dh * 2u * sizeof(int));
+    if (!xb || !yb) {
+        free(xb); free(yb);
+        return -1;
+    }
+    double sx = (double)sw / (double)dw;
+    double fx = (sx > 1.0) ? sx : 1.0;
+    int kx = (int)kp_ceil_d(fx) * 2 + 1;
+    double sy = (double)sh / (double)dh;
+    double fy = (sy > 1.0) ? sy : 1.0;
+    int ky = (int)kp_ceil_d(fy) * 2 + 1;
+
+    int16_t *xk = (int16_t *)calloc((size_t)dw * (size_t)kx, sizeof(int16_t));
+    int16_t *yk = (int16_t *)calloc((size_t)dh * (size_t)ky, sizeof(int16_t));
+    double *tmpw = (double *)malloc((size_t)kp_max_i(kx, ky) * sizeof(double));
+    uint8_t *inter = (uint8_t *)malloc((size_t)sh * (size_t)dw);
+    if (!xk || !yk || !tmpw || !inter) {
+        free(xb); free(yb); free(xk); free(yk); free(tmpw); free(inter);
+        return -1;
+    }
+
+    for (int i = 0; i < dw; i++) {
+        double center = ((double)i + 0.5) * sx;
+        int xmin = (int)(center - fx + 0.5);
+        int xmax = (int)(center + fx + 0.5);
+        if (xmin < 0) xmin = 0;
+        if (xmax > sw) xmax = sw;
+        int cnt = xmax - xmin;
+        double ww = 0.0;
+        for (int j = 0; j < cnt; j++) {
+            double d = kp_abs_d(((double)(xmin + j) + 0.5 - center) / fx);
+            double wv = (d < 1.0) ? (1.0 - d) : 0.0;
+            tmpw[j] = wv;
+            ww += wv;
+        }
+        xb[i * 2] = xmin;
+        xb[i * 2 + 1] = cnt;
+        int16_t *krow = xk + (size_t)i * (size_t)kx;
+        double inv = (ww > 0.0) ? (16384.0 / ww) : 0.0;
+        for (int j = 0; j < cnt; j++) {
+            krow[j] = (int16_t)kp_round_half_even_d(tmpw[j] * inv);
+        }
+    }
+
+    for (int i = 0; i < dh; i++) {
+        double center = ((double)i + 0.5) * sy;
+        int ymin = (int)(center - fy + 0.5);
+        int ymax = (int)(center + fy + 0.5);
+        if (ymin < 0) ymin = 0;
+        if (ymax > sh) ymax = sh;
+        int cnt = ymax - ymin;
+        double ww = 0.0;
+        for (int j = 0; j < cnt; j++) {
+            double d = kp_abs_d(((double)(ymin + j) + 0.5 - center) / fy);
+            double wv = (d < 1.0) ? (1.0 - d) : 0.0;
+            tmpw[j] = wv;
+            ww += wv;
+        }
+        yb[i * 2] = ymin;
+        yb[i * 2 + 1] = cnt;
+        int16_t *krow = yk + (size_t)i * (size_t)ky;
+        double inv = (ww > 0.0) ? (16384.0 / ww) : 0.0;
+        for (int j = 0; j < cnt; j++) {
+            krow[j] = (int16_t)kp_round_half_even_d(tmpw[j] * inv);
+        }
+    }
+
+    for (int y = 0; y < sh; y++) {
+        const uint8_t *srow = src + (size_t)y * (size_t)sw;
+        uint8_t *trow = inter + (size_t)y * (size_t)dw;
+        for (int x = 0; x < dw; x++) {
+            int xmin = xb[x * 2];
+            int cnt = xb[x * 2 + 1];
+            const int16_t *krow = xk + (size_t)x * (size_t)kx;
+            int32_t acc = 8192;
+            for (int j = 0; j < cnt; j++) acc += (int32_t)srow[xmin + j] * (int32_t)krow[j];
+            int32_t v = acc >> 14;
+            trow[x] = (uint8_t)kp_clamp_i(v, 0, 255);
+        }
+    }
+    for (int y = 0; y < dh; y++) {
+        int ymin = yb[y * 2];
+        int cnt = yb[y * 2 + 1];
+        const int16_t *krow = yk + (size_t)y * (size_t)ky;
+        uint8_t *drow = dst + (size_t)y * (size_t)dw;
+        for (int x = 0; x < dw; x++) {
+            int32_t acc = 8192;
+            for (int j = 0; j < cnt; j++) {
+                acc += (int32_t)inter[(size_t)(ymin + j) * (size_t)dw + (size_t)x] * (int32_t)krow[j];
+            }
+            int32_t v = acc >> 14;
+            drow[x] = (uint8_t)kp_clamp_i(v, 0, 255);
+        }
+    }
+
+    free(xb); free(yb); free(xk); free(yk); free(tmpw); free(inter);
+    return 0;
+}
+
+KP_API int estimate_skew_angle_u8(const uint8_t *gray, int w, int h, double *out_angle) {
+    if (!gray || !out_angle || !valid_dims(w, h)) return -1;
+    *out_angle = 0.0;
+    if (w < 180 || h < 220 || (double)h < (double)w * 1.15 || (double)h > (double)w * 2.5) {
+        return 0;
+    }
+    int tw = 320;
+    int th = kp_max_i(1, kp_round_half_even_d((double)tw * (double)h / (double)w));
+    uint8_t *sm = (uint8_t *)malloc((size_t)tw * (size_t)th);
+    if (!sm) return -1;
+    if (kp_resize_triangle_u8(gray, w, h, sm, tw, th) != 0) {
+        free(sm);
+        return -1;
+    }
+
+    int32_t hist[256];
+    int64_t btot = kp_border_ring_hist(sm, tw, th, 0, 4, hist);
+    double bmed = kp_hist_percentile_d(hist, 256, btot, 50.0);
+    int fill_bg = (bmed < 40.0) ? 0 : 255;
+
+    int64_t n_px = (int64_t)tw * (int64_t)th;
+    int64_t content_cnt = 0;
+    if (fill_bg == 0) {
+        for (int64_t i = 0; i < n_px; i++) content_cnt += (sm[i] > 32u);
+    } else {
+        for (int64_t i = 0; i < n_px; i++) content_cnt += (sm[i] < 205u);
+    }
+    double content_frac = (double)content_cnt / (double)n_px;
+    if (content_frac < 0.08 || content_frac > 0.94) {
+        free(sm);
+        return 0;
+    }
+
+    int y_lo = (int)(0.10 * (double)th);
+    int y_hi = (int)(0.90 * (double)th);
+    int base_score = 0;
+    for (int y = y_lo; y < y_hi; y++) {
+        const uint8_t *row = sm + (size_t)y * (size_t)tw;
+        int c = 0;
+        if (fill_bg == 0) {
+            for (int x = 0; x < tw; x++) c += (row[x] > 32u);
+        } else {
+            for (int x = 0; x < tw; x++) c += (row[x] < 205u);
+        }
+        if ((double)c / (double)tw <= 0.015) base_score++;
+    }
+
+    static const int k_steps[16] = {-9, -8, -7, -6, -5, -4, -3, -2, 2, 3, 4, 5, 6, 7, 8, 9};
+    double coarse_ang[16];
+    float cos_a[16], sin_a[16];
+    int scores[16];
+    for (int i = 0; i < 16; i++) {
+        coarse_ang[i] = (double)k_steps[i] * 0.4;
+        double rad = coarse_ang[i] * KP_DEG2RAD;
+        cos_a[i] = (float)kp_cos_d(rad);
+        sin_a[i] = (float)kp_sin_d(rad);
+    }
+    if (skew_gutter_scores_u8(sm, tw, th, y_lo, y_hi, fill_bg, cos_a, sin_a, 16, scores) != 0) {
+        free(sm);
+        return -1;
+    }
+    double best_ang = 0.0;
+    int best_score = base_score;
+    for (int i = 0; i < 16; i++) {
+        if (scores[i] > best_score) {
+            best_score = scores[i];
+            best_ang = coarse_ang[i];
+        }
+    }
+    if (best_ang == 0.0 || best_score <= base_score + 2) {
+        free(sm);
+        return 0;
+    }
+
+    static const double k_deltas[4] = {-0.2, -0.1, 0.1, 0.2};
+    double fine_ang[4];
+    float fcos[4], fsin[4];
+    int fscores[4];
+    for (int i = 0; i < 4; i++) {
+        fine_ang[i] = (double)kp_round_half_even_d((best_ang + k_deltas[i]) * 100.0) / 100.0;
+        double rad = fine_ang[i] * KP_DEG2RAD;
+        fcos[i] = (float)kp_cos_d(rad);
+        fsin[i] = (float)kp_sin_d(rad);
+    }
+    if (skew_gutter_scores_u8(sm, tw, th, y_lo, y_hi, fill_bg, fcos, fsin, 4, fscores) != 0) {
+        free(sm);
+        return -1;
+    }
+    double refined_ang = best_ang;
+    int refined_score = best_score;
+    for (int i = 0; i < 4; i++) {
+        if (fscores[i] > refined_score) {
+            refined_score = fscores[i];
+            refined_ang = fine_ang[i];
+        }
+    }
+    free(sm);
+
+    int min_req = kp_round_half_even_d(2.2 * (double)kp_max_i(4, base_score));
+    if (refined_score < base_score + 10 || refined_score < min_req) {
+        return 0;
+    }
+    *out_angle = refined_ang;
+    return 0;
+}
+
+/* =========================================================================
+ * Spread Seam Finder & Speech-Bubble Fold Avoidance
+ * ========================================================================= */
+
+static inline int kp_bubble_flank_half(int w) {
+    return kp_clamp_i(kp_round_half_even_d(0.012 * (double)w), 12, 32);
+}
+
+KP_API int find_best_vertical_seam_u8(
+    const uint8_t *gray,
+    int w,
+    int h,
+    double target_x,
+    int lo,
+    int hi,
+    int *out_clean
+) {
+    if (!gray || !valid_dims(w, h) || !kp_is_finite_d(target_x)) {
+        if (out_clean) *out_clean = 0;
+        return -1;
+    }
+    double tx_clamped = kp_clamp_d(target_x, 0.0, (double)(w - 1));
+    if (lo < 1) lo = 1;
+    if (hi > w - 2) hi = w - 2;
+    if (hi < lo) {
+        if (out_clean) *out_clean = 0;
+        return kp_round_half_even_d(tx_clamped);
+    }
+    int best_x = lo;
+    double best_score = -1e30;
+    double best_unif = 0.0;
+    double inv_h = 1.0 / (double)h;
+    double inv_w = 1.0 / (double)w;
+
+    for (int x = lo; x <= hi; x++) {
+        int wc = 0, bc = 0;
+        int64_t sum = 0, sum_sq = 0;
+        for (int y = 0; y < h; y++) {
+            uint8_t v = gray[(size_t)y * (size_t)w + (size_t)x];
+            if (v >= 235u) wc++;
+            if (v <= 25u) bc++;
+            sum += (int64_t)v;
+            sum_sq += (int64_t)v * (int64_t)v;
+        }
+        double wf = (double)wc * inv_h;
+        double bf = (double)bc * inv_h;
+        double mean = (double)sum * inv_h;
+        double var = (double)sum_sq * inv_h - mean * mean;
+        if (var < 0.0) var = 0.0;
+        double col_std = kp_sqrt_d(var);
+        double gray_smooth = (col_std < 14.0) ? kp_clamp_d(1.0 - 0.004 * col_std, 0.0, 1.0) : 0.0;
+        double unif = kp_max_d(kp_max_d(wf, bf), gray_smooth);
+        double score = unif - 0.8 * kp_abs_d((double)x - tx_clamped) * inv_w;
+        if (score > best_score) {
+            best_score = score;
+            best_x = x;
+            best_unif = unif;
+        }
+    }
+    if (out_clean) *out_clean = (best_unif >= 0.90) ? 1 : 0;
+    return best_x;
+}
+
+typedef struct {
+    int i, j, lh;
+    double tl, tr;
+} kp_bline_t;
+
+static int kp_win_has_horiz_lines(
+    const uint8_t *ink_m,
+    const uint8_t *bg_row,
+    int sw,
+    int rel_x,
+    int min_flank,
+    int y0,
+    int y1,
+    int min_lh,
+    int max_lh,
+    int max_gap
+) {
+    int wh = y1 - y0;
+    if (wh <= 0) return 0;
+    int bg_cnt = 0;
+    for (int r = 0; r < wh; r++) bg_cnt += (bg_row[y0 + r] != 0);
+    if ((double)bg_cnt / (double)wh < 0.12) return 0;
+
+    int l_w = rel_x;
+    int r_w = sw - rel_x - 1;
+    if (l_w < min_flank || r_w < min_flank) return 0;
+
+    kp_bline_t lines[128];
+    int n_lines = 0;
+    int r = 0;
+    while (r < wh) {
+        if (bg_row[y0 + r]) {
+            r++;
+            continue;
+        }
+        int rs = r;
+        while (r < wh && !bg_row[y0 + r]) r++;
+        int lh = r - rs;
+        if (lh < min_lh || lh > max_lh) continue;
+        int l_dark = 0, r_dark = 0;
+        int l_tr = 0, r_tr = 0;
+        int l_vr = 0, r_vr = 0;
+        for (int rr = rs; rr < r; rr++) {
+            const uint8_t *cur = ink_m + (size_t)(y0 + rr) * (size_t)sw;
+            const uint8_t *prv = (rr > rs) ? (ink_m + (size_t)(y0 + rr - 1) * (size_t)sw) : NULL;
+            for (int c = 0; c < l_w; c++) {
+                uint8_t d = cur[c];
+                l_dark += d;
+                if (c > 0 && d != cur[c - 1]) l_tr++;
+                if (prv && d != prv[c]) l_vr++;
+            }
+            for (int c = 0; c < r_w; c++) {
+                int ci = rel_x + 1 + c;
+                uint8_t d = cur[ci];
+                r_dark += d;
+                if (c > 0 && d != cur[ci - 1]) r_tr++;
+                if (prv && d != prv[ci]) r_vr++;
+            }
+        }
+        double ld = (double)l_dark / (double)(lh * l_w);
+        double rd = (double)r_dark / (double)(lh * r_w);
+        double tl = (l_w >= 2) ? ((double)l_tr / (double)(lh * (l_w - 1))) : 0.0;
+        double tr = (r_w >= 2) ? ((double)r_tr / (double)(lh * (r_w - 1))) : 0.0;
+        double vl = (lh >= 2) ? ((double)l_vr / (double)((lh - 1) * l_w)) : 0.0;
+        double vr = (lh >= 2) ? ((double)r_vr / (double)((lh - 1) * r_w)) : 0.0;
+        if (ld >= 0.14 && ld <= 0.65 && rd >= 0.14 && rd <= 0.65
+            && tl >= 0.06 && tr >= 0.06 && vl >= 0.005 && vr >= 0.005) {
+            if (n_lines < 128) {
+                lines[n_lines].i = rs;
+                lines[n_lines].j = r;
+                lines[n_lines].lh = lh;
+                lines[n_lines].tl = tl;
+                lines[n_lines].tr = tr;
+                n_lines++;
+            }
+        }
+    }
+    if (n_lines >= 3) {
+        int min_h = lines[0].lh, max_h = lines[0].lh;
+        for (int k = 0; k < n_lines; k++) {
+            if (lines[k].lh < min_h) min_h = lines[k].lh;
+            if (lines[k].lh > max_h) max_h = lines[k].lh;
+            if (k + 1 < n_lines) {
+                int g = lines[k + 1].i - lines[k].j;
+                if (g < 1 || g > max_gap) return 0;
+            }
+        }
+        return ((double)max_h <= 2.3 * (double)min_h) ? 1 : 0;
+    }
+    if (n_lines == 2) {
+        int gap = lines[1].i - lines[0].j;
+        int min_h = kp_min_i(lines[0].lh, lines[1].lh);
+        int max_h = kp_max_i(lines[0].lh, lines[1].lh);
+        double min_t = kp_min_d(kp_min_d(lines[0].tl, lines[0].tr), kp_min_d(lines[1].tl, lines[1].tr));
+        return (lines[0].i >= 2 && (wh - lines[1].j) >= 2 && gap >= 1 && gap <= max_gap
+                && (double)max_h <= 1.8 * (double)min_h && min_t >= 0.08) ? 1 : 0;
+    }
+    return 0;
+}
+
+static int kp_win_has_tategaki(
+    const uint8_t *ink_m,
+    const uint8_t *bg_m,
+    int sw,
+    int rel_x,
+    int y0,
+    int y1,
+    int min_lh,
+    int max_lh,
+    int max_gap
+) {
+    int wh = y1 - y0;
+    if (wh <= 0 || sw <= 0 || sw > 128) return 0;
+    uint8_t bg_col[128];
+    int bg_col_cnt = 0;
+    for (int c = 0; c < sw; c++) {
+        int cnt = 0;
+        for (int r = 0; r < wh; r++) cnt += (bg_m[(size_t)(y0 + r) * (size_t)sw + (size_t)c] != 0);
+        bg_col[c] = (cnt >= wh - 1) ? 1u : 0u;
+        bg_col_cnt += bg_col[c];
+    }
+    if ((double)bg_col_cnt / (double)sw < 0.12) return 0;
+
+    int vc_i[64], vc_j[64], vc_w[64];
+    int n_vc = 0;
+    int c = 0;
+    while (c < sw) {
+        if (bg_col[c]) {
+            c++;
+            continue;
+        }
+        int ci = c;
+        while (c < sw && !bg_col[c]) c++;
+        int cj = c;
+        int cw = cj - ci;
+        if (cw < min_lh || cw > max_lh) continue;
+        int ink_sum = 0, h_tr = 0, v_tr = 0;
+        int n_glyphs = 0;
+        int g_i[128], g_j[128];
+        int in_g = 0, gs = 0;
+        for (int r = 0; r < wh; r++) {
+            const uint8_t *icur = ink_m + (size_t)(y0 + r) * (size_t)sw;
+            const uint8_t *iprv = (r > 0) ? (ink_m + (size_t)(y0 + r - 1) * (size_t)sw) : NULL;
+            const uint8_t *bcur = bg_m + (size_t)(y0 + r) * (size_t)sw;
+            int all_bg = 1;
+            for (int cc = ci; cc < cj; cc++) {
+                if (!bcur[cc]) all_bg = 0;
+                uint8_t d = icur[cc];
+                ink_sum += d;
+                if (cc > ci && d != icur[cc - 1]) h_tr++;
+                if (iprv && d != iprv[cc]) v_tr++;
+            }
+            if (!all_bg) {
+                if (!in_g) {
+                    in_g = 1;
+                    gs = r;
+                }
+            } else if (in_g) {
+                int gh = r - gs;
+                if (gh >= min_lh && gh <= max_lh && n_glyphs < 128) {
+                    g_i[n_glyphs] = gs;
+                    g_j[n_glyphs] = r;
+                    n_glyphs++;
+                }
+                in_g = 0;
+            }
+        }
+        if (in_g) {
+            int gh = wh - gs;
+            if (gh >= min_lh && gh <= max_lh && n_glyphs < 128) {
+                g_i[n_glyphs] = gs;
+                g_j[n_glyphs] = wh;
+                n_glyphs++;
+            }
+        }
+        double cd = (double)ink_sum / (double)(wh * cw);
+        double cth = (cw >= 2) ? ((double)h_tr / (double)(wh * (cw - 1))) : 0.0;
+        double ctv = (wh >= 2) ? ((double)v_tr / (double)((wh - 1) * cw)) : 0.0;
+        if (cd >= 0.12 && cd <= 0.65 && cth >= 0.04 && ctv >= 0.04 && n_glyphs >= 2) {
+            int min_gh = g_j[0] - g_i[0], max_gh = min_gh;
+            for (int k = 1; k < n_glyphs; k++) {
+                int gh = g_j[k] - g_i[k];
+                if (gh < min_gh) min_gh = gh;
+                if (gh > max_gh) max_gh = gh;
+            }
+            int ok = 0;
+            if (n_glyphs >= 3 && (double)max_gh <= 2.5 * (double)min_gh) {
+                ok = 1;
+            } else if (n_glyphs == 2 && cth >= 0.06 && ctv >= 0.06
+                       && (double)max_gh <= 1.8 * (double)min_gh
+                       && (g_i[1] - g_j[0]) >= 1 && (g_i[1] - g_j[0]) <= max_gap) {
+                ok = 1;
+            }
+            if (ok && n_vc < 64) {
+                vc_i[n_vc] = ci;
+                vc_j[n_vc] = cj;
+                vc_w[n_vc] = cw;
+                n_vc++;
+            }
+        }
+    }
+    for (int k = 0; k < n_vc; k++) {
+        if (vc_i[k] < rel_x && vc_j[k] > rel_x + 1 && vc_i[k] > 0 && vc_j[k] < sw) return 1;
+    }
+    if (n_vc >= 2) {
+        int has_l = 0, has_r = 0;
+        int min_cw = vc_w[0], max_cw = vc_w[0];
+        for (int k = 0; k < n_vc; k++) {
+            if (vc_i[k] < rel_x) has_l = 1;
+            if (vc_j[k] > rel_x + 1) has_r = 1;
+            if (vc_w[k] < min_cw) min_cw = vc_w[k];
+            if (vc_w[k] > max_cw) max_cw = vc_w[k];
+        }
+        if (has_l && has_r && (double)max_cw <= 2.3 * (double)min_cw) return 1;
+    }
+    return 0;
+}
+
+KP_API int col_slices_bubble_u8(const uint8_t *gray, int w, int h, int x) {
+    if (!gray || !valid_dims(w, h) || x < 0 || x >= w) return 0;
+    int half = kp_bubble_flank_half(w);
+    int min_flank = kp_min_i(14, kp_max_i(8, half - 4));
+    int x0 = kp_max_i(0, x - half);
+    int x1 = kp_min_i(w, x + half + 1);
+    int sw = x1 - x0;
+    if (sw < 2 * min_flank + 1 || h < 60) return 0;
+    int rel_x = x - x0;
+
+    size_t n_strip = (size_t)h * (size_t)sw;
+    uint8_t *dark = (uint8_t *)malloc(n_strip);
+    uint8_t *bright = (uint8_t *)malloc(n_strip);
+    uint8_t *wbg = (uint8_t *)malloc(n_strip);
+    uint8_t *dbg = (uint8_t *)malloc(n_strip);
+    uint8_t *wrow = (uint8_t *)malloc((size_t)h);
+    uint8_t *drow = (uint8_t *)malloc((size_t)h);
+    int *ps_w = (int *)malloc((size_t)(h + 1) * sizeof(int));
+    int *ps_wm = (int *)malloc((size_t)(h + 1) * sizeof(int));
+    int *ps_d = (int *)malloc((size_t)(h + 1) * sizeof(int));
+    int *ps_dm = (int *)malloc((size_t)(h + 1) * sizeof(int));
+    if (!dark || !bright || !wbg || !dbg || !wrow || !drow || !ps_w || !ps_wm || !ps_d || !ps_dm) {
+        free(dark); free(bright); free(wbg); free(dbg); free(wrow); free(drow);
+        free(ps_w); free(ps_wm); free(ps_d); free(ps_dm);
+        return 0;
+    }
+
+    ps_w[0] = ps_wm[0] = ps_d[0] = ps_dm[0] = 0;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *src = gray + (size_t)y * (size_t)w + (size_t)x0;
+        size_t off = (size_t)y * (size_t)sw;
+        int cw = 0, cwm = 0, cd = 0, cdm = 0;
+        for (int c = 0; c < sw; c++) {
+            uint8_t v = src[c];
+            dark[off + (size_t)c] = (v < 140u) ? 1u : 0u;
+            bright[off + (size_t)c] = (v > 175u) ? 1u : 0u;
+            uint8_t is_w = (v >= 230u) ? 1u : 0u;
+            uint8_t is_d = (v <= 45u) ? 1u : 0u;
+            wbg[off + (size_t)c] = is_w;
+            dbg[off + (size_t)c] = is_d;
+            cw += is_w;
+            if (v >= 140u && v < 228u) cwm++;
+            cd += is_d;
+            if (v > 45u && v <= 175u) cdm++;
+        }
+        wrow[y] = (cw >= sw - 1) ? 1u : 0u;
+        drow[y] = (cd >= sw - 1) ? 1u : 0u;
+        ps_w[y + 1] = ps_w[y] + cw;
+        ps_wm[y + 1] = ps_wm[y] + cwm;
+        ps_d[y + 1] = ps_d[y] + cd;
+        ps_dm[y + 1] = ps_dm[y] + cdm;
+    }
+
+    double page_scale = kp_clamp_d(kp_max_d((double)h, (double)w * 0.5) / 1450.0, 0.5, 2.0);
+    int min_lh = kp_max_i(4, kp_round_half_even_d(7.0 * kp_min_d(1.0, page_scale)));
+    int max_lh = kp_max_i(38, kp_round_half_even_d(38.0 * page_scale));
+    int max_gap = kp_max_i(26, kp_round_half_even_d(26.0 * page_scale));
+    int win = kp_max_i(100, kp_min_i(h, kp_round_half_even_d(150.0 * kp_max_d(1.0, page_scale))));
+    int win_small = kp_max_i(64, kp_min_i(h, kp_round_half_even_d(88.0 * kp_max_d(1.0, page_scale))));
+
+    int wins[2] = {win, win_small};
+    int n_wins = (win_small < win - 16) ? 2 : 1;
+    int hit = 0;
+
+    for (int wi = 0; wi < n_wins && !hit; wi++) {
+        int cur_win = wins[wi];
+        int cur_step = kp_max_i(16, cur_win / 5);
+        int y_end = kp_max_i(1, h - cur_win + 1);
+        for (int y0 = 0; y0 < y_end && !hit; y0 += cur_step) {
+            int y1 = kp_min_i(h, y0 + cur_win);
+            double area = (double)(y1 - y0) * (double)sw;
+            double wf = (double)(ps_w[y1] - ps_w[y0]) / area;
+            double wmf = (double)(ps_wm[y1] - ps_wm[y0]) / area;
+            if (wf >= 0.48 && wmf <= 0.12) {
+                if (kp_win_has_horiz_lines(dark, wrow, sw, rel_x, min_flank, y0, y1, min_lh, max_lh, max_gap)) {
+                    hit = 1;
+                    break;
+                }
+                if (wf >= 0.52 && wmf <= 0.08
+                    && kp_win_has_tategaki(dark, wbg, sw, rel_x, y0, y1, min_lh, max_lh, max_gap)) {
+                    hit = 1;
+                    break;
+                }
+            }
+            double df = (double)(ps_d[y1] - ps_d[y0]) / area;
+            double dmf = (double)(ps_dm[y1] - ps_dm[y0]) / area;
+            if (df >= 0.48 && dmf <= 0.12) {
+                if (kp_win_has_horiz_lines(bright, drow, sw, rel_x, min_flank, y0, y1, min_lh, max_lh, max_gap)) {
+                    hit = 1;
+                    break;
+                }
+                if (df >= 0.52 && dmf <= 0.08
+                    && kp_win_has_tategaki(bright, dbg, sw, rel_x, y0, y1, min_lh, max_lh, max_gap)) {
+                    hit = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    free(dark); free(bright); free(wbg); free(dbg); free(wrow); free(drow);
+    free(ps_w); free(ps_wm); free(ps_d); free(ps_dm);
+    return hit;
+}
+
+static int kp_shift_is_clear(
+    const uint8_t *gray, int w, int h, int p, int pad_clear, const int offsets[9], int8_t *cache
+) {
+    if (p - pad_clear < 0 || p + pad_clear >= w) return 0;
+    for (int i = 0; i < 9; i++) {
+        int x = p + offsets[i];
+        if (x < 0 || x >= w) continue;
+        if (cache[x] < 0) {
+            cache[x] = (int8_t)col_slices_bubble_u8(gray, w, h, x);
+        }
+        if (cache[x] != 0) return 0;
+    }
+    return 1;
+}
+
+KP_API int shift_seam_off_bubble_u8(
+    const uint8_t *gray,
+    int w,
+    int h,
+    int mid,
+    int lo_lim,
+    int hi_lim,
+    int rtl,
+    int *out_shifted,
+    int *out_clear
+) {
+    if (out_shifted) *out_shifted = 0;
+    if (out_clear) *out_clear = 0;
+    if (!gray || !valid_dims(w, h)) return mid;
+    mid = kp_clamp_i(mid, 0, w - 1);
+    lo_lim = kp_clamp_i(lo_lim, 0, w - 1);
+    hi_lim = kp_clamp_i(hi_lim, 0, w - 1);
+
+    int pad_clear = kp_bubble_flank_half(w) + 4;
+    int q3 = (3 * pad_clear) / 4;
+    int q2 = pad_clear / 2;
+    int offsets[9] = {-pad_clear, -q3, -q2, -4, 0, 4, q2, q3, pad_clear};
+
+    int8_t *cache = (int8_t *)malloc((size_t)w);
+    if (!cache) return mid;
+    memset(cache, -1, (size_t)w);
+
+    if (kp_shift_is_clear(gray, w, h, mid, pad_clear, offsets, cache)) {
+        free(cache);
+        if (out_shifted) *out_shifted = 0;
+        if (out_clear) *out_clear = 1;
+        return mid;
+    }
+
+    if (hi_lim < lo_lim) {
+        free(cache);
+        return mid;
+    }
+    int max_r = kp_max_i(kp_max_i(0, mid - lo_lim), kp_max_i(0, hi_lim - mid));
+    int res = mid;
+    int shifted = 0;
+    int clear = 0;
+    for (int d = 6; d <= max_r; d += 6) {
+        int first = rtl ? (mid + d) : (mid - d);
+        int second = rtl ? (mid - d) : (mid + d);
+        if (first >= lo_lim && first <= hi_lim && kp_shift_is_clear(gray, w, h, first, pad_clear, offsets, cache)) {
+            res = first;
+            shifted = 1;
+            clear = 1;
+            break;
+        }
+        if (second >= lo_lim && second <= hi_lim && kp_shift_is_clear(gray, w, h, second, pad_clear, offsets, cache)) {
+            res = second;
+            shifted = 1;
+            clear = 1;
+            break;
+        }
+    }
+    free(cache);
+    if (out_shifted) *out_shifted = shifted;
+    if (out_clear) *out_clear = clear;
+    return res;
+}
+
+static int kp_band_has_clean_seam(const uint8_t *gray, int w, int h, int x0, int x1_incl) {
+    if (x0 < 0) x0 = 0;
+    if (x1_incl >= w) x1_incl = w - 1;
+    if (x1_incl < x0 || h <= 0) return 0;
+    for (int x = x0; x <= x1_incl; x++) {
+        int wc = 0, bc = 0;
+        for (int y = 0; y < h; y++) {
+            uint8_t v = gray[(size_t)y * (size_t)w + (size_t)x];
+            if (v >= 235u) wc++;
+            if (v <= 25u) bc++;
+        }
+        double wf = (double)wc / (double)h;
+        double bf = (double)bc / (double)h;
+        if (wf >= 0.90 || bf >= 0.90) return 1;
+    }
+    return 0;
+}
+
+/* mode: 0 = always split (`split_spread_smart`), 1 = `auto_rotate` (split only if clean seam >= 0.90). */
+KP_API int split_spread_boxes_u8(
+    const uint8_t *gray,
+    int w,
+    int h,
+    int rtl,
+    int mode,
+    int *out_boxes4
+) {
+    if (!gray || !out_boxes4 || !valid_dims(w, h) || (mode != 0 && mode != 1)) return -1;
+
+    if (mode == 1) {
+        int clean_seam = 0;
+        if ((double)w > (double)h * 2.15) {
+            int c1 = kp_band_has_clean_seam(gray, w, h, kp_max_i(1, (int)((double)w * 0.29)), kp_min_i(w - 1, (int)((double)w * 0.38)));
+            int c2 = kp_band_has_clean_seam(gray, w, h, kp_max_i(1, (int)((double)w * 0.62)), kp_min_i(w - 1, (int)((double)w * 0.71)));
+            clean_seam = (c1 && c2);
+        } else {
+            clean_seam = kp_band_has_clean_seam(gray, w, h, kp_max_i(1, (int)((double)w * 0.47)), kp_min_i(w - 1, (int)((double)w * 0.53)));
+        }
+        if (!clean_seam) {
+            out_boxes4[0] = 0; out_boxes4[1] = 0; out_boxes4[2] = w; out_boxes4[3] = h;
+            return 1;
+        }
+    }
+
+    if (w < 16 || h < 2) {
+        int mid = kp_max_i(1, w / 2);
+        int lx0 = 0, lx1 = mid;
+        int rx0 = (mid < w) ? mid : 0, rx1 = (mid < w) ? w : mid;
+        if (rtl) {
+            out_boxes4[0] = rx0; out_boxes4[1] = 0; out_boxes4[2] = rx1; out_boxes4[3] = h;
+            out_boxes4[4] = lx0; out_boxes4[5] = 0; out_boxes4[6] = lx1; out_boxes4[7] = h;
+        } else {
+            out_boxes4[0] = lx0; out_boxes4[1] = 0; out_boxes4[2] = lx1; out_boxes4[3] = h;
+            out_boxes4[4] = rx0; out_boxes4[5] = 0; out_boxes4[6] = rx1; out_boxes4[7] = h;
+        }
+        return 2;
+    }
+
+    if ((double)w > (double)h * 2.15 && w >= 48) {
+        int clean1 = 0, clean2 = 0, sh1 = 0, clr1 = 0, sh2 = 0, clr2 = 0;
+        int c1 = find_best_vertical_seam_u8(gray, w, h, (double)w / 3.0, (int)((double)w * 0.24), (int)((double)w * 0.41), &clean1);
+        int c2 = find_best_vertical_seam_u8(gray, w, h, 2.0 * (double)w / 3.0, (int)((double)w * 0.59), (int)((double)w * 0.78), &clean2);
+        c1 = shift_seam_off_bubble_u8(gray, w, h, c1, kp_max_i(1, (int)((double)w * 0.22)), kp_min_i(w - 2, (int)((double)w * 0.43)), rtl, &sh1, &clr1);
+        c2 = shift_seam_off_bubble_u8(gray, w, h, c2, kp_max_i(c1 + 4, (int)((double)w * 0.57)), kp_min_i(w - 2, (int)((double)w * 0.80)), rtl, &sh2, &clr2);
+        int ov1 = (sh1 || (clean1 && clr1)) ? 0 : kp_round_half_even_d((double)w * 0.012);
+        int ov2 = (sh2 || (clean2 && clr2)) ? 0 : kp_round_half_even_d((double)w * 0.012);
+        int b[3][4] = {
+            {0, 0, kp_min_i(w, c1 + ov1), h},
+            {kp_max_i(0, c1 - ov1), 0, kp_min_i(w, c2 + ov2), h},
+            {kp_max_i(0, c2 - ov2), 0, w, h},
+        };
+        if (rtl) {
+            memcpy(out_boxes4 + 0, b[2], 4u * sizeof(int));
+            memcpy(out_boxes4 + 4, b[1], 4u * sizeof(int));
+            memcpy(out_boxes4 + 8, b[0], 4u * sizeof(int));
+        } else {
+            memcpy(out_boxes4 + 0, b[0], 4u * sizeof(int));
+            memcpy(out_boxes4 + 4, b[1], 4u * sizeof(int));
+            memcpy(out_boxes4 + 8, b[2], 4u * sizeof(int));
+        }
+        return 3;
+    }
+
+    int clean_seam = 0, shifted = 0, mid_clear = 0;
+    int mid = find_best_vertical_seam_u8(gray, w, h, (double)w * 0.5, (int)((double)w * 0.47), (int)((double)w * 0.53), &clean_seam);
+    mid = shift_seam_off_bubble_u8(gray, w, h, mid, kp_max_i(1, (int)((double)w * 0.42)), kp_min_i(w - 2, (int)((double)w * 0.58)), rtl, &shifted, &mid_clear);
+    int ov = (shifted || (clean_seam && mid_clear)) ? 0 : kp_round_half_even_d((double)w * 0.012);
+    int left[4] = {0, 0, kp_min_i(w, mid + ov), h};
+    int right[4] = {kp_max_i(0, mid - ov), 0, w, h};
+    if (rtl) {
+        memcpy(out_boxes4 + 0, right, 4u * sizeof(int));
+        memcpy(out_boxes4 + 4, left, 4u * sizeof(int));
+    } else {
+        memcpy(out_boxes4 + 0, left, 4u * sizeof(int));
+        memcpy(out_boxes4 + 4, right, 4u * sizeof(int));
+    }
+    return 2;
+}
+
+/* =========================================================================
+ * 2D-CC Print Folio Pruning (`prune_page_numbers_u8`)
+ * ========================================================================= */
+
+typedef struct {
+    int W, H;
+    int cx0, cy0, cx1, cw;
+    int zy0, zy1;
+    int x_zones[3][2];
+    int moat_h, min_fh, max_fh, max_fw;
+    int min_border_run, border_search;
+    int dust_px, side_dust, max_gap;
+    int b_skip_max, dark_b_skip_max;
+    int below_pad, vy_pad, erase_pad, edge_g;
+    int dark_bg;
+} kp_folio_spec_t;
+
+static inline int kp_rect_sum_u8(const uint8_t *ink, int w, int x0, int y0, int x1, int y1) {
+    if (x1 <= x0 || y1 <= y0) return 0;
+    int s = 0;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *row = ink + (size_t)y * (size_t)w;
+        for (int x = x0; x < x1; x++) s += (row[x] != 0);
+    }
+    return s;
+}
+
+static inline int kp_rect_any_u8(const uint8_t *ink, int w, int x0, int y0, int x1, int y1) {
+    if (x1 <= x0 || y1 <= y0) return 0;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t *row = ink + (size_t)y * (size_t)w;
+        for (int x = x0; x < x1; x++) {
+            if (row[x]) return 1;
+        }
+    }
+    return 0;
+}
+
+static inline double kp_rect_mean_u8(const uint8_t *ink, int w, int x0, int y0, int x1, int y1) {
+    int64_t area = (int64_t)(x1 - x0) * (int64_t)(y1 - y0);
+    if (area <= 0) return 0.0;
+    return (double)kp_rect_sum_u8(ink, w, x0, y0, x1, y1) / (double)area;
+}
+
+static int kp_has_bottom_panel_edge(
+    const uint8_t *scan_ink,
+    const kp_folio_spec_t *sp,
+    int fx0, int fy0, int fx1, int fy1,
+    int side_pad, int inner_pad
+) {
+    int bx0 = kp_max_i(sp->cx0, fx0 - kp_round_half_even_d(0.38 * (double)sp->cw));
+    int bx1 = kp_min_i(sp->cx1, fx1 + kp_round_half_even_d(0.38 * (double)sp->cw));
+    int by0 = kp_max_i(sp->cy0, fy0 - sp->border_search);
+    int by1 = kp_max_i(sp->cy0, fy0 - sp->moat_h + 1);
+    if (by1 <= by0 || bx1 - bx0 < sp->min_border_run) return 0;
+
+    int ab_x0 = kp_max_i(0, fx0 - kp_max_i(3, inner_pad / 2));
+    int ab_x1 = kp_min_i(sp->W, fx1 + kp_max_i(3, inner_pad / 2));
+    int max_ab = sp->dark_bg ? 0 : kp_max_i(4, sp->dust_px / 2);
+    int lx0 = kp_max_i(0, fx0 - side_pad);
+    int rx1 = kp_min_i(sp->W, fx1 + side_pad);
+    int by_below = fy1 + sp->below_pad;
+    int bridge_gap = kp_max_i(24, kp_round_half_even_d(0.045 * (double)sp->cw));
+    int outer_gap = kp_max_i(36, kp_round_half_even_d(0.18 * (double)sp->cw));
+    int min_narrow = kp_min_i(sp->min_border_run, kp_max_i(32, kp_round_half_even_d(0.075 * (double)sp->cw)));
+    int corner_tol = kp_max_i(24, kp_round_half_even_d(0.045 * (double)sp->cw));
+
+    int row_w = bx1 - bx0;
+    int max_segs = row_w / 2 + 4;
+    int *raw_segs = (int *)malloc((size_t)max_segs * 2u * sizeof(int));
+    int *all_s = (int *)malloc((size_t)max_segs * sizeof(int));
+    int *all_e = (int *)malloc((size_t)max_segs * sizeof(int));
+    if (!raw_segs || !all_s || !all_e) {
+        free(raw_segs); free(all_s); free(all_e);
+        return 0;
+    }
+
+    int found = 0;
+    for (int row_y = by1 - 1; row_y >= by0 && !found; row_y--) {
+        const uint8_t *row = scan_ink + (size_t)row_y * (size_t)sp->W + (size_t)bx0;
+        int rsum = 0;
+        for (int x = 0; x < row_w; x++) rsum += (row[x] != 0);
+        if (rsum < min_narrow) continue;
+
+        int n_raw = kp_cluster_indices_u8(row, row_w, sp->max_gap, raw_segs, max_segs);
+        if (n_raw > max_segs) n_raw = max_segs;
+        int n_all = 0;
+        int has_left_wide = 0, has_right_wide = 0;
+        for (int i = 0; i < n_raw; i++) {
+            int s = raw_segs[i * 2], e = raw_segs[i * 2 + 1];
+            if (e - s >= min_narrow) {
+                int ax0 = bx0 + s, ax1 = bx0 + e;
+                all_s[n_all] = ax0;
+                all_e[n_all] = ax1;
+                n_all++;
+                if (e - s >= sp->min_border_run) {
+                    if (ax1 <= fx0 + 4 && (fx0 - ax1) <= bridge_gap) has_left_wide = 1;
+                    if (ax0 >= fx1 - 4 && (ax0 - fx1) <= bridge_gap) has_right_wide = 1;
+                }
+            }
+        }
+        if (n_all == 0) continue;
+        int bridged = (has_left_wide && has_right_wide);
+        int out_y0 = kp_max_i(sp->cy0, row_y - sp->border_search);
+
+        for (int i = 0; i < n_all; i++) {
+            int ax0 = all_s[i], ax1 = all_e[i];
+            int seg_len = ax1 - ax0;
+            int is_wide = (seg_len >= sp->min_border_run);
+            int ov_x = kp_min_i(ax1, fx1) - kp_max_i(ax0, fx0);
+            int ol_x1 = kp_min_i(fx1, ax0 - 2);
+            int or_x0 = kp_max_i(fx0, ax1 + 2);
+            int overhang_l_ok = (ol_x1 <= fx0) || (kp_rect_sum_u8(scan_ink, sp->W, fx0, out_y0, ol_x1, fy0) <= max_ab);
+            int overhang_r_ok = (fx1 <= or_x0) || (kp_rect_sum_u8(scan_ink, sp->W, or_x0, out_y0, fx1, fy0) <= max_ab);
+            int tilt_l_ok = (ol_x1 > fx0) && kp_rect_any_u8(scan_ink, sp->W, fx0, kp_max_i(sp->cy0, row_y - 10), ol_x1, row_y + 1);
+            int tilt_r_ok = (fx1 > or_x0) && kp_rect_any_u8(scan_ink, sp->W, or_x0, kp_max_i(sp->cy0, row_y - 10), fx1, row_y + 1);
+            int direct_ov = (is_wide ? (ov_x >= 1) : (ov_x >= kp_max_i(1, (fx1 - fx0) / 3)))
+                && (overhang_l_ok || (is_wide && tilt_l_ok))
+                && (overhang_r_ok || (is_wide && tilt_r_ok));
+            int tilted_ov = is_wide && !direct_ov
+                && ((ax1 <= fx0 + 4 && (fx0 - ax1) <= corner_tol) || (ax0 >= fx1 - 4 && (ax0 - fx1) <= corner_tol))
+                && kp_rect_any_u8(scan_ink, sp->W, fx0, kp_max_i(sp->cy0, row_y - 10), fx1, row_y + 1);
+            int outer_l = is_wide && ax0 >= fx1 - 4 && (ax0 - fx1) <= outer_gap && overhang_l_ok
+                && (fx0 <= sp->cx0 + 2 || kp_rect_sum_u8(scan_ink, sp->W, sp->cx0, out_y0, fx0, fy1) <= max_ab);
+            int outer_r = is_wide && ax1 <= fx0 + 4 && (fx0 - ax1) <= outer_gap && overhang_r_ok
+                && (fx1 >= sp->cx1 - 2 || kp_rect_sum_u8(scan_ink, sp->W, fx1, out_y0, sp->cx1, fy1) <= max_ab);
+            if (!(direct_ov || tilted_ov || (is_wide && bridged && ax0 <= fx1 + bridge_gap && ax1 >= fx0 - bridge_gap) || outer_l || outer_r)) {
+                continue;
+            }
+            int gap_y = fy0 - row_y;
+            int b_skip = sp->dark_bg ? kp_min_i(sp->dark_b_skip_max, kp_max_i(1, gap_y / 6))
+                                     : kp_min_i(sp->b_skip_max, kp_max_i(1, gap_y / 3));
+            int cy_lo = row_y + b_skip;
+            int cy_hi = kp_min_i(fy0, cy_lo + kp_max_i(3, sp->moat_h + 1));
+            if (cy_hi <= cy_lo) {
+                cy_lo = row_y + 1;
+                cy_hi = fy0;
+            }
+            if (cy_hi <= cy_lo || kp_rect_mean_u8(scan_ink, sp->W, ax0, cy_lo, ax1, cy_hi) >= 0.12) {
+                continue;
+            }
+            if (fy0 > row_y + b_skip && kp_rect_sum_u8(scan_ink, sp->W, ab_x0, row_y + b_skip, ab_x1, fy0) > max_ab) {
+                continue;
+            }
+            if (by_below < sp->H) {
+                if (kp_rect_mean_u8(scan_ink, sp->W, lx0, by_below, rx1, sp->H) >= 0.025) continue;
+                int nb0 = kp_max_i(ax0, fx0 - 2 * side_pad);
+                int nb1 = kp_min_i(ax1, fx1 + 2 * side_pad);
+                if (nb1 > nb0 && kp_rect_mean_u8(scan_ink, sp->W, nb0, by_below, nb1, sp->H) >= 0.025) continue;
+                if (kp_rect_mean_u8(scan_ink, sp->W, ax0, by_below, ax1, sp->H) >= 0.12) continue;
+                int cols_hit = 0;
+                for (int x = ax0; x < ax1; x++) {
+                    for (int y = by_below; y < sp->H; y++) {
+                        if (scan_ink[(size_t)y * (size_t)sp->W + (size_t)x]) {
+                            cols_hit++;
+                            break;
+                        }
+                    }
+                }
+                if ((double)cols_hit / (double)(ax1 - ax0) >= 0.15) continue;
+            }
+            found = 1;
+            break;
+        }
+    }
+
+    free(raw_segs); free(all_s); free(all_e);
+    return found;
+}
+
+static int kp_is_borderless_corner_folio(
+    const uint8_t *scan_ink,
+    const kp_folio_spec_t *sp,
+    int fx0, int fy0, int fx1, int fy1,
+    int64_t tot_area,
+    int64_t page_total_ink,
+    int n_cc,
+    int min_cc_h
+) {
+    if (sp->dark_bg || page_total_ink < 20LL * kp_max_i(1, (int)tot_area)) return 0;
+    int fw = fx1 - fx0, fh = fy1 - fy0;
+    int ch = kp_max_i(1, sp->zy1 - sp->cy0);
+    if (fy0 < kp_round_half_even_d(0.90 * (double)sp->H) || fy0 < sp->cy0 + kp_round_half_even_d(0.88 * (double)ch)) {
+        return 0;
+    }
+    int in_left = (fx1 <= kp_round_half_even_d(0.105 * (double)sp->W));
+    int in_right = (fx0 >= kp_round_half_even_d(0.895 * (double)sp->W));
+    if (!in_left && !in_right) return 0;
+    if (fh < kp_max_i(8, kp_round_half_even_d(0.008 * (double)sp->H))
+        || fh > kp_round_half_even_d(0.022 * (double)sp->H)
+        || (double)fw > 3.8 * (double)fh) {
+        return 0;
+    }
+    if (n_cc > 0) {
+        if (min_cc_h < kp_round_half_even_d(0.55 * (double)fh)) return 0;
+        if (n_cc == 1 && fw >= kp_round_half_even_d(0.85 * (double)fh)) return 0;
+    }
+    int is_narrow_one = (n_cc == 1 && (double)fh >= 2.2 * (double)fw);
+    double dens = kp_rect_mean_u8(scan_ink, sp->W, fx0, fy0, fx1, fy1);
+    if (is_narrow_one) {
+        if (dens < 0.18 || dens > 1.00) return 0;
+    } else if (dens < 0.18 || dens > 0.65) {
+        return 0;
+    }
+    int vx0 = kp_max_i(0, fx0 - 4 * fh);
+    int vx1 = kp_min_i(sp->W, fx1 + 4 * fh);
+    int req_v = kp_max_i(32, kp_round_half_even_d(0.03 * (double)sp->H));
+    if (fy0 < req_v || kp_rect_any_u8(scan_ink, sp->W, vx0, fy0 - req_v, vx1, fy0)) return 0;
+    int hy0 = kp_max_i(0, fy0 - fh);
+    int hy1 = kp_min_i(sp->H, fy1 + fh);
+    int req_h = kp_max_i(48, kp_round_half_even_d(0.08 * (double)sp->W));
+    if (in_right) {
+        if (fx0 < req_h || kp_rect_any_u8(scan_ink, sp->W, fx0 - req_h, hy0, fx0, hy1)) return 0;
+    } else {
+        if (fx1 + req_h > sp->W || kp_rect_any_u8(scan_ink, sp->W, fx1, hy0, fx1 + req_h, hy1)) return 0;
+    }
+    return 1;
+}
+
+/* Stable bottom-up mergesort on 5-int bboxes sorted by gx0 ascending (matches np.argsort(..., kind="mergesort")). */
+static int kp_mergesort_boxes5_by_x0(int *boxes5, int n) {
+    if (n <= 1) return 0;
+    int *tmp = (int *)malloc((size_t)n * 5u * sizeof(int));
+    if (!tmp) return -1;
+    for (int width = 1; width < n; width *= 2) {
+        for (int left = 0; left < n; left += 2 * width) {
+            int mid = kp_min_i(left + width, n);
+            int right = kp_min_i(left + 2 * width, n);
+            int i = left, j = mid, k = left;
+            while (i < mid && j < right) {
+                if (boxes5[i * 5] <= boxes5[j * 5]) {
+                    memcpy(tmp + (size_t)k * 5u, boxes5 + (size_t)i * 5u, 5u * sizeof(int));
+                    i++;
+                } else {
+                    memcpy(tmp + (size_t)k * 5u, boxes5 + (size_t)j * 5u, 5u * sizeof(int));
+                    j++;
+                }
+                k++;
+            }
+            while (i < mid) {
+                memcpy(tmp + (size_t)k * 5u, boxes5 + (size_t)i * 5u, 5u * sizeof(int));
+                i++; k++;
+            }
+            while (j < right) {
+                memcpy(tmp + (size_t)k * 5u, boxes5 + (size_t)j * 5u, 5u * sizeof(int));
+                j++; k++;
+            }
+        }
+        memcpy(boxes5, tmp, (size_t)n * 5u * sizeof(int));
+    }
+    free(tmp);
+    return 0;
+}
+
+static int kp_find_folios_bottom(
+    const uint8_t *scan_ink,
+    const kp_folio_spec_t *sp,
+    int64_t page_total_ink,
+    kp_ivec_t *erase_boxes4
+) {
+    int sh = sp->zy1 - sp->zy0;
+    int sw = sp->cx1 - sp->cx0;
+    if (sh <= 0 || sw <= 0) return 0;
+
+    uint8_t *strip = (uint8_t *)malloc((size_t)sh * (size_t)sw);
+    int32_t *labels = (int32_t *)malloc((size_t)sh * (size_t)sw * sizeof(int32_t));
+    const int k_max_bb = 65536;
+    int *bboxes = (int *)malloc((size_t)k_max_bb * 5u * sizeof(int));
+    if (!strip || !labels || !bboxes) {
+        free(strip); free(labels); free(bboxes);
+        return -1;
+    }
+    for (int y = 0; y < sh; y++) {
+        memcpy(strip + (size_t)y * (size_t)sw,
+               scan_ink + (size_t)(sp->zy0 + y) * (size_t)sp->W + (size_t)sp->cx0,
+               (size_t)sw);
+    }
+    int total_cc = cc_label_u8(strip, sw, sh, labels, bboxes, k_max_bb);
+    free(strip);
+    free(labels);
+    if (total_cc <= 0) {
+        free(bboxes);
+        return (total_cc < 0) ? -1 : 0;
+    }
+    int n_bb = (total_cc < k_max_bb) ? total_cc : k_max_bb;
+
+    int *cand = (int *)malloc((size_t)n_bb * 5u * sizeof(int));
+    if (!cand) {
+        free(bboxes);
+        return -1;
+    }
+    int n_cand = 0;
+    for (int i = 0; i < n_bb; i++) {
+        const int *b = bboxes + (size_t)i * 5u;
+        int bw = b[2] - b[0], bh = b[3] - b[1];
+        if (bh > sp->max_fh || bw > sp->max_fw || b[4] < 3) continue;
+        int mid_x2 = 2 * sp->cx0 + b[0] + b[2];
+        int in_z = 0;
+        for (int z = 0; z < 3; z++) {
+            if (mid_x2 >= 2 * sp->x_zones[z][0] && mid_x2 <= 2 * sp->x_zones[z][1]) {
+                in_z = 1;
+                break;
+            }
+        }
+        if (in_z) {
+            memcpy(cand + (size_t)n_cand * 5u, b, 5u * sizeof(int));
+            n_cand++;
+        }
+    }
+    free(bboxes);
+    if (n_cand == 0) {
+        free(cand);
+        return 0;
+    }
+    if (kp_mergesort_boxes5_by_x0(cand, n_cand) != 0) {
+        free(cand);
+        return -1;
+    }
+    int *roots = (int *)malloc((size_t)n_cand * sizeof(int));
+    int *root_to_cl = (int *)malloc((size_t)n_cand * sizeof(int));
+    if (!roots || !root_to_cl) {
+        free(cand); free(roots); free(root_to_cl);
+        return -1;
+    }
+    if (folio_cluster_bboxes(cand, n_cand, sp->max_fh, roots) != 0) {
+        free(cand); free(roots); free(root_to_cl);
+        return -1;
+    }
+    for (int i = 0; i < n_cand; i++) root_to_cl[i] = -1;
+    int n_cl = 0;
+    for (int i = 0; i < n_cand; i++) {
+        int r = roots[i];
+        if (r >= 0 && r < n_cand && root_to_cl[r] < 0) root_to_cl[r] = n_cl++;
+    }
+
+    int *c_x0 = (int *)malloc((size_t)n_cl * sizeof(int));
+    int *c_y0 = (int *)malloc((size_t)n_cl * sizeof(int));
+    int *c_x1 = (int *)malloc((size_t)n_cl * sizeof(int));
+    int *c_y1 = (int *)malloc((size_t)n_cl * sizeof(int));
+    int64_t *c_area = (int64_t *)calloc((size_t)n_cl, sizeof(int64_t));
+    int *c_ncc = (int *)calloc((size_t)n_cl, sizeof(int));
+    int *c_minh = (int *)malloc((size_t)n_cl * sizeof(int));
+    if (!c_x0 || !c_y0 || !c_x1 || !c_y1 || !c_area || !c_ncc || !c_minh) {
+        free(cand); free(roots); free(root_to_cl);
+        free(c_x0); free(c_y0); free(c_x1); free(c_y1); free(c_area); free(c_ncc); free(c_minh);
+        return -1;
+    }
+    for (int k = 0; k < n_cl; k++) {
+        c_x0[k] = 1 << 30;
+        c_y0[k] = 1 << 30;
+        c_x1[k] = 0;
+        c_y1[k] = 0;
+        c_minh[k] = 1 << 30;
+    }
+    for (int i = 0; i < n_cand; i++) {
+        int cl = root_to_cl[roots[i]];
+        const int *b = cand + (size_t)i * 5u;
+        if (b[0] < c_x0[cl]) c_x0[cl] = b[0];
+        if (b[1] < c_y0[cl]) c_y0[cl] = b[1];
+        if (b[2] > c_x1[cl]) c_x1[cl] = b[2];
+        if (b[3] > c_y1[cl]) c_y1[cl] = b[3];
+        c_area[cl] += (int64_t)b[4];
+        c_ncc[cl]++;
+        int bh = b[3] - b[1];
+        if (bh < c_minh[cl]) c_minh[cl] = bh;
+    }
+    free(cand);
+    free(roots);
+    free(root_to_cl);
+
+    for (int k = 0; k < n_cl; k++) {
+        int fw = c_x1[k] - c_x0[k];
+        int fh = c_y1[k] - c_y0[k];
+        if (fh < sp->min_fh || fh > sp->max_fh) continue;
+        if (!(fw >= 4 || (fw >= 2 && (double)fh >= 2.2 * (double)fw))) continue;
+        if (fw > sp->max_fw || (double)fw > 4.2 * (double)fh) continue;
+
+        int fx0 = sp->cx0 + c_x0[k];
+        int fy0 = sp->zy0 + c_y0[k];
+        int fx1 = sp->cx0 + c_x1[k];
+        int fy1 = sp->zy0 + c_y1[k];
+        int64_t tot_area = c_area[k];
+
+        if ((double)fw > 3.2 * (double)fh) {
+            int wing = kp_max_i(4, kp_min_i(fw / 4, fh));
+            int l_rows = 0, r_rows = 0;
+            for (int y = fy0; y < fy1; y++) {
+                if (kp_rect_any_u8(scan_ink, sp->W, fx0, y, fx0 + wing, y + 1)) l_rows++;
+                if (kp_rect_any_u8(scan_ink, sp->W, fx1 - wing, y, fx1, y + 1)) r_rows++;
+            }
+            int lim_r = kp_max_i(4, fh / 3);
+            if (!(l_rows > 0 && r_rows > 0 && l_rows <= lim_r && r_rows <= lim_r)) continue;
+        }
+        if (tot_area < (int64_t)sp->dust_px && fw <= 4 && (double)fh < 2.2 * (double)fw) continue;
+        if (fx0 < sp->edge_g || fx1 > sp->W - sp->edge_g) continue;
+
+        int vy0 = kp_max_i(0, fy0 - kp_min_i(sp->vy_pad, kp_max_i(0, sp->moat_h - 1)));
+        int vy1 = kp_min_i(sp->H, fy1 + sp->vy_pad);
+        int side_pad = kp_max_i(12, kp_round_half_even_d(kp_max_d(0.025 * (double)sp->cw, 1.5 * (double)fh)));
+        int inner_pad = kp_min_i(side_pad, kp_max_i(5, kp_round_half_even_d(0.4 * (double)fh)));
+        int lx0 = kp_max_i(0, fx0 - side_pad);
+        int rx1 = kp_min_i(sp->W, fx1 + side_pad);
+
+        if (fx0 > lx0) {
+            if (kp_rect_any_u8(scan_ink, sp->W, kp_max_i(0, fx0 - inner_pad), vy0, fx0, vy1)
+                || kp_rect_sum_u8(scan_ink, sp->W, lx0, vy0, fx0, vy1) > sp->side_dust) {
+                continue;
+            }
+        }
+        if (rx1 > fx1) {
+            if (kp_rect_any_u8(scan_ink, sp->W, fx1, vy0, kp_min_i(sp->W, fx1 + inner_pad), vy1)
+                || kp_rect_sum_u8(scan_ink, sp->W, fx1, vy0, rx1, vy1) > sp->side_dust) {
+                continue;
+            }
+        }
+        if (fy1 < sp->H && kp_rect_sum_u8(scan_ink, sp->W, lx0, fy1, rx1, sp->H) >= sp->dust_px) continue;
+        if (fy0 < sp->moat_h || kp_rect_any_u8(scan_ink, sp->W, lx0, fy0 - sp->moat_h, rx1, fy0)) continue;
+
+        double dens = kp_rect_mean_u8(scan_ink, sp->W, fx0, fy0, fx1, fy1);
+        double max_dens = (c_ncc[k] == 1 && (double)fh >= 2.2 * (double)fw) ? 1.00 : 0.88;
+        if (dens < 0.08 || dens > max_dens) continue;
+
+        if (kp_has_bottom_panel_edge(scan_ink, sp, fx0, fy0, fx1, fy1, side_pad, inner_pad)
+            || kp_is_borderless_corner_folio(scan_ink, sp, fx0, fy0, fx1, fy1, tot_area, page_total_ink, c_ncc[k], c_minh[k])) {
+            int ep = sp->erase_pad;
+            kp_ivec_push(erase_boxes4, kp_max_i(0, fx0 - ep));
+            kp_ivec_push(erase_boxes4, kp_max_i(0, fy0 - ep));
+            kp_ivec_push(erase_boxes4, kp_min_i(sp->W, fx1 + ep));
+            kp_ivec_push(erase_boxes4, kp_min_i(sp->H, fy1 + ep));
+        }
+    }
+
+    free(c_x0); free(c_y0); free(c_x1); free(c_y1); free(c_area); free(c_ncc); free(c_minh);
+    return 0;
+}
+
+typedef struct { int x0, y0, x1, y1, area; } kp_digit_t;
+
+static int kp_find_folios_vertical_side(
+    const uint8_t *scan_ink,
+    const kp_folio_spec_t *sp,
+    kp_ivec_t *erase_boxes4
+) {
+    if (sp->dark_bg) return 0;
+    int ch = kp_max_i(1, sp->zy1 - sp->cy0);
+    int sy0 = kp_max_i(sp->cy0, sp->zy1 - kp_max_i(48, kp_round_half_even_d(0.22 * (double)ch)));
+    int sy1 = sp->zy1;
+    if (sy1 - sy0 < 32) return 0;
+    int side_w = kp_max_i(24, kp_round_half_even_d(0.055 * (double)sp->cw));
+    int max_dw = kp_max_i(10, kp_round_half_even_d(0.024 * (double)sp->cw));
+    int max_dh = kp_max_i(12, kp_round_half_even_d(0.025 * (double)ch));
+    int max_cl_h = kp_max_i(24, kp_round_half_even_d(0.060 * (double)ch));
+    int min_v_run = kp_max_i(36, kp_round_half_even_d(0.12 * (double)ch));
+    int b_search = kp_max_i(16, kp_round_half_even_d(0.055 * (double)sp->cw));
+    int moat_x = kp_max_i(3, kp_round_half_even_d(0.003 * (double)sp->cw));
+    int min_dot_dh = kp_max_i(9, kp_round_half_even_d(0.0085 * (double)ch));
+
+    int sh = sy1 - sy0;
+    uint8_t *col_buf = (uint8_t *)malloc((size_t)sp->H);
+    int *segs = (int *)malloc((size_t)(sp->H + 4) * sizeof(int));
+    if (!col_buf || !segs) {
+        free(col_buf); free(segs);
+        return -1;
+    }
+
+    for (int is_right = 0; is_right <= 1; is_right++) {
+        int zx0 = is_right ? kp_max_i(sp->cx0, sp->cx1 - side_w) : sp->cx0;
+        int zx1 = is_right ? sp->cx1 : kp_min_i(sp->cx1, sp->cx0 + side_w);
+        int sw = zx1 - zx0;
+        if (sw < 8) continue;
+
+        uint8_t *strip = (uint8_t *)malloc((size_t)sh * (size_t)sw);
+        int32_t *labels = (int32_t *)malloc((size_t)sh * (size_t)sw * sizeof(int32_t));
+        const int k_max_bb = 4096;
+        int *bboxes = (int *)malloc((size_t)k_max_bb * 5u * sizeof(int));
+        if (!strip || !labels || !bboxes) {
+            free(strip); free(labels); free(bboxes); free(col_buf); free(segs);
+            return -1;
+        }
+        for (int y = 0; y < sh; y++) {
+            memcpy(strip + (size_t)y * (size_t)sw,
+                   scan_ink + (size_t)(sy0 + y) * (size_t)sp->W + (size_t)zx0,
+                   (size_t)sw);
+        }
+        int total_cc = cc_label_u8(strip, sw, sh, labels, bboxes, k_max_bb);
+        free(strip);
+        free(labels);
+        if (total_cc <= 0) {
+            free(bboxes);
+            continue;
+        }
+        int n_bb = (total_cc < k_max_bb) ? total_cc : k_max_bb;
+        kp_digit_t *digits = (kp_digit_t *)malloc((size_t)n_bb * sizeof(kp_digit_t));
+        if (!digits) {
+            free(bboxes); free(col_buf); free(segs);
+            return -1;
+        }
+        int n_dig = 0;
+        for (int k = 0; k < n_bb; k++) {
+            int gx0 = zx0 + bboxes[k * 5 + 0];
+            int gy0 = sy0 + bboxes[k * 5 + 1];
+            int gx1 = zx0 + bboxes[k * 5 + 2];
+            int gy1 = sy0 + bboxes[k * 5 + 3];
+            int area = bboxes[k * 5 + 4];
+            int dw = gx1 - gx0, dh = gy1 - gy0;
+            if (dw >= 2 && dw <= max_dw && dh >= 6 && dh <= max_dh && area >= 12) {
+                double fill = (double)area / (double)(dw * dh);
+                int is_one = ((double)dh >= 2.2 * (double)dw) && (fill >= 0.20 && fill <= 1.00);
+                int is_std = (dw >= 4) && (fill >= 0.20 && fill <= 0.78);
+                if (is_one || is_std) {
+                    digits[n_dig].x0 = gx0; digits[n_dig].y0 = gy0;
+                    digits[n_dig].x1 = gx1; digits[n_dig].y1 = gy1;
+                    digits[n_dig].area = area;
+                    n_dig++;
+                }
+            }
+        }
+        free(bboxes);
+        if (n_dig == 0) {
+            free(digits);
+            continue;
+        }
+        /* Stable insertion sort by y0 ascending */
+        for (int i = 1; i < n_dig; i++) {
+            kp_digit_t key = digits[i];
+            int j = i - 1;
+            while (j >= 0 && digits[j].y0 > key.y0) {
+                digits[j + 1] = digits[j];
+                j--;
+            }
+            digits[j + 1] = key;
+        }
+
+        /* Group vertically stacked digits */
+        int *grp_head = (int *)malloc((size_t)n_dig * sizeof(int));
+        int *grp_tail = (int *)malloc((size_t)n_dig * sizeof(int));
+        int *grp_len = (int *)malloc((size_t)n_dig * sizeof(int));
+        int *dig_next = (int *)malloc((size_t)n_dig * sizeof(int));
+        if (!grp_head || !grp_tail || !grp_len || !dig_next) {
+            free(digits); free(grp_head); free(grp_tail); free(grp_len); free(dig_next);
+            free(col_buf); free(segs);
+            return -1;
+        }
+        int n_grp = 0;
+        for (int i = 0; i < n_dig; i++) {
+            dig_next[i] = -1;
+            int placed = 0;
+            for (int g = 0; g < n_grp; g++) {
+                const kp_digit_t *last = &digits[grp_tail[g]];
+                int ov_x = kp_min_i(last->x1, digits[i].x1) - kp_max_i(last->x0, digits[i].x0);
+                int v_gap = digits[i].y0 - last->y1;
+                int min_w = kp_min_i(last->x1 - last->x0, digits[i].x1 - digits[i].x0);
+                int max_vg = kp_max_i(10, kp_round_half_even_d(1.1 * (double)(last->y1 - last->y0)));
+                if ((double)ov_x >= 0.45 * (double)min_w && v_gap >= -2 && v_gap <= max_vg) {
+                    dig_next[grp_tail[g]] = i;
+                    grp_tail[g] = i;
+                    grp_len[g]++;
+                    placed = 1;
+                    break;
+                }
+            }
+            if (!placed) {
+                grp_head[n_grp] = i;
+                grp_tail[n_grp] = i;
+                grp_len[n_grp] = 1;
+                n_grp++;
+            }
+        }
+
+        for (int g = 0; g < n_grp; g++) {
+            if (grp_len[g] < 1 || grp_len[g] > 3) continue;
+            int min_d = 1 << 30, max_d = 0, all_dots = 1;
+            int fx0 = 1 << 30, fy0 = 1 << 30, fx1 = 0, fy1 = 0;
+            for (int cur = grp_head[g]; cur >= 0; cur = dig_next[cur]) {
+                int dw = digits[cur].x1 - digits[cur].x0;
+                int dh = digits[cur].y1 - digits[cur].y0;
+                if (dh < min_d) min_d = dh;
+                if (dh > max_d) max_d = dh;
+                if (!(dh <= kp_round_half_even_d(1.15 * (double)dw) && dh < min_dot_dh)) all_dots = 0;
+                if (digits[cur].x0 < fx0) fx0 = digits[cur].x0;
+                if (digits[cur].y0 < fy0) fy0 = digits[cur].y0;
+                if (digits[cur].x1 > fx1) fx1 = digits[cur].x1;
+                if (digits[cur].y1 > fy1) fy1 = digits[cur].y1;
+            }
+            if ((double)max_d > 1.55 * (double)min_d || all_dots) continue;
+            int fw = fx1 - fx0, fh = fy1 - fy0;
+            if (fw > max_dw || fh < kp_max_i(10, sp->min_fh) || fh > max_cl_h) continue;
+            if (fx0 < 1 || fx1 > sp->W - 1) continue;
+
+            int v_pad = kp_max_i(14, kp_round_half_even_d(1.5 * (double)fw));
+            int vy0 = kp_max_i(0, fy0 - v_pad);
+            int vy1 = kp_min_i(sp->H, fy1 + v_pad);
+            int bx0, bx1, step_x, start_x, end_x;
+            if (is_right) {
+                if (fx1 < sp->W && kp_rect_sum_u8(scan_ink, sp->W, fx1, vy0, sp->W, vy1) >= sp->dust_px) continue;
+                if (fx0 < moat_x || kp_rect_any_u8(scan_ink, sp->W, fx0 - moat_x, vy0, fx0, vy1)) continue;
+                if (kp_rect_any_u8(scan_ink, sp->W, fx0, vy0, fx1, fy0) || kp_rect_any_u8(scan_ink, sp->W, fx0, fy1, fx1, vy1)) continue;
+                bx0 = kp_max_i(sp->cx0, fx0 - b_search);
+                bx1 = kp_max_i(sp->cx0, fx0 - moat_x + 1);
+                start_x = bx1 - 1; end_x = bx0 - 1; step_x = -1;
+            } else {
+                if (fx0 > 0 && kp_rect_sum_u8(scan_ink, sp->W, 0, vy0, fx0, vy1) >= sp->dust_px) continue;
+                if (fx1 + moat_x > sp->W || kp_rect_any_u8(scan_ink, sp->W, fx1, vy0, fx1 + moat_x, vy1)) continue;
+                if (kp_rect_any_u8(scan_ink, sp->W, fx0, vy0, fx1, fy0) || kp_rect_any_u8(scan_ink, sp->W, fx0, fy1, fx1, vy1)) continue;
+                bx0 = kp_min_i(sp->cx1, fx1 + moat_x);
+                bx1 = kp_min_i(sp->cx1, fx1 + b_search);
+                start_x = bx0; end_x = bx1; step_x = 1;
+            }
+            int by0 = kp_max_i(sp->cy0, fy0 - kp_round_half_even_d(0.35 * (double)ch));
+            int by1 = kp_min_i(sp->zy1, fy1 + kp_round_half_even_d(0.15 * (double)ch));
+            int bh = by1 - by0;
+            if (bh < min_v_run) continue;
+
+            int found_border = 0;
+            for (int col_x = start_x; col_x != end_x && !found_border; col_x += step_x) {
+                int csum = 0;
+                for (int y = 0; y < bh; y++) {
+                    uint8_t v = scan_ink[(size_t)(by0 + y) * (size_t)sp->W + (size_t)col_x] ? 1u : 0u;
+                    col_buf[y] = v;
+                    csum += v;
+                }
+                if (csum < min_v_run) continue;
+                int max_s = bh / 2 + 2;
+                int ns = kp_cluster_indices_u8(col_buf, bh, sp->max_gap, segs, max_s);
+                if (ns > max_s) ns = max_s;
+                for (int si = 0; si < ns; si++) {
+                    int ay0 = by0 + segs[si * 2], ay1 = by0 + segs[si * 2 + 1];
+                    if (ay1 - ay0 < min_v_run) continue;
+                    if (ay0 <= fy1 && ay1 >= fy0) {
+                        int gx_lo = is_right ? (col_x + 2) : fx1;
+                        int gx_hi = is_right ? fx0 : (col_x - 1);
+                        if (gx_hi > gx_lo && !kp_rect_any_u8(scan_ink, sp->W, gx_lo, kp_max_i(ay0, fy0 - 4), gx_hi, kp_min_i(ay1, fy1 + 4))) {
+                            found_border = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (found_border) {
+                int ep = sp->erase_pad;
+                kp_ivec_push(erase_boxes4, kp_max_i(0, fx0 - ep));
+                kp_ivec_push(erase_boxes4, kp_max_i(0, fy0 - ep));
+                kp_ivec_push(erase_boxes4, kp_min_i(sp->W, fx1 + ep));
+                kp_ivec_push(erase_boxes4, kp_min_i(sp->H, fy1 + ep));
+            }
+        }
+        free(digits); free(grp_head); free(grp_tail); free(grp_len); free(dig_next);
+    }
+
+    free(col_buf); free(segs);
+    return 0;
+}
+
+KP_API int prune_page_numbers_u8(const uint8_t *src, uint8_t *dst, int w, int h) {
+    if (!src || !dst || !valid_dims(w, h)) return -1;
+    if (w < 200 || h < 280 || (double)h > (double)w * 2.5) return 0;
+
+    int32_t hist[256];
+    int64_t btot = kp_border_ring_hist(src, w, h, 0, 4, hist);
+    double b_med = kp_hist_percentile_d(hist, 256, btot, 50.0);
+    int dark_bg = (b_med < 40.0);
+    int bg_fill = 255;
+    int ink_thr = 200;
+    if (dark_bg) {
+        bg_fill = kp_clamp_i(kp_round_half_even_d(b_med), 0, 20);
+        ink_thr = kp_max_i(55, kp_round_half_even_d(b_med) + 45);
+    } else if (b_med >= 110.0) {
+        bg_fill = kp_clamp_i(kp_round_half_even_d(b_med), 110, 255);
+        ink_thr = kp_min_i(200, kp_max_i(55, kp_round_half_even_d(b_med) - 24));
+    } else {
+        return 0;
+    }
+
+    size_t n_px = (size_t)w * (size_t)h;
+    uint8_t *ink_u8 = (uint8_t *)malloc(n_px);
+    int *row_sums = (int *)malloc((size_t)h * sizeof(int));
+    int *col_sums = (int *)malloc((size_t)w * sizeof(int));
+    if (!ink_u8 || !row_sums || !col_sums) {
+        free(ink_u8); free(row_sums); free(col_sums);
+        return -1;
+    }
+    if (dark_bg) {
+        for (size_t i = 0; i < n_px; i++) ink_u8[i] = (src[i] > (uint8_t)ink_thr) ? 1u : 0u;
+    } else {
+        for (size_t i = 0; i < n_px; i++) ink_u8[i] = (src[i] < (uint8_t)ink_thr) ? 1u : 0u;
+    }
+
+    strip_scanner_edge_lines_u8(ink_u8, w, h, 0);
+    int tbox[4] = {0, 0, 0, 0};
+    int has_ink = box_project_u8(ink_u8, NULL, w, h, 0, 0, w, h, row_sums, col_sums, NULL, NULL, tbox);
+    if (has_ink <= 0) {
+        free(ink_u8); free(row_sums); free(col_sums);
+        return (has_ink < 0) ? -1 : 0;
+    }
+    int cx0 = tbox[0], cy0 = tbox[1], cx1 = tbox[2], cy1 = tbox[3];
+    int cw = cx1 - cx0, ch = cy1 - cy0;
+    int64_t page_total_ink = 0;
+    for (int y = cy0; y < cy1; y++) page_total_ink += (int64_t)row_sums[y];
+    free(row_sums);
+    free(col_sums);
+
+    if (cw < 140 || ch < 200 || ((double)page_total_ink / (double)((int64_t)cw * (int64_t)ch)) < 0.008) {
+        free(ink_u8);
+        return 0;
+    }
+
+    double dpi_scale = kp_max_d(0.45, (double)kp_max_i(w, h) / 1450.0);
+    int ref_h = kp_max_i(ch, kp_round_half_even_d(0.85 * (double)h));
+    int ref_w = kp_max_i(cw, kp_round_half_even_d(0.85 * (double)w));
+    int zone_h = kp_max_i(32, kp_round_half_even_d(0.13 * (double)ch));
+
+    kp_folio_spec_t sp;
+    sp.W = w; sp.H = h;
+    sp.cx0 = cx0; sp.cy0 = cy0; sp.cx1 = cx1; sp.cw = cw;
+    sp.zy0 = kp_max_i(cy0, cy1 - zone_h); sp.zy1 = cy1;
+    sp.x_zones[0][0] = cx0; sp.x_zones[0][1] = kp_min_i(cx1, cx0 + kp_round_half_even_d(0.26 * (double)cw));
+    sp.x_zones[1][0] = kp_max_i(cx0, cx1 - kp_round_half_even_d(0.26 * (double)cw)); sp.x_zones[1][1] = cx1;
+    sp.x_zones[2][0] = cx0 + kp_round_half_even_d(0.39 * (double)cw);
+    sp.x_zones[2][1] = cx0 + kp_round_half_even_d(0.61 * (double)cw);
+    sp.moat_h = kp_max_i(2, kp_round_half_even_d(0.0020 * (double)ch));
+    sp.min_fh = kp_max_i(5, kp_round_half_even_d(0.0075 * (double)ref_h));
+    sp.max_fh = kp_max_i(12, kp_round_half_even_d(0.028 * (double)ref_h));
+    sp.max_fw = kp_max_i(24, kp_round_half_even_d(0.105 * (double)ref_w));
+    sp.min_border_run = kp_max_i(24, kp_round_half_even_d(0.12 * (double)cw));
+    sp.border_search = kp_max_i(18, kp_round_half_even_d(0.095 * (double)ch));
+    sp.dust_px = kp_clamp_i(kp_round_half_even_d(0.000012 * (double)ref_w * (double)ref_h), 8, 64);
+    sp.side_dust = kp_max_i(3, kp_round_half_even_d(3.0 * dpi_scale * dpi_scale));
+    sp.max_gap = kp_max_i(3, kp_round_half_even_d(3.0 * dpi_scale));
+    sp.b_skip_max = kp_max_i(2, kp_round_half_even_d(3.0 * dpi_scale));
+    sp.dark_b_skip_max = kp_max_i(2, kp_round_half_even_d(2.0 * dpi_scale));
+    sp.below_pad = kp_max_i(2, kp_round_half_even_d(4.0 * dpi_scale));
+    sp.vy_pad = kp_max_i(2, kp_round_half_even_d(3.0 * dpi_scale));
+    sp.erase_pad = kp_max_i(2, kp_round_half_even_d(2.0 * dpi_scale));
+    sp.edge_g = kp_max_i(3, kp_round_half_even_d(0.0025 * (double)kp_min_i(w, h)));
+    sp.dark_bg = dark_bg;
+
+    kp_ivec_t erase_boxes4 = {0};
+    int rc = 0;
+    if (sp.zy1 - sp.zy0 > sp.moat_h + sp.min_fh) {
+        rc = kp_find_folios_bottom(ink_u8, &sp, page_total_ink, &erase_boxes4);
+    }
+    if (rc == 0) {
+        rc = kp_find_folios_vertical_side(ink_u8, &sp, &erase_boxes4);
+    }
+    free(ink_u8);
+    if (rc != 0) {
+        kp_ivec_free(&erase_boxes4);
+        return -1;
+    }
+    int n_boxes = erase_boxes4.len / 4;
+    if (n_boxes == 0) {
+        kp_ivec_free(&erase_boxes4);
+        return 0;
+    }
+    if (dst != src) memcpy(dst, src, n_px);
+    for (int i = 0; i < n_boxes; i++) {
+        int ex0 = erase_boxes4.data[i * 4 + 0];
+        int ey0 = erase_boxes4.data[i * 4 + 1];
+        int ex1 = erase_boxes4.data[i * 4 + 2];
+        int ey1 = erase_boxes4.data[i * 4 + 3];
+        for (int y = ey0; y < ey1; y++) {
+            memset(dst + (size_t)y * (size_t)w + (size_t)ex0, bg_fill, (size_t)(ex1 - ex0));
+        }
+    }
+    kp_ivec_free(&erase_boxes4);
+    return 1;
+}

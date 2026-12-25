@@ -44,22 +44,56 @@ export function isValidArchiveImage(name) {
   return IMAGE_RE.test(norm);
 }
 
-async function inflateRaw(compressed) {
+const MAX_ARCHIVE_IMAGE_BYTES = 64 * 1024 * 1024;
+
+function xmlUnescape(s) {
+  if (!s) return "";
+  return s
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+    })
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&");
+}
+
+async function inflateRaw(compressed, maxBytes = MAX_ARCHIVE_IMAGE_BYTES) {
   if (typeof DecompressionStream === "undefined") {
     throw new Error("Browser lacks DecompressionStream('deflate-raw') needed for compressed ZIP/CBZ archives.");
   }
   const ds = new DecompressionStream("deflate-raw");
   const writer = ds.writable.getWriter();
-  writer.write(compressed);
-  writer.close();
+  const writePromise = (async () => {
+    try {
+      await writer.write(compressed);
+      await writer.close();
+    } catch {
+      // Errors surface on the readable stream or abort; suppress unhandled rejection
+    }
+  })();
   const chunks = [];
   const reader = ds.readable.getReader();
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`ZIP entry decompressed size exceeds limit (${maxBytes} bytes)`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await writePromise;
   }
   const out = new Uint8Array(total);
   let off = 0;
@@ -74,16 +108,26 @@ async function deflateRaw(data) {
   if (typeof CompressionStream === "undefined") return null;
   const cs = new CompressionStream("deflate-raw");
   const writer = cs.writable.getWriter();
-  writer.write(data);
-  writer.close();
+  const writePromise = (async () => {
+    try {
+      await writer.write(data);
+      await writer.close();
+    } catch {
+      // Suppress unhandled write rejection
+    }
+  })();
   const chunks = [];
   const reader = cs.readable.getReader();
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    await writePromise;
   }
   const out = new Uint8Array(total);
   let off = 0;
@@ -94,19 +138,38 @@ async function deflateRaw(data) {
   return out;
 }
 
+function decodeXmlBytes(u8) {
+  if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xfe) {
+    return new TextDecoder("utf-16le").decode(u8.subarray(2));
+  }
+  if (u8.length >= 2 && u8[0] === 0xfe && u8[1] === 0xff) {
+    return new TextDecoder("utf-16be").decode(u8.subarray(2));
+  }
+  const body = (u8.length >= 3 && u8[0] === 0xef && u8[1] === 0xbb && u8[2] === 0xbf) ? u8.subarray(3) : u8;
+  return new TextDecoder("utf-8").decode(body);
+}
+
+function stripXmlComments(xml) {
+  return xml.replace(/<!--[\s\S]*?-->/g, "");
+}
+
 /**
- * Parse a ZIP/CBZ/EPUB ArrayBuffer into a Map<string, { name, method, compSize, uncompSize, readBytes() }>.
+ * Parse a ZIP/CBZ/EPUB ArrayBuffer into a Map<string, { name, method, compSize, uncompSize, readBytes() }>
+ * with an attached `_all` array preserving duplicate archive member names.
  */
 export function openZip(buffer) {
   const u8 = new Uint8Array(buffer);
   const dv = new DataView(buffer);
-  // Locate End of Central Directory (0x06054b50) scanning backwards up to 65KB
+  // Locate End of Central Directory (0x06054b50) scanning backwards up to 65KB, verifying exact comment length
   let eocd = -1;
   const minOff = Math.max(0, u8.length - 65558);
   for (let i = u8.length - 22; i >= minOff; i--) {
     if (dv.getUint32(i, true) === 0x06054b50) {
-      eocd = i;
-      break;
+      const commentLen = dv.getUint16(i + 20, true);
+      if (i + 22 + commentLen === u8.length) {
+        eocd = i;
+        break;
+      }
     }
   }
   if (eocd < 0) throw new Error("Invalid ZIP/CBZ/EPUB archive (missing central directory).");
@@ -115,6 +178,7 @@ export function openZip(buffer) {
   const cdOffset = dv.getUint32(eocd + 16, true);
   const td = new TextDecoder("utf-8");
   const entries = new Map();
+  const allEntries = [];
 
   let pos = cdOffset;
   for (let i = 0; i < cdCount && pos + 46 <= u8.length; i++) {
@@ -129,36 +193,55 @@ export function openZip(buffer) {
     const name = td.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
 
-    entries.set(name, {
+    const entry = {
       name,
       method,
       compSize,
       uncompSize,
       async readBytes() {
-        if (dv.getUint32(localOff, true) !== 0x04034b50) {
+        if (localOff + 30 > u8.length || dv.getUint32(localOff, true) !== 0x04034b50) {
           throw new Error(`Corrupt local header for ${name}`);
         }
         const lNameLen = dv.getUint16(localOff + 26, true);
         const lExtraLen = dv.getUint16(localOff + 28, true);
         const dataStart = localOff + 30 + lNameLen + lExtraLen;
+        if (dataStart < localOff || dataStart + compSize > u8.length) {
+          throw new Error(`Truncated ZIP entry payload for ${name}`);
+        }
+        if (uncompSize > MAX_ARCHIVE_IMAGE_BYTES) {
+          throw new Error(`ZIP entry ${name} exceeds maximum allowed size (${MAX_ARCHIVE_IMAGE_BYTES} bytes)`);
+        }
         const slice = u8.subarray(dataStart, dataStart + compSize);
         if (method === 0) return new Uint8Array(slice);
-        if (method === 8) return inflateRaw(slice);
+        if (method === 8) return inflateRaw(slice, MAX_ARCHIVE_IMAGE_BYTES);
         throw new Error(`Unsupported ZIP compression method ${method} for ${name}`);
       },
-    });
+    };
+    entries.set(name, entry);
+    allEntries.push(entry);
   }
+  entries._all = allEntries;
   return entries;
 }
 
 function resolveRelPath(baseFile, href) {
-  const cleanHref = decodeURIComponent(href.split("#")[0].split("?")[0]);
-  const baseParts = baseFile.replace(/\\/g, "/").split("/");
-  baseParts.pop();
-  for (const part of cleanHref.split("/")) {
+  let cleanHref = xmlUnescape(href).split("#")[0].split("?")[0].trim();
+  if (!cleanHref || cleanHref.includes("://") || cleanHref.startsWith("data:")) return "";
+  try {
+    cleanHref = decodeURIComponent(cleanHref);
+  } catch {
+    // Keep raw path when href contains malformed percent escapes
+  }
+  const normHref = cleanHref.replace(/\\/g, "/");
+  const baseParts = normHref.startsWith("/") ? [] : baseFile.replace(/\\/g, "/").split("/").slice(0, -1);
+  for (const part of normHref.split("/")) {
     if (!part || part === ".") continue;
-    if (part === "..") baseParts.pop();
-    else baseParts.push(part);
+    if (part === "..") {
+      if (!baseParts.length) return "";
+      baseParts.pop();
+    } else {
+      baseParts.push(part);
+    }
   }
   return baseParts.join("/");
 }
@@ -168,7 +251,19 @@ function resolveRelPath(baseFile, href) {
  */
 export async function extractArchivePages(buffer, filename = "") {
   const entries = openZip(buffer);
-  const isEpub = filename.toLowerCase().endsWith(".epub") || entries.has("META-INF/container.xml");
+  const normLookup = new Map();
+  for (const [rawName, entry] of entries) {
+    const norm = rawName.replace(/\\/g, "/").replace(/^\/+/, "");
+    normLookup.set(norm, entry);
+    normLookup.set(norm.toLowerCase(), entry);
+  }
+  const findEntry = (p) => {
+    if (!p) return null;
+    const norm = p.replace(/\\/g, "/").replace(/^\/+/, "");
+    return entries.get(p) || normLookup.get(norm) || normLookup.get(norm.toLowerCase()) || null;
+  };
+  const containerEntry = findEntry("META-INF/container.xml");
+  const isEpub = filename.toLowerCase().endsWith(".epub") || !!containerEntry;
   const meta = { title: "", author: "", publisher: "", language: "", rtlHint: null };
 
   // Parse ComicInfo.xml if present
@@ -176,10 +271,10 @@ export async function extractArchivePages(buffer, filename = "") {
     const clean = name.replace(/\\/g, "/");
     if (clean.toLowerCase().endsWith("comicinfo.xml") && !clean.includes("__MACOSX")) {
       try {
-        const xml = new TextDecoder("utf-8").decode(await entry.readBytes());
+        const xml = stripXmlComments(decodeXmlBytes(await entry.readBytes()));
         const tag = (t) => {
           const m = xml.match(new RegExp(`<${t}[^>]*>([^<]+)</${t}>`, "i"));
-          return m ? m[1].trim() : "";
+          return m ? xmlUnescape(m[1].trim()) : "";
         };
         meta.title = tag("Series") || tag("Title");
         meta.author = tag("Writer") || tag("Penciller");
@@ -196,16 +291,18 @@ export async function extractArchivePages(buffer, filename = "") {
   }
 
   // EPUB OPF spine-order extraction
-  if (isEpub && entries.has("META-INF/container.xml")) {
+  if (isEpub && containerEntry) {
     try {
-      const cXml = new TextDecoder("utf-8").decode(await entries.get("META-INF/container.xml").readBytes());
+      const cXml = stripXmlComments(decodeXmlBytes(await containerEntry.readBytes()));
       const opfMatch = cXml.match(/full-path\s*=\s*["']([^"']+)["']/i);
-      if (opfMatch && entries.has(opfMatch[1])) {
-        const opfPath = opfMatch[1];
-        const opfXml = new TextDecoder("utf-8").decode(await entries.get(opfPath).readBytes());
+      const opfPathRaw = opfMatch ? resolveRelPath("", opfMatch[1]) : "";
+      const opfEntry = opfPathRaw ? findEntry(opfPathRaw) : null;
+      if (opfMatch && opfEntry) {
+        const opfPath = opfEntry.name.replace(/\\/g, "/");
+        const opfXml = stripXmlComments(decodeXmlBytes(await opfEntry.readBytes()));
         const dcTag = (t) => {
           const m = opfXml.match(new RegExp(`<dc:${t}[^>]*>([^<]+)</dc:${t}>`, "i"));
-          return m ? m[1].trim() : "";
+          return m ? xmlUnescape(m[1].trim()) : "";
         };
         if (!meta.title) meta.title = dcTag("title");
         if (!meta.author) meta.author = dcTag("creator");
@@ -219,26 +316,33 @@ export async function extractArchivePages(buffer, filename = "") {
           const attrs = m[1];
           const id = (attrs.match(/\bid\s*=\s*["']([^"']+)["']/i) || [])[1];
           const href = (attrs.match(/\bhref\s*=\s*["']([^"']+)["']/i) || [])[1];
-          if (id && href) manifest.set(id, resolveRelPath(opfPath, href));
+          if (id && href) manifest.set(xmlUnescape(id), resolveRelPath(opfPath, href));
         }
         const orderedImages = [];
         const seen = new Set();
         for (const m of opfXml.matchAll(/<itemref\b[^>]*\bidref\s*=\s*["']([^"']+)["']/gi)) {
-          const docPath = manifest.get(m[1]);
-          if (!docPath || !entries.has(docPath)) continue;
+          const docPath = manifest.get(xmlUnescape(m[1]));
+          const docEntry = findEntry(docPath);
+          if (!docPath || !docEntry) continue;
           if (isValidArchiveImage(docPath)) {
-            if (!seen.has(docPath)) {
-              seen.add(docPath);
-              orderedImages.push(entries.get(docPath));
+            if (!seen.has(docEntry.name)) {
+              seen.add(docEntry.name);
+              orderedImages.push(docEntry);
             }
             continue;
           }
-          const xhtml = new TextDecoder("utf-8").decode(await entries.get(docPath).readBytes());
-          for (const im of xhtml.matchAll(/(?:src|xlink:href|href)\s*=\s*["']([^"']+\.(?:png|jpe?g|webp|gif))["']/gi)) {
-            const imgPath = resolveRelPath(docPath, im[1]);
-            if (entries.has(imgPath) && !seen.has(imgPath)) {
-              seen.add(imgPath);
-              orderedImages.push(entries.get(imgPath));
+          const xhtml = stripXmlComments(decodeXmlBytes(await docEntry.readBytes()));
+          for (const tm of xhtml.matchAll(/<(img|image)\b([^>]+)\/?>/gi)) {
+            const tag = tm[1].toLowerCase();
+            const attrs = tm[2];
+            const attrRe = tag === "img" ? /\bsrc\s*=\s*["']([^"']+)["']/gi : /\b(?:xlink:)?href\s*=\s*["']([^"']+)["']/gi;
+            for (const am of attrs.matchAll(attrRe)) {
+              const imgPath = resolveRelPath(docEntry.name, am[1]);
+              const imgEntry = findEntry(imgPath);
+              if (imgEntry && isValidArchiveImage(imgEntry.name) && !seen.has(imgEntry.name)) {
+                seen.add(imgEntry.name);
+                orderedImages.push(imgEntry);
+              }
             }
           }
         }
@@ -251,7 +355,8 @@ export async function extractArchivePages(buffer, filename = "") {
     }
   }
 
-  const imageEntries = Array.from(entries.values())
+  const allEntries = entries._all || Array.from(entries.values());
+  const imageEntries = allEntries
     .filter((e) => isValidArchiveImage(e.name))
     .sort((a, b) => naturalCompare(a.name, b.name));
 

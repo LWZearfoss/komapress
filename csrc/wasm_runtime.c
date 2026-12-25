@@ -1,13 +1,13 @@
 /*
  * Minimal freestanding C11 runtime + coalescing allocator for komapress WebAssembly.
- * Compiled alongside csrc/eink_fast.c via `clang --target=wasm32 -O3 -nostdlib`
- * to produce a zero-dependency ~20 KB standalone `eink_fast.wasm`.
+ * Compiled alongside csrc/kp_*.c via `clang --target=wasm32 -O3 -nostdlib`
+ * to produce a zero-dependency standalone SIMD128 `eink_fast.wasm`.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
-#include "eink_fast.h"
+#include "include/komapress.h"
 
 extern unsigned char __heap_base;
 
@@ -35,16 +35,68 @@ static void heap_init(void) {
 
 static int heap_ensure(size_t bytes) {
     heap_init();
-    if (bytes > g_end - g_brk) {
+    if (g_end < g_brk || bytes > (size_t)0xFFFFFFFFu - (size_t)g_brk) return 0;
+    if (bytes > (size_t)(g_end - g_brk)) {
         size_t missing = bytes - (size_t)(g_end - g_brk);
+        if (missing > SIZE_MAX - (WASM_PAGE_SIZE - 1u)) return 0;
         size_t pages = (missing + WASM_PAGE_SIZE - 1u) / WASM_PAGE_SIZE;
         if (pages < 16u) pages = 16u; /* grow at least 1 MiB per bump */
+        size_t cur_pages = __builtin_wasm_memory_size(0);
+        if (pages > 65536u - cur_pages) return 0;
         if (__builtin_wasm_memory_grow(0, pages) == (size_t)-1) {
             return 0;
         }
-        g_end = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)WASM_PAGE_SIZE;
+        size_t new_pages = __builtin_wasm_memory_size(0);
+        if (new_pages >= 65536u) return 0;
+        g_end = (uintptr_t)new_pages * (uintptr_t)WASM_PAGE_SIZE;
     }
     return 1;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *p = (uint8_t *)dst;
+    uint8_t v = (uint8_t)c;
+    for (size_t i = 0; i < n; i++) {
+        p[i] = v;
+    }
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+void *memmove(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1u] = s[i - 1u];
+    }
+    return dst;
+}
+
+static void block_split_if_excess(Block *b, size_t req) {
+    if ((size_t)b->size >= req + sizeof(Block) + 16u) {
+        Block *rem = (Block *)((uint8_t *)(b + 1) + req);
+        rem->size = (uint32_t)((size_t)b->size - req - sizeof(Block));
+        rem->is_free = 1u;
+        rem->next = b->next;
+        rem->prev = b;
+        if (b->next) {
+            b->next->prev = rem;
+        } else {
+            g_tail = rem;
+        }
+        b->next = rem;
+        b->size = (uint32_t)req;
+    }
 }
 
 __attribute__((export_name("wasm_alloc")))
@@ -56,23 +108,22 @@ void *malloc(size_t size) {
     /* First-fit search in free list */
     for (Block *b = g_head; b != NULL; b = b->next) {
         if (b->is_free && b->size >= req) {
-            if (b->size >= req + sizeof(Block) + 16u) {
-                Block *rem = (Block *)((uint8_t *)(b + 1) + req);
-                rem->size = (uint32_t)(b->size - req - sizeof(Block));
-                rem->is_free = 1u;
-                rem->next = b->next;
-                rem->prev = b;
-                if (b->next) {
-                    b->next->prev = rem;
-                } else {
-                    g_tail = rem;
-                }
-                b->next = rem;
-                b->size = (uint32_t)req;
-            }
+            block_split_if_excess(b, req);
             b->is_free = 0u;
             return (void *)(b + 1);
         }
+    }
+
+    /* Reuse free tail block in-place by extending it to `req` instead of leaking it behind a new block */
+    if (g_tail && g_tail->is_free &&
+        (uintptr_t)((uint8_t *)(g_tail + 1) + g_tail->size) == g_brk &&
+        req > (size_t)g_tail->size) {
+        size_t extra = req - (size_t)g_tail->size;
+        if (!heap_ensure(extra)) return NULL;
+        g_brk += extra;
+        g_tail->size = (uint32_t)req;
+        g_tail->is_free = 0u;
+        return (void *)(g_tail + 1);
     }
 
     size_t total = sizeof(Block) + req;
@@ -126,33 +177,69 @@ void free(void *ptr) {
     }
 }
 
-void *memset(void *dst, int c, size_t n) {
-    uint8_t *p = (uint8_t *)dst;
-    uint8_t v = (uint8_t)c;
-    for (size_t i = 0; i < n; i++) {
-        p[i] = v;
+__attribute__((export_name("wasm_realloc")))
+void *realloc(void *ptr, size_t size) {
+    if (!ptr) return malloc(size);
+    if (size == 0) {
+        free(ptr);
+        return NULL;
     }
-    return dst;
-}
+    if (size > MAX_ALLOC_BYTES) return NULL;
+    size_t req = ALIGN16(size);
+    Block *b = ((Block *)ptr) - 1;
 
-void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0; i < n; i++) {
-        d[i] = s[i];
+    /* Already large enough: shrink in-place if substantial slack exists */
+    if ((size_t)b->size >= req) {
+        block_split_if_excess(b, req);
+        /* Coalesce newly created remainder with a following free block if present */
+        if (b->next && b->next->is_free && b->next->next && b->next->next->is_free &&
+            (uint8_t *)(b->next + 1) + b->next->size == (uint8_t *)b->next->next) {
+            Block *rem = b->next;
+            Block *nxt = rem->next;
+            rem->size += (uint32_t)sizeof(Block) + nxt->size;
+            rem->next = nxt->next;
+            if (rem->next) {
+                rem->next->prev = rem;
+            } else {
+                g_tail = rem;
+            }
+        }
+        return ptr;
     }
-    return dst;
-}
 
-void *memmove(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1u] = s[i - 1u];
+    /* Absorb adjacent free next block in-place when combined capacity suffices */
+    if (b->next && b->next->is_free &&
+        (uint8_t *)(b + 1) + b->size == (uint8_t *)b->next) {
+        size_t combined = (size_t)b->size + sizeof(Block) + (size_t)b->next->size;
+        if (combined >= req) {
+            Block *nxt = b->next;
+            b->size = (uint32_t)combined;
+            b->next = nxt->next;
+            if (b->next) {
+                b->next->prev = b;
+            } else {
+                g_tail = b;
+            }
+            block_split_if_excess(b, req);
+            return ptr;
+        }
     }
-    return dst;
+
+    /* Extend live tail block directly into unallocated heap space */
+    if (b == g_tail && (uintptr_t)((uint8_t *)(b + 1) + b->size) == g_brk) {
+        size_t extra = req - (size_t)b->size;
+        if (!heap_ensure(extra)) return NULL;
+        g_brk += extra;
+        b->size = (uint32_t)req;
+        return ptr;
+    }
+
+    /* Allocate fresh block, copy old payload, and release old block */
+    void *new_ptr = malloc(req);
+    if (!new_ptr) return NULL;
+    memcpy(new_ptr, ptr, (size_t)b->size);
+    free(ptr);
+    return new_ptr;
 }
 
 void *calloc(size_t nmemb, size_t size) {
@@ -163,9 +250,19 @@ void *calloc(size_t nmemb, size_t size) {
     return p;
 }
 
-/* Explicit WebAssembly exports for all C11 kernels in eink_fast.c */
+/* Explicit WebAssembly runtime heap size helper (committed linear memory past __heap_base). */
 __attribute__((export_name("wasm_heap_bytes")))
 uint32_t wasm_heap_bytes(void) {
     heap_init();
     return (uint32_t)(g_end - (uintptr_t)&__heap_base);
+}
+
+/* Active allocated payload bytes (must return to 0 when all allocations are freed). */
+__attribute__((export_name("wasm_active_bytes")))
+uint32_t wasm_active_bytes(void) {
+    uint32_t active = 0u;
+    for (Block *b = g_head; b != NULL; b = b->next) {
+        if (!b->is_free) active += b->size;
+    }
+    return active;
 }

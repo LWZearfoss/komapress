@@ -38,8 +38,7 @@ from komapress import (
     render_canvas_to_page,
     trim_margins,
 )
-from komapress._native import cc_label_u8, flood_fill_exterior_u8
-from komapress._native_vision import folio_cluster_bboxes, resize_u8_into
+from komapress._capi import cc_label_u8, flood_fill_exterior_u8, folio_cluster_bboxes, resize_u8_into
 
 
 def _bench_median_ms(fn: Callable[[], object], *, warmup: int = 1, runs: int = 5) -> float:
