@@ -12,6 +12,9 @@
  *   5. Natural sorting (`kp_natural_compare`), PGM/PPM decoding, multi-worker chapter encoding determinism,
  *      atomic disk cache hit, and `.xtc` volume write + inspect round-trip!
  */
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include <math.h>
