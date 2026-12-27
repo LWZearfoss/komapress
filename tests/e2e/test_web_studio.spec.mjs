@@ -162,7 +162,34 @@ try {
   await page.click("#nextBtn");
   await page.waitForFunction(() => document.getElementById("pageCounter").textContent.startsWith("2 /"));
 
-  // 4. Open "Advanced Tuning" accordion and verify 2-bit .xtch keeps ditherSelect enabled & re-renders cleanly
+  // 4. Verify expanded device presets, exact hardware bezel insets, and custom insets section
+  const presetOptCount = await page.locator("#presetSelect option").count();
+  assert.ok(presetOptCount >= 27, `Expected >=27 device presets (incl. custom), got ${presetOptCount}`);
+  await page.selectOption("#presetSelect", "xteink-x4");
+  const x4Desc = await page.locator("#optBezelSafeDesc").textContent();
+  assert.ok(x4Desc.includes("T9 R3 B3 L3px"), `Unexpected Xteink X4 bezel inset readout: ${x4Desc}`);
+  await page.selectOption("#presetSelect", "metalio-eink4-plus");
+  const metDesc = await page.locator("#optBezelSafeDesc").textContent();
+  assert.ok(metDesc.includes("T2 R2 B12 L2px"), `Unexpected Metalio E-Ink4 Plus inset readout: ${metDesc}`);
+  await page.selectOption("#presetSelect", "eego-a4");
+  const a4Desc = await page.locator("#optBezelSafeDesc").textContent();
+  assert.ok(a4Desc.includes("T24 R8 B16 L8px") && a4Desc.includes("+40px"), `Unexpected EEGO A4 inset readout: ${a4Desc}`);
+
+  // Switch to Custom via "Edit size & insets", modify custom insets, and verify live readout & render
+  await page.click("#editSizeBtn");
+  await page.waitForFunction(() => !document.getElementById("customSizeRow").classList.contains("hidden"));
+  await page.fill("#insetTopInput", "14");
+  await page.fill("#insetRightInput", "6");
+  await page.fill("#insetBottomInput", "10");
+  await page.fill("#insetLeftInput", "6");
+  await page.fill("#cornerPadInput", "20");
+  await page.locator("#cornerPadInput").dispatchEvent("change");
+  const custDesc = await page.locator("#optBezelSafeDesc").textContent();
+  assert.ok(custDesc.includes("T14 R6 B10 L6px") && custDesc.includes("+20px"), `Custom inset readout mismatch: ${custDesc}`);
+  await page.waitForFunction(() => !document.getElementById("exportBtn").disabled, { timeout: 15000 });
+
+  // 5. Open "Advanced Tuning" accordion and verify 2-bit .xtch keeps ditherSelect enabled & re-renders cleanly
+  await page.selectOption("#presetSelect", "eego-a4");
   await page.click('summary:has-text("Advanced Tuning")');
   await page.selectOption("#formatSelect", "xtch");
   const ditherDisabled = await page.locator("#ditherSelect").isDisabled();
@@ -170,7 +197,7 @@ try {
   await page.selectOption("#ditherSelect", "ostromoukhov");
   await page.waitForFunction(() => !document.getElementById("exportBtn").disabled, { timeout: 15000 });
 
-  // 5. Export valid .XTCH binary and verify magic header
+  // 6. Export valid .XTCH binary and verify magic header
   const [download] = await Promise.all([
     page.waitForEvent("download", { timeout: 20000 }),
     page.click("#exportBtn"),

@@ -519,13 +519,53 @@ assert.equal(pResWhole.screens.length, 1);
   assert.ok(wasmJsSrc.includes("komapress.wasm?v="), "web/src/wasm.js missing cache-busted komapress.wasm URL!");
 
   // (e) Hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
-  const { getPreset } = await import(path.join(root, "web/src/presets.js"));
+  const { DEVICE_PRESETS, getPreset } = await import(path.join(root, "web/src/presets.js"));
   const { composeScreen, footerReservePx, rotateInsetsForLandscape } = await import(path.join(root, "web/src/packer.js"));
   const eego = getPreset("eego-a4");
-  assert.deepEqual(eego.bezelInsets, [26, 12, 18, 12]);
-  assert.equal(eego.footerCornerPad, 32);
-  assert.deepEqual(rotateInsetsForLandscape([26, 12, 18, 12], "cw"), [12, 18, 12, 26]);
-  assert.deepEqual(rotateInsetsForLandscape([26, 12, 18, 12], "ccw"), [12, 26, 12, 18]);
+  assert.deepEqual(eego.bezelInsets, [24, 8, 16, 8]);
+  assert.equal(eego.footerCornerPad, 40);
+  assert.deepEqual(getPreset("xteink-x4").bezelInsets, [9, 3, 3, 3]);
+  assert.deepEqual(getPreset("xteink-x4-pro").bezelInsets, [9, 7, 3, 7]);
+  assert.deepEqual(getPreset("xteink-x3").bezelInsets, [9, 3, 3, 3]);
+  assert.deepEqual(getPreset("metalio-eink4-plus").bezelInsets, [2, 2, 12, 2]);
+  assert.deepEqual(getPreset("lilygo-t5s3").bezelInsets, [9, 8, 3, 8]);
+  assert.deepEqual(getPreset("onepage").bezelInsets, [0, 0, 0, 0]);
+  assert.deepEqual(rotateInsetsForLandscape([24, 8, 16, 8], "cw"), [8, 16, 8, 24]);
+  assert.deepEqual(rotateInsetsForLandscape([24, 8, 16, 8], "ccw"), [8, 24, 8, 16]);
+
+  // Verify 1-to-1 parity between JS DEVICE_PRESETS (excluding custom) and C11 WASM kp_get_device_preset_by_index
+  {
+    const ex = await initWasm();
+    const builtInJs = DEVICE_PRESETS.filter((p) => p.id !== "custom");
+    assert.equal(ex.kp_device_preset_count(), builtInJs.length, "C11 vs JS device preset count mismatch!");
+    const pStruct = ex.wasm_alloc(128);
+    try {
+      const td = new TextDecoder();
+      for (let i = 0; i < builtInJs.length; i++) {
+        assert.equal(ex.kp_get_device_preset_by_index(i, pStruct), 0);
+        const dv = new DataView(ex.memory.buffer, pStruct, 64);
+        const slugPtr = dv.getUint32(0, true);
+        const mem = new Uint8Array(ex.memory.buffer);
+        let slugEnd = slugPtr;
+        while (mem[slugEnd] !== 0) slugEnd++;
+        const slug = td.decode(mem.subarray(slugPtr, slugEnd));
+        const cw = dv.getInt32(8, true);
+        const ch = dv.getInt32(12, true);
+        const cppi = dv.getInt32(16, true);
+        const cins = [dv.getInt32(20, true), dv.getInt32(24, true), dv.getInt32(28, true), dv.getInt32(32, true)];
+        const cpad = dv.getInt32(36, true);
+        const jp = builtInJs[i];
+        assert.equal(slug, jp.id, `Preset #${i} slug mismatch`);
+        assert.equal(cw, jp.width, `${slug} width mismatch`);
+        assert.equal(ch, jp.height, `${slug} height mismatch`);
+        assert.equal(cppi, jp.ppi, `${slug} ppi mismatch`);
+        assert.deepEqual(cins, jp.bezelInsets, `${slug} bezelInsets mismatch`);
+        assert.equal(cpad, jp.footerCornerPad, `${slug} footerCornerPad mismatch`);
+      }
+    } finally {
+      ex.wasm_free(pStruct);
+    }
+  }
 
   assert.equal(footerReservePx({ progressBar: true, pageNumbers: true }, 768), 12, "Side-by-side footer reserve must be max(6, 12) = 12");
   assert.equal(footerReservePx({ progressBar: true, progressBarHeight: 14, pageNumbers: true }, 768), 16);
@@ -533,30 +573,30 @@ assert.equal(pResWhole.screens.length, 1);
   const compRes = composeScreen(
     srcDark, 400, 400,
     { regions: [{ box: [0, 0, 400, 400], polygon: null }, { box: [0, 0, 400, 400], polygon: null }], layout: "vstack", scales: [1.0, 1.0], zoom: 1.0 },
-    552, 768, 255, 12, true, 12, [26, 12, 18, 12],
+    552, 768, 255, 12, true, 12, [24, 8, 16, 8],
   );
-  // Top 26px, bottom 30px (18px bezel + 12px footer), left 12px, right 12px MUST remain untouched background (255)
+  // Top 24px, bottom 28px (16px bezel + 12px footer), left 8px, right 8px MUST remain untouched background (255)
   for (let y = 0; y < 768; y++) {
     for (let x = 0; x < 552; x++) {
-      if (y < 26 || y >= 738 || x < 12 || x >= 540) {
+      if (y < 24 || y >= 740 || x < 8 || x >= 544) {
         assert.equal(compRes[y * 552 + x], 255, `composeScreen leaked into bezel/footer reserve at (${x},${y})`);
       }
     }
   }
-  // Overlay stamping with EEGO A4 insets + 32px corner clearance must stay inside y=[738..750), x=[32..520)
+  // Overlay stamping with EEGO A4 insets + 40px corner clearance must stay inside y=[740..752), x=[40..512)
   const { blob: blankA4 } = renderCanvasToPageWasm(new Uint8Array(552 * 768).fill(255), 552, 768, {
     bitDepth: 1, ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0,
   });
   const stampedA4 = stampOverlayOnBlob(blankA4, 4, 20, [0, 10], {
     showProgressBar: true, showPageNumbers: true, barHeight: 4, skipCover: true,
-    insets: [26, 12, 18, 12], cornerPad: 32,
+    insets: [24, 8, 16, 8], cornerPad: 40,
   });
   const decA4 = decodePageBlobToGray(stampedA4);
   let footerInk = 0;
   for (let y = 0; y < 768; y++) {
     for (let x = 0; x < 552; x++) {
       if (decA4.gray[y * 552 + x] < 128) {
-        assert.ok(y >= 738 && y < 750 && x >= 32 && x < 520, `A4 overlay leaked outside safe footer band at (${x},${y})`);
+        assert.ok(y >= 740 && y < 752 && x >= 40 && x < 512, `A4 overlay leaked outside safe footer band at (${x},${y})`);
         footerInk++;
       }
     }
@@ -569,8 +609,56 @@ assert.equal(pResWhole.screens.length, 1);
   const { stampOverlayOnGray } = await import(path.join(root, "web/src/overlay.js"));
   const { getPresetDefaults } = await import(path.join(root, "web/src/presets.js"));
   assert.equal(getPresetDefaults("eego-a4").bezelSafeArea, true);
+  assert.equal(getPresetDefaults("xteink-x4").bezelSafeArea, true);
   assert.equal(getPresetDefaults("xteink-x4-pro").bezelSafeArea, true);
-  assert.equal(getPresetDefaults("xteink-x3").bezelSafeArea, false);
+  assert.equal(getPresetDefaults("xteink-x3").bezelSafeArea, true);
+  assert.equal(getPresetDefaults("onepage").bezelSafeArea, false);
+  assert.equal(getPresetDefaults("kindle-paperwhite").bezelSafeArea, false);
+
+  // (e3) Fast-120 ONNX protobuf rewriter cuts 960x960 Resize+Sigmoid tail cleanly & preserves non-matching models
+  const { rewriteRtmdetFast120Onnx } = await import(path.join(root, "web/src/hybrid_detector.js"));
+  {
+    const te = new TextEncoder();
+    const vi = (v) => {
+      const a = [];
+      while (v >= 0x80) { a.push((v & 0x7f) | 0x80); v = Math.floor(v / 128); }
+      a.push(v & 0x7f);
+      return new Uint8Array(a);
+    };
+    const cat = (parts) => {
+      const out = new Uint8Array(parts.reduce((s, p) => s + p.byteLength, 0));
+      let o = 0;
+      for (const p of parts) { out.set(p, o); o += p.byteLength; }
+      return out;
+    };
+    const ld = (fn, body) => cat([vi(fn * 8 + 2), vi(body.byteLength), body]);
+    const mkNode = (op, name, ins, outs) => ld(1, cat([
+      ...ins.map((s) => ld(1, te.encode(s))),
+      ...outs.map((s) => ld(2, te.encode(s))),
+      ld(3, te.encode(name)),
+      ld(4, te.encode(op)),
+    ]));
+    const mkDim = (v) => ld(1, cat([new Uint8Array([0x08]), vi(v)]));
+    const masksOut = ld(12, cat([
+      ld(1, te.encode("masks")),
+      ld(2, ld(1, cat([new Uint8Array([0x08, 0x01]), ld(2, cat([mkDim(1), mkDim(10), mkDim(960), mkDim(960)]))]))),
+    ]));
+    const graph = ld(7, cat([
+      mkNode("Reshape", "/Reshape_33", ["a", "b"], ["/Reshape_33_output_0"]),
+      mkNode("Constant", "/Constant_156", [], ["/Constant_156_output_0"]),
+      mkNode("Resize", "/Resize", ["/Reshape_33_output_0", "", "/Constant_156_output_0"], ["/Resize_output_0"]),
+      mkNode("Sigmoid", "/Sigmoid_1", ["/Resize_output_0"], ["masks"]),
+      masksOut,
+    ]));
+    const patched = rewriteRtmdetFast120Onnx(graph);
+    assert.ok(patched.byteLength < graph.byteLength, "Fast-120 rewrite should remove Resize+Sigmoid+Constant tail");
+    const txt = new TextDecoder("latin1").decode(patched);
+    assert.ok(!txt.includes("/Resize") && !txt.includes("/Sigmoid_1"), "Patched graph must drop Resize & Sigmoid tail");
+    assert.ok(txt.includes("masks") && txt.includes("/Reshape_33"), "Patched graph must retarget Reshape_33 to masks");
+    // Non-matching bytes pass through untouched
+    const rawDummy = new Uint8Array([1, 2, 3, 4, 5]);
+    assert.equal(rewriteRtmdetFast120Onnx(rawDummy), rawDummy);
+  }
   const sqSrc = new Uint8Array(600 * 900).fill(255);
   for (let y = 20; y < 880; y++) {
     sqSrc.fill(20, y * 600 + 20, y * 600 + 24);

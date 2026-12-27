@@ -83,22 +83,54 @@
           <select id="presetSelect"></select>
           <div class="spec-strip">
             <span id="deviceSpecText" class="spec-readout">552 &times; 768 &middot; 238 PPI &middot; 1-bit XTC</span>
-            <button id="editSizeBtn" type="button" class="link-btn">Edit size</button>
+            <button id="editSizeBtn" type="button" class="link-btn">Edit size &amp; insets</button>
           </div>
         </div>
 
-        <div id="customSizeRow" class="field-row custom-size-row hidden">
-          <div class="field">
-            <label for="widthInput">Width</label>
-            <div class="unit-input">
-              <input id="widthInput" type="number" min="64" max="4096" step="1" value="552">
-              <span class="unit">px</span>
+        <div id="customSizeRow" class="custom-device-box hidden">
+          <div class="field-row">
+            <div class="field">
+              <label for="widthInput">Width</label>
+              <div class="unit-input">
+                <input id="widthInput" type="number" min="64" max="4096" step="1" value="552">
+                <span class="unit">px</span>
+              </div>
+            </div>
+            <div class="field">
+              <label for="heightInput">Height</label>
+              <div class="unit-input">
+                <input id="heightInput" type="number" min="64" max="4096" step="1" value="768">
+                <span class="unit">px</span>
+              </div>
             </div>
           </div>
+
           <div class="field">
-            <label for="heightInput">Height</label>
+            <span class="field-label">Bezel Safe Insets (px)</span>
+            <div class="inset-grid">
+              <label class="inset-cell" for="insetTopInput">
+                <span class="inset-tag">Top</span>
+                <input id="insetTopInput" type="number" min="0" max="256" step="1" value="24">
+              </label>
+              <label class="inset-cell" for="insetRightInput">
+                <span class="inset-tag">Right</span>
+                <input id="insetRightInput" type="number" min="0" max="256" step="1" value="8">
+              </label>
+              <label class="inset-cell" for="insetBottomInput">
+                <span class="inset-tag">Bottom</span>
+                <input id="insetBottomInput" type="number" min="0" max="256" step="1" value="16">
+              </label>
+              <label class="inset-cell" for="insetLeftInput">
+                <span class="inset-tag">Left</span>
+                <input id="insetLeftInput" type="number" min="0" max="256" step="1" value="8">
+              </label>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="cornerPadInput">Rounded Corner Clearance</label>
             <div class="unit-input">
-              <input id="heightInput" type="number" min="64" max="4096" step="1" value="768">
+              <input id="cornerPadInput" type="number" min="0" max="256" step="1" value="40">
               <span class="unit">px</span>
             </div>
           </div>

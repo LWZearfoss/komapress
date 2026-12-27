@@ -5,12 +5,36 @@
  * ========================================================================= */
 
 static const kp_device_preset_t KP_DEVICE_PRESETS[] = {
-    {"eego-a4",       "EEGO A4 / A4 Lite",         552,  768, 238, {26, 12, 18, 12}, 32},
-    {"xteink-x4",     "Xteink X4",                 480,  800, 219, { 0,  0,  0,  0},  0},
-    {"xteink-x4-pro", "Xteink X4 Pro / X4 Classic",480,  800, 219, {10,  8,  4,  8},  0},
-    {"xteink-x3",     "Xteink X3",                 528,  792, 259, { 0,  0,  0,  0},  0},
-    {"kindle-basic",  "Kindle (6\" 300 PPI)",     1072, 1448, 300, { 0,  0,  0,  0},  0},
-    {"kobo-clara",    "Kobo Clara (6\" 300 PPI)", 1072, 1448, 300, { 0,  0,  0,  0},  0},
+    /* CrossPoint Readers (exact FreeInk SDK BoardConfig.h viewableInsets & bottomCornerRadius) */
+    {"eego-a4",              "EEGO A4 / A4 Lite",                        552,  768, 238, {24,  8, 16,  8}, 40},
+    {"xteink-x4",            "Xteink X4",                                480,  800, 219, { 9,  3,  3,  3},  0},
+    {"xteink-x4-pro",        "Xteink X4 Pro / X4 Classic",               480,  800, 219, { 9,  7,  3,  7},  0},
+    {"xteink-x3",            "Xteink X3",                                528,  792, 259, { 9,  3,  3,  3},  0},
+    {"metalio-eink4-plus",   "Metalio E-Ink4 Plus",                      684, 1216, 300, { 2,  2, 12,  2},  0},
+    {"metalio-eink4",        "Metalio E-Ink4",                           480,  800, 233, { 9,  3,  3,  3},  0},
+    {"m5stack-papermono",    "M5Stack PaperMono",                        480,  800, 233, { 9,  7,  3,  7},  0},
+    {"m5paper",              "M5Paper / M5PaperS3",                      540,  960, 235, { 9,  3,  3,  3},  0},
+    {"lilygo-t5s3",          "LilyGo T5 E-Paper S3 Pro",                 540,  960, 235, { 9,  8,  3,  8},  0},
+    {"waveshare-397",        "Waveshare 3.97\" / Sticky / Picco",        480,  800, 233, { 9,  3,  3,  3},  0},
+    {"onepage",              "OnePage",                                  480,  800, 233, { 0,  0,  0,  0},  0},
+    /* Kindle */
+    {"kindle-basic",         "Kindle 6\" (Basic)",                      1072, 1448, 300, { 0,  0,  0,  0},  0},
+    {"kindle-paperwhite",    "Kindle Paperwhite 6.8\" (11th Gen)",      1236, 1648, 300, { 0,  0,  0,  0},  0},
+    {"kindle-paperwhite-12", "Kindle Paperwhite 7\" / Oasis / Colorsoft",1264,1680, 300, { 0,  0,  0,  0},  0},
+    {"kindle-scribe",        "Kindle Scribe 10.2\"",                    1860, 2480, 300, { 0,  0,  0,  0},  0},
+    /* Kobo */
+    {"kobo-clara",           "Kobo Clara BW / 2E / Colour (6\")",       1072, 1448, 300, { 0,  0,  0,  0},  0},
+    {"kobo-libra",           "Kobo Libra 2 / Colour (7\")",             1264, 1680, 300, { 0,  0,  0,  0},  0},
+    {"kobo-sage",            "Kobo Sage (8\")",                         1440, 1920, 300, { 0,  0,  0,  0},  0},
+    {"kobo-elipsa",          "Kobo Elipsa 2E (10.3\")",                 1404, 1872, 227, { 0,  0,  0,  0},  0},
+    /* BOOX, PocketBook & reMarkable */
+    {"boox-palma",           "BOOX Palma / Palma 2 (6.13\")",            824, 1648, 300, { 0,  0,  0,  0},  0},
+    {"boox-page",            "BOOX Page / Go 7 / Leaf 2 (7\")",         1264, 1680, 300, { 0,  0,  0,  0},  0},
+    {"boox-go-103",          "BOOX Go 10.3 / Note Air4 C (10.3\")",     1860, 2480, 300, { 0,  0,  0,  0},  0},
+    {"pocketbook-era",       "PocketBook Era (7\")",                    1264, 1680, 300, { 0,  0,  0,  0},  0},
+    {"pocketbook-inkpad-4",  "PocketBook InkPad 4 (7.8\")",             1404, 1872, 300, { 0,  0,  0,  0},  0},
+    {"remarkable-2",         "reMarkable 2 (10.3\")",                   1404, 1872, 226, { 0,  0,  0,  0},  0},
+    {"remarkable-paper-pro", "reMarkable Paper Pro (11.8\")",           1620, 2160, 229, { 0,  0,  0,  0},  0},
 };
 
 static const int KP_NUM_DEVICE_PRESETS = (int)(sizeof(KP_DEVICE_PRESETS) / sizeof(KP_DEVICE_PRESETS[0]));

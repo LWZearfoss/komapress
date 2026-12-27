@@ -202,10 +202,34 @@ static void test_domain_trim_order_and_packing_invariants(void) {
     const int exp_rtl[9] = {2, 6, 4, 8, 1, 3, 7, 0, 5};
     for (int i = 0; i < 9; i++) KP_CHECK_EQ(yord[i], exp_rtl[i]);
 
-    /* Device preset lookup */
+    /* Device preset lookup & exact FreeInk SDK hardware insets */
     kp_device_preset_t pr;
+    KP_CHECK(kp_device_preset_count() >= 26);
     KP_CHECK_EQ(kp_get_device_preset("EEGO_A4", &pr), 0);
-    KP_CHECK_EQ(pr.width, 552); KP_CHECK_EQ(pr.height, 768); KP_CHECK_EQ(pr.footer_corner_pad, 32);
+    KP_CHECK_EQ(pr.width, 552); KP_CHECK_EQ(pr.height, 768);
+    KP_CHECK_EQ(pr.bezel_insets[0], 24); KP_CHECK_EQ(pr.bezel_insets[1], 8);
+    KP_CHECK_EQ(pr.bezel_insets[2], 16); KP_CHECK_EQ(pr.bezel_insets[3], 8);
+    KP_CHECK_EQ(pr.footer_corner_pad, 40);
+    KP_CHECK_EQ(kp_get_device_preset("xteink-x4", &pr), 0);
+    KP_CHECK_EQ(pr.bezel_insets[0], 9); KP_CHECK_EQ(pr.bezel_insets[1], 3);
+    KP_CHECK_EQ(pr.bezel_insets[2], 3); KP_CHECK_EQ(pr.bezel_insets[3], 3);
+    KP_CHECK_EQ(kp_get_device_preset("xteink-x4-pro", &pr), 0);
+    KP_CHECK_EQ(pr.bezel_insets[0], 9); KP_CHECK_EQ(pr.bezel_insets[1], 7);
+    KP_CHECK_EQ(pr.bezel_insets[2], 3); KP_CHECK_EQ(pr.bezel_insets[3], 7);
+    KP_CHECK_EQ(kp_get_device_preset("xteink-x3", &pr), 0);
+    KP_CHECK_EQ(pr.bezel_insets[0], 9); KP_CHECK_EQ(pr.bezel_insets[1], 3);
+    KP_CHECK_EQ(kp_get_device_preset("metalio-eink4-plus", &pr), 0);
+    KP_CHECK_EQ(pr.width, 684); KP_CHECK_EQ(pr.height, 1216);
+    KP_CHECK_EQ(pr.bezel_insets[2], 12);
+    KP_CHECK_EQ(kp_get_device_preset("lilygo-t5s3", &pr), 0);
+    KP_CHECK_EQ(pr.width, 540); KP_CHECK_EQ(pr.height, 960);
+    KP_CHECK_EQ(pr.bezel_insets[1], 8);
+    KP_CHECK_EQ(kp_get_device_preset("onepage", &pr), 0);
+    KP_CHECK_EQ(pr.bezel_insets[0], 0); KP_CHECK_EQ(pr.bezel_insets[2], 0);
+    KP_CHECK_EQ(kp_get_device_preset("boox-palma", &pr), 0);
+    KP_CHECK_EQ(pr.width, 824); KP_CHECK_EQ(pr.height, 1648);
+    KP_CHECK_EQ(kp_get_device_preset("remarkable-paper-pro", &pr), 0);
+    KP_CHECK_EQ(pr.width, 1620); KP_CHECK_EQ(pr.height, 2160);
 
     /* Intra-screen scale harmony caps caption inflation <= 1.61x */
     int b3[12] = {20, 20, 980, 420, 360, 450, 640, 610, 20, 640, 980, 1360};

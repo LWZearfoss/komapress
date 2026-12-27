@@ -27,6 +27,11 @@ const els = {
   customSizeRow: document.getElementById("customSizeRow"),
   widthInput: document.getElementById("widthInput"),
   heightInput: document.getElementById("heightInput"),
+  insetTopInput: document.getElementById("insetTopInput"),
+  insetRightInput: document.getElementById("insetRightInput"),
+  insetBottomInput: document.getElementById("insetBottomInput"),
+  insetLeftInput: document.getElementById("insetLeftInput"),
+  cornerPadInput: document.getElementById("cornerPadInput"),
   formatSelect: document.getElementById("formatSelect"),
   layoutSelect: document.getElementById("layoutSelect"),
   landscapeRotField: document.getElementById("landscapeRotField"),
@@ -176,6 +181,27 @@ function updateMetaBadge() {
   els.metaBadge.textContent = title ? title : "Auto";
 }
 
+function readCustomInsets() {
+  return {
+    insets: [
+      clampInt(els.insetTopInput.value, 0, 256, 0),
+      clampInt(els.insetRightInput.value, 0, 256, 0),
+      clampInt(els.insetBottomInput.value, 0, 256, 0),
+      clampInt(els.insetLeftInput.value, 0, 256, 0),
+    ],
+    cornerPad: clampInt(els.cornerPadInput.value, 0, 256, 0),
+  };
+}
+
+function setCustomInsetInputs(insets, cornerPad) {
+  const [it, ir, ib, il] = Array.isArray(insets) && insets.length === 4 ? insets : [0, 0, 0, 0];
+  els.insetTopInput.value = String(clampInt(it, 0, 256, 0));
+  els.insetRightInput.value = String(clampInt(ir, 0, 256, 0));
+  els.insetBottomInput.value = String(clampInt(ib, 0, 256, 0));
+  els.insetLeftInput.value = String(clampInt(il, 0, 256, 0));
+  els.cornerPadInput.value = String(clampInt(cornerPad, 0, 256, 0));
+}
+
 function updateDeviceAndControlStates() {
   const preset = getPreset(els.presetSelect.value);
   const isCustom = preset.id === "custom";
@@ -184,7 +210,7 @@ function updateDeviceAndControlStates() {
   const fmt = els.formatSelect.value;
   const fmtLabel = FORMAT_LABELS[fmt] || fmt.toUpperCase();
 
-  // Reveal Width x Height ONLY when Custom Size is active
+  // Reveal Width x Height + Custom Insets ONLY when Custom Size & Insets is active
   els.customSizeRow.classList.toggle("hidden", !isCustom);
   els.editSizeBtn.classList.toggle("hidden", isCustom);
 
@@ -198,17 +224,29 @@ function updateDeviceAndControlStates() {
   const labelName = isCustom ? "Custom E-Ink" : preset.name;
   els.emptyDeviceSpec.textContent = `${labelName} · ${w} × ${h}`;
 
-  // Hardware bezel safe-area toggle: enabled when preset defines physical recessed bezel insets
-  const pInsets = (!isCustom && Array.isArray(preset.bezelInsets) && preset.bezelInsets.some((v) => v > 0))
-    ? preset.bezelInsets
-    : null;
-  els.optBezelSafeRow.classList.toggle("hidden", !pInsets);
-  if (pInsets) {
-    const [it, ir, ib, il] = pInsets;
-    const cp = preset.footerCornerPad || 0;
-    els.optBezelSafeDesc.textContent = cp > 0
-      ? `Safe inset T${it} R${ir} B${ib} L${il}px · corner +${cp}px`
-      : `Safe inset T${it} R${ir} B${ib} L${il}px`;
+  // Hardware bezel safe-area toggle: enabled when active preset OR custom fields define insets/corner pad
+  let activeInsets = null;
+  let activeCornerPad = 0;
+  if (isCustom) {
+    const c = readCustomInsets();
+    if (c.insets.some((v) => v > 0) || c.cornerPad > 0) {
+      activeInsets = c.insets;
+      activeCornerPad = c.cornerPad;
+    }
+  } else if (
+    (Array.isArray(preset.bezelInsets) && preset.bezelInsets.some((v) => v > 0)) ||
+    (preset.footerCornerPad || 0) > 0
+  ) {
+    activeInsets = preset.bezelInsets;
+    activeCornerPad = preset.footerCornerPad || 0;
+  }
+  els.optBezelSafeRow.classList.toggle("hidden", !activeInsets);
+  if (activeInsets) {
+    const [it, ir, ib, il] = activeInsets;
+    const prefix = isCustom ? "Custom inset" : "Safe inset";
+    els.optBezelSafeDesc.textContent = activeCornerPad > 0
+      ? `${prefix} T${it} R${ir} B${ib} L${il}px · corner +${activeCornerPad}px`
+      : `${prefix} T${it} R${ir} B${ib} L${il}px`;
   }
 
   // Layout-dependent controls
@@ -250,6 +288,7 @@ function updateDeviceAndControlStates() {
 function applyControlsFromConfig(cfg) {
   els.widthInput.value = String(cfg.width);
   els.heightInput.value = String(cfg.height);
+  setCustomInsetInputs(cfg.bezelInsets, cfg.footerCornerPad);
   els.formatSelect.value = cfg.format;
   els.layoutSelect.value = cfg.layoutMode;
   els.landscapeRotSelect.value = cfg.landscapeRotation || "cw";
@@ -289,8 +328,12 @@ function readConfig() {
   const targetZoom = clampFloat(els.targetZoomInput.value, 1.05, 2.0, DEFAULT_CONFIG.targetZoom);
   const maxZoom = Math.max(targetZoom, clampFloat(els.maxZoomInput.value, 1.5, 3.5, DEFAULT_CONFIG.maxZoom));
   const preset = getPreset(els.presetSelect.value);
-  const hasPresetBezel = preset.id !== "custom" && Array.isArray(preset.bezelInsets) && preset.bezelInsets.some((v) => v > 0);
-  const bezelSafeArea = hasPresetBezel && els.optBezelSafe.checked;
+  const isCustom = preset.id === "custom";
+  const custom = isCustom ? readCustomInsets() : null;
+  const rawInsets = isCustom ? custom.insets : (Array.isArray(preset.bezelInsets) ? preset.bezelInsets : [0, 0, 0, 0]);
+  const rawCornerPad = isCustom ? custom.cornerPad : (preset.footerCornerPad || 0);
+  const hasBezel = rawInsets.some((v) => v > 0) || rawCornerPad > 0;
+  const bezelSafeArea = hasBezel && els.optBezelSafe.checked;
 
   return {
     ...DEFAULT_CONFIG,
@@ -309,8 +352,8 @@ function readConfig() {
     progressBar: els.optProgressBar.checked,
     pageNumbers: els.optPageNumbers.checked,
     bezelSafeArea,
-    bezelInsets: bezelSafeArea ? preset.bezelInsets.slice() : [0, 0, 0, 0],
-    footerCornerPad: bezelSafeArea ? (preset.footerCornerPad || 0) : 0,
+    bezelInsets: bezelSafeArea ? rawInsets.slice() : [0, 0, 0, 0],
+    footerCornerPad: bezelSafeArea ? rawCornerPad : 0,
     embedThumbnail: (fmt === "xtc" || fmt === "xtch") && els.optThumbnail.checked,
     gamma: clampFloat(els.gammaInput.value, 0.7, 1.6, DEFAULT_CONFIG.gamma),
     ditherStrength: clampFloat(els.strengthInput.value, 0.5, 1.0, DEFAULT_CONFIG.ditherStrength),
@@ -528,7 +571,9 @@ worker.onmessage = (ev) => {
     wasmBaseBadge = kb ? `${tag} · ${kb}` : tag;
     if (msg.accelerators) browserAccels = msg.accelerators;
     if (msg.mlProvider) activeMlProvider = msg.mlProvider;
-    const targetHint = browserAccels.webnn ? "WebNN Ready" : (browserAccels.webgpu ? "WebGPU Ready" : "Hybrid Ready");
+    const targetHint = browserAccels.webnn
+      ? "WebNN Ready"
+      : (browserAccels.webgpu ? "WebGPU Ready" : (browserAccels.mobileSafe ? "Mobile Ready" : "Hybrid Ready"));
     els.wasmBadge.textContent = activeMlProvider ? `${wasmBaseBadge} · ${activeMlProvider}` : `${wasmBaseBadge} · ${targetHint}`;
     els.wasmBadge.className = "status-chip status-ok";
     updateDeviceAndControlStates();
@@ -659,12 +704,21 @@ els.themeToggle.addEventListener("click", () => {
   }
 });
 
-// Populate device presets cleanly (no duplicated dimensions in option labels)
+// Populate grouped device presets cleanly
+const presetGroups = new Map();
 for (const p of DEVICE_PRESETS) {
+  const grpName = p.group || "Devices";
+  let grpEl = presetGroups.get(grpName);
+  if (!grpEl) {
+    grpEl = document.createElement("optgroup");
+    grpEl.label = grpName;
+    presetGroups.set(grpName, grpEl);
+    els.presetSelect.appendChild(grpEl);
+  }
   const opt = document.createElement("option");
   opt.value = p.id;
   opt.textContent = p.name;
-  els.presetSelect.appendChild(opt);
+  grpEl.appendChild(opt);
 }
 els.presetSelect.value = DEFAULT_CONFIG.device;
 applyPreset(DEFAULT_CONFIG.device);
@@ -703,6 +757,33 @@ for (const input of [els.widthInput, els.heightInput]) {
       input === els.widthInput ? DEFAULT_CONFIG.width : DEFAULT_CONFIG.height
     );
     input.value = String(clamped);
+    if (els.presetSelect.value !== "custom") {
+      els.presetSelect.value = "custom";
+    }
+    scheduleRerender();
+  });
+}
+
+for (const input of [
+  els.insetTopInput,
+  els.insetRightInput,
+  els.insetBottomInput,
+  els.insetLeftInput,
+  els.cornerPadInput,
+]) {
+  input.addEventListener("input", () => {
+    const c = readCustomInsets();
+    if (c.insets.some((v) => v > 0) || c.cornerPad > 0) {
+      els.optBezelSafe.checked = true;
+    }
+    updateDeviceAndControlStates();
+  });
+  input.addEventListener("change", () => {
+    input.value = String(clampInt(input.value, 0, 256, 0));
+    const c = readCustomInsets();
+    if (c.insets.some((v) => v > 0) || c.cornerPad > 0) {
+      els.optBezelSafe.checked = true;
+    }
     if (els.presetSelect.value !== "custom") {
       els.presetSelect.value = "custom";
     }
@@ -871,4 +952,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 initTheme();
-worker.postMessage({ type: "init" });
+const isMobileWebKitMain =
+  /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
+  (/Macintosh/i.test(navigator.userAgent || "") && (navigator.maxTouchPoints || 0) > 1);
+worker.postMessage({ type: "init", mobileSafe: isMobileWebKitMain });

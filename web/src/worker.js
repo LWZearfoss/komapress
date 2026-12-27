@@ -6,8 +6,10 @@ import {
   detectPanelRegionsHybrid,
   ensureMlSession,
   getActiveMlProvider,
+  isMobileBrowser,
   probeBrowserAccelerators,
   resetMlSession,
+  setMobileHint,
 } from "./hybrid_detector.js";
 import { stampOverlayOnBlob } from "./overlay.js";
 import { processSourceImageToCanvases, processSourceImageToCanvasesAsync } from "./packer.js";
@@ -44,7 +46,7 @@ function cancelActiveJob() {
 }
 
 function getRenderPool(taskCount) {
-  if (_nestedWorkersDisabled || taskCount < 4 || typeof Worker === "undefined") return null;
+  if (_nestedWorkersDisabled || isMobileBrowser() || taskCount < 4 || typeof Worker === "undefined") return null;
   const hw = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) ? navigator.hardwareConcurrency : 4;
   const desired = Math.min(Math.max(2, hw - 1), 6, taskCount);
   if (_renderPool.length < desired) {
@@ -380,12 +382,17 @@ async function handleRender(config) {
         const { screens, debugPages, blanksPruned: bp } = pageOut;
         if (gen !== _renderGen) return;
         blanksPruned += bp || 0;
+        const keepScreenGray = config.format === "cbz" || config.format === "epub";
         for (const scr of screens) {
           const usePostDitherRot = Boolean(landRot && scr.visualGray && scr.visualW && scr.visualH);
           const { blob, elapsedMs } = usePostDitherRot
             ? renderCanvasToPageWasm(scr.visualGray, scr.visualW, scr.visualH, config, scr.w, scr.h, landRot)
             : renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
           wasmTotalMs += elapsedMs;
+          if (!keepScreenGray) {
+            scr.gray = null;
+            scr.visualGray = null;
+          }
           chOut.screens.push(scr);
           chOut.blobs.push(blob);
           allScreensMeta.push({
@@ -550,6 +557,10 @@ self.onmessage = async (ev) => {
   try {
     if (msg.type === "init") {
       try {
+        if (msg.mobileSafe) {
+          setMobileHint(true);
+          _nestedWorkersDisabled = true;
+        }
         await initWasm();
         self.postMessage({
           type: "ready",

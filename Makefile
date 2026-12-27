@@ -28,7 +28,8 @@ CORE_SRCS := src/kp_audit.c src/kp_dither.c src/kp_image.c src/kp_pack.c src/kp_
 HOST_SRCS := src/host/kp_rtmdet.c src/host/kp_codec.c
 CORE_HDRS := include/komapress.h src/kp_internal.h src/kp_seg_internal.h
 
-HAVE_JPEG := $(shell printf '#include <stdio.h>\n#include <jpeglib.h>\n' | $(CC) -E - >/dev/null 2>&1 && echo 1 || echo 0)
+HASH := \#
+HAVE_JPEG := $(shell printf '$(HASH)include <stdio.h>\n$(HASH)include <jpeglib.h>\n' | $(CC) -E - >/dev/null 2>&1 && echo 1 || echo 0)
 ifeq ($(HAVE_JPEG),1)
 HOST_DEFS := -DKP_HAVE_LIBJPEG
 HOST_LIBS := -ljpeg -lpng -lz -lm -lpthread -ldl

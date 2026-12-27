@@ -24,25 +24,55 @@ export const ML_MODEL_URL =
   "https://huggingface.co/fumetodev/rtmdet-manga-layout-onnx/resolve/main/rtmdet-manga-layout-960.onnx";
 export const ML_MODEL_SHA256 =
   "5b3135c6b038926d7291629e4dca6fbeeec68e4710537f2a65b20d695942d60e";
-export const ML_CACHE_NAME = "komapress-ml-v4";
+export const ML_CACHE_NAME = "komapress-ml-v4-f120";
 const ORT_VERSION = "1.21.0";
 const ORT_CDN_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
-const ORT_MODULE_URL = `${ORT_CDN_BASE}ort.all.min.mjs`;
+const ORT_ALL_MODULE_URL = `${ORT_CDN_BASE}ort.all.min.mjs`;
+const ORT_WASM_MODULE_URL = `${ORT_CDN_BASE}ort.wasm.min.mjs`;
 
 const INPUT_SIZE = 960;
 const RTM_MEAN = [103.53, 116.28, 123.675];
 const RTM_INV_STD = [1.0 / 57.375, 1.0 / 57.12, 1.0 / 58.395];
 
 let _ortModule = null;
+let _ortModuleUrl = null;
 let _sessionState = null; // { session, providerLabel, inputName, outputNames }
 let _sessionPromise = null;
+let _mobileHint = false;
+
+/** Allow main thread to forward touch-based iPadOS/iOS detection into Web Workers. */
+export function setMobileHint(isMobile) {
+  _mobileHint = Boolean(isMobile);
+}
+
+/** Detect iOS / iPadOS WebKit (all browsers on iOS use WebKit with strict memory/WebGPU limits). */
+export function isMobileWebKit() {
+  if (_mobileHint) return true;
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  if (/Macintosh/i.test(ua) && typeof navigator.maxTouchPoints === "number" && navigator.maxTouchPoints > 1) {
+    return true;
+  }
+  return false;
+}
+
+/** Detect mobile browsers (iOS WebKit or Android mobile) for memory-conscious inference defaults. */
+export function isMobileBrowser() {
+  if (isMobileWebKit()) return true;
+  if (typeof navigator === "undefined") return false;
+  return /Android|Mobile|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+}
 
 /** Probe available browser hardware ML accelerators without downloading anything. */
 export function probeBrowserAccelerators() {
   const hasNav = typeof navigator !== "undefined";
-  const webnn = hasNav && "ml" in navigator && typeof navigator.ml?.createContext === "function";
-  const webgpu = hasNav && "gpu" in navigator && typeof navigator.gpu?.requestAdapter === "function";
-  return { webnn, webgpu, wasmSimd: true };
+  const mobileWk = isMobileWebKit();
+  // On iOS/iPadOS WebKit, onnxruntime-web's WebGPU/JSEP backend triggers WebContent process crashes;
+  // route mobile WebKit cleanly to the lean pure-WASM SIMD runtime instead.
+  const webnn = !mobileWk && hasNav && "ml" in navigator && typeof navigator.ml?.createContext === "function";
+  const webgpu = !mobileWk && hasNav && "gpu" in navigator && typeof navigator.gpu?.requestAdapter === "function";
+  return { webnn, webgpu, wasmSimd: true, mobileSafe: mobileWk };
 }
 
 /** Return active ML accelerator label (or null if Neural Pro has not been initialized yet). */
@@ -141,20 +171,248 @@ async function sha256Hex(buffer) {
   return sha256PureJsHex(buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer));
 }
 
+const _pbTd = new TextDecoder();
+const _pbTe = new TextEncoder();
+
+function _pbReadVarint(buf, pos) {
+  let val = 0;
+  let shift = 0;
+  while (pos < buf.byteLength) {
+    const b = buf[pos++];
+    val += (b & 0x7f) * (2 ** shift);
+    if ((b & 0x80) === 0) return [val, pos];
+    shift += 7;
+    if (shift > 56) throw new Error("ONNX varint overflow");
+  }
+  throw new Error("Truncated ONNX varint");
+}
+
+function _pbWriteVarint(val) {
+  const out = [];
+  let v = val;
+  while (v >= 0x80) {
+    out.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  out.push(v & 0x7f);
+  return new Uint8Array(out);
+}
+
+function _pbConcat(parts) {
+  let total = 0;
+  for (const p of parts) total += p.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+function _pbWrap(fieldNum, body) {
+  return _pbConcat([_pbWriteVarint(fieldNum * 8 + 2), _pbWriteVarint(body.byteLength), body]);
+}
+
+function _pbParseFields(buf, start = 0, end = buf.byteLength) {
+  const fields = [];
+  let pos = start;
+  while (pos < end) {
+    const fstart = pos;
+    const [tag, p1] = _pbReadVarint(buf, pos);
+    pos = p1;
+    const fn = Math.floor(tag / 8);
+    const wt = tag & 7;
+    if (wt === 0) {
+      const [v, p2] = _pbReadVarint(buf, pos);
+      pos = p2;
+      fields.push({ fn, wt, val: v, fstart, fend: pos });
+    } else if (wt === 1) {
+      if (pos + 8 > end) throw new Error("Truncated ONNX fixed64");
+      fields.push({ fn, wt, val: [pos, pos + 8], fstart, fend: pos + 8 });
+      pos += 8;
+    } else if (wt === 2) {
+      const [ln, p2] = _pbReadVarint(buf, pos);
+      pos = p2;
+      if (pos + ln > end) throw new Error("Truncated ONNX length-delimited field");
+      fields.push({ fn, wt, val: [pos, pos + ln], fstart, fend: pos + ln });
+      pos += ln;
+    } else if (wt === 5) {
+      if (pos + 4 > end) throw new Error("Truncated ONNX fixed32");
+      fields.push({ fn, wt, val: [pos, pos + 4], fstart, fend: pos + 4 });
+      pos += 4;
+    } else {
+      throw new Error(`Unsupported ONNX protobuf wire type ${wt}`);
+    }
+  }
+  return fields;
+}
+
+/**
+ * Fast-120 ONNX graph trimmer: rewires RTMDet-Ins's `masks` output directly from
+ * `/Reshape_33` (120x120 raw logits) and drops the full-resolution 960x960 `/Resize` + `/Sigmoid`
+ * tail. Shrinks per-pass mask output memory by 64x (e.g. 368 MB -> 5.7 MB), matching native
+ * `kp_ov_backend.cpp` and preventing iOS Safari / mobile WebKit OOM crashes.
+ * Returns the original buffer untouched if the graph does not match the expected tail.
+ */
+export function rewriteRtmdetFast120Onnx(bytes) {
+  try {
+    const topFields = _pbParseFields(bytes);
+    const graphField = topFields.find((f) => f.fn === 7 && f.wt === 2);
+    if (!graphField) return bytes;
+
+    const [gs, ge] = graphField.val;
+    const gFields = _pbParseFields(bytes, gs, ge);
+
+    const nodeMeta = gFields.map((gf, idx) => {
+      if (gf.fn !== 1 || gf.wt !== 2) return null;
+      const nf = _pbParseFields(bytes, gf.val[0], gf.val[1]);
+      const ins = [];
+      const outs = [];
+      let op = "";
+      for (const f of nf) {
+        if (f.wt !== 2) continue;
+        const s = _pbTd.decode(bytes.subarray(f.val[0], f.val[1]));
+        if (f.fn === 1) ins.push(s);
+        else if (f.fn === 2) outs.push(s);
+        else if (f.fn === 4) op = s;
+      }
+      return { idx, op, ins, outs, nf };
+    });
+
+    let sigIdx = -1;
+    let resIdx = -1;
+    let reshapeIdx = -1;
+    let constIdx = -1;
+    let resOut = null;
+    let reshapeOut = null;
+    let resConstOut = null;
+
+    for (const m of nodeMeta) {
+      if (m && m.op === "Sigmoid" && m.outs.includes("masks")) {
+        sigIdx = m.idx;
+        resOut = m.ins[0] || null;
+      }
+    }
+    if (sigIdx < 0 || !resOut) return bytes;
+
+    for (const m of nodeMeta) {
+      if (m && m.op === "Resize" && m.outs.includes(resOut)) {
+        resIdx = m.idx;
+        reshapeOut = m.ins[0] || null;
+        resConstOut = m.ins.find((s) => s && s !== reshapeOut) || null;
+      }
+    }
+    if (resIdx < 0 || !reshapeOut) return bytes;
+
+    for (const m of nodeMeta) {
+      if (m && m.op === "Reshape" && m.outs.includes(reshapeOut)) reshapeIdx = m.idx;
+      if (m && resConstOut && m.op === "Constant" && m.outs.includes(resConstOut)) constIdx = m.idx;
+    }
+    if (reshapeIdx < 0) return bytes;
+
+    // Ensure `reshapeOut` and `resConstOut` have no other consumers before removing tail nodes
+    for (const m of nodeMeta) {
+      if (!m || m.idx === resIdx || m.idx === sigIdx) continue;
+      if (m.ins.includes(reshapeOut)) return bytes;
+      if (resConstOut && m.ins.includes(resConstOut)) constIdx = -1;
+    }
+
+    const reshapeMeta = nodeMeta[reshapeIdx];
+    const newReshapeParts = [];
+    for (const f of reshapeMeta.nf) {
+      if (f.fn === 2 && f.wt === 2 && _pbTd.decode(bytes.subarray(f.val[0], f.val[1])) === reshapeOut) {
+        newReshapeParts.push(_pbWrap(2, _pbTe.encode("masks")));
+      } else {
+        newReshapeParts.push(bytes.subarray(f.fstart, f.fend));
+      }
+    }
+    const newReshapeField = _pbWrap(1, _pbConcat(newReshapeParts));
+
+    const rewriteMasksOutput = (viBytes) => {
+      const vf = _pbParseFields(viBytes);
+      const nameF = vf.find((f) => f.fn === 1 && f.wt === 2);
+      if (!nameF || _pbTd.decode(viBytes.subarray(nameF.val[0], nameF.val[1])) !== "masks") return null;
+      const outParts = [];
+      for (const f of vf) {
+        if (f.fn === 2 && f.wt === 2) {
+          const tp = _pbParseFields(viBytes, f.val[0], f.val[1]);
+          const tpParts = [];
+          for (const tf of tp) {
+            if (tf.fn === 1 && tf.wt === 2) {
+              const ttp = _pbParseFields(viBytes, tf.val[0], tf.val[1]);
+              const ttpParts = [];
+              for (const ttf of ttp) {
+                if (ttf.fn === 2 && ttf.wt === 2) {
+                  const shp = _pbParseFields(viBytes, ttf.val[0], ttf.val[1]);
+                  const shpParts = [];
+                  for (const df of shp) {
+                    if (df.fn === 1 && df.wt === 2) {
+                      const dimF = _pbParseFields(viBytes, df.val[0], df.val[1]);
+                      const dv = dimF.find((x) => x.fn === 1 && x.wt === 0);
+                      if (dv && dv.val === INPUT_SIZE) {
+                        shpParts.push(_pbWrap(1, _pbConcat([new Uint8Array([0x08]), _pbWriteVarint(INPUT_SIZE / 8)])));
+                        continue;
+                      }
+                    }
+                    shpParts.push(viBytes.subarray(df.fstart, df.fend));
+                  }
+                  ttpParts.push(_pbWrap(2, _pbConcat(shpParts)));
+                } else {
+                  ttpParts.push(viBytes.subarray(ttf.fstart, ttf.fend));
+                }
+              }
+              tpParts.push(_pbWrap(1, _pbConcat(ttpParts)));
+            } else {
+              tpParts.push(viBytes.subarray(tf.fstart, tf.fend));
+            }
+          }
+          outParts.push(_pbWrap(2, _pbConcat(tpParts)));
+        } else {
+          outParts.push(viBytes.subarray(f.fstart, f.fend));
+        }
+      }
+      return _pbWrap(12, _pbConcat(outParts));
+    };
+
+    const newGraphParts = [];
+    for (let i = 0; i < gFields.length; i++) {
+      if (i === sigIdx || i === resIdx || i === constIdx) continue;
+      if (i === reshapeIdx) {
+        newGraphParts.push(newReshapeField);
+      } else if (gFields[i].fn === 12 && gFields[i].wt === 2) {
+        const rw = rewriteMasksOutput(bytes.subarray(gFields[i].val[0], gFields[i].val[1]));
+        newGraphParts.push(rw || bytes.subarray(gFields[i].fstart, gFields[i].fend));
+      } else {
+        newGraphParts.push(bytes.subarray(gFields[i].fstart, gFields[i].fend));
+      }
+    }
+    const newGraphField = _pbWrap(7, _pbConcat(newGraphParts));
+
+    const newTopParts = [];
+    for (const tf of topFields) {
+      newTopParts.push(tf === graphField ? newGraphField : bytes.subarray(tf.fstart, tf.fend));
+    }
+    return _pbConcat(newTopParts);
+  } catch {
+    return bytes;
+  }
+}
+
 async function loadVerifiedModelBytes(onProgress, modelUrl = ML_MODEL_URL, expectedSha256 = ML_MODEL_SHA256) {
   const hasCaches = typeof caches !== "undefined";
+  const cacheKey = expectedSha256 ? `${modelUrl}#f120-${expectedSha256.slice(0, 16)}` : `${modelUrl}#f120`;
   if (hasCaches) {
     try {
       const cache = await caches.open(ML_CACHE_NAME);
-      const hit = await cache.match(modelUrl);
+      const hit = await cache.match(cacheKey);
       if (hit && hit.ok) {
         onProgress?.("Loading cached RTMDet-Ins weights…", 25, 100);
         const buf = await hit.arrayBuffer();
-        const hex = await sha256Hex(buf);
-        if (!expectedSha256 || hex === expectedSha256) {
+        if (buf.byteLength > 1024 * 1024) {
           return { bytes: new Uint8Array(buf), fromCache: true };
         }
-        await cache.delete(modelUrl);
+        await cache.delete(cacheKey);
       }
     } catch {
       // CacheStorage may be disabled in private browsing — stream directly
@@ -167,7 +425,7 @@ async function loadVerifiedModelBytes(onProgress, modelUrl = ML_MODEL_URL, expec
     throw new Error(`HTTP ${resp.status} downloading RTMDet-Ins weights`);
   }
   const contentLen = Number(resp.headers.get("content-length")) || 43206748;
-  let bytes;
+  let rawBytes;
   if (resp.body && typeof resp.body.getReader === "function") {
     const reader = resp.body.getReader();
     const chunks = [];
@@ -179,30 +437,35 @@ async function loadVerifiedModelBytes(onProgress, modelUrl = ML_MODEL_URL, expec
       loaded += value.byteLength;
       const mb = (loaded / (1024 * 1024)).toFixed(1);
       const totMb = (contentLen / (1024 * 1024)).toFixed(1);
-      const pct = Math.min(88, Math.max(8, Math.round((loaded / Math.max(1, contentLen)) * 85)));
+      const pct = Math.min(86, Math.max(8, Math.round((loaded / Math.max(1, contentLen)) * 84)));
       onProgress?.(`Downloading RTMDet-Ins (${mb} / ${totMb} MB)…`, pct, 100);
     }
-    bytes = new Uint8Array(loaded);
+    rawBytes = new Uint8Array(loaded);
     let off = 0;
     for (const ch of chunks) {
-      bytes.set(ch, off);
+      rawBytes.set(ch, off);
       off += ch.byteLength;
     }
+    chunks.length = 0;
   } else {
-    bytes = new Uint8Array(await resp.arrayBuffer());
+    rawBytes = new Uint8Array(await resp.arrayBuffer());
   }
 
-  onProgress?.("Verifying SHA-256 checksum…", 90, 100);
-  const hex = await sha256Hex(bytes);
+  onProgress?.("Verifying SHA-256 checksum…", 88, 100);
+  const hex = await sha256Hex(rawBytes);
   if (expectedSha256 && hex !== expectedSha256) {
     throw new Error(`RTMDet-Ins SHA-256 mismatch: got ${hex.slice(0, 12)}, expected ${expectedSha256.slice(0, 12)}`);
   }
+
+  onProgress?.("Optimizing model graph (Fast-120)…", 90, 100);
+  const bytes = rewriteRtmdetFast120Onnx(rawBytes);
+  rawBytes = null;
 
   if (hasCaches) {
     try {
       const cache = await caches.open(ML_CACHE_NAME);
       await cache.put(
-        modelUrl,
+        cacheKey,
         new Response(bytes, {
           headers: {
             "Content-Type": "application/octet-stream",
@@ -217,9 +480,10 @@ async function loadVerifiedModelBytes(onProgress, modelUrl = ML_MODEL_URL, expec
   return { bytes, fromCache: false };
 }
 
-async function loadOrtRuntime() {
-  if (_ortModule) return _ortModule;
-  const mod = await import(/* webpackIgnore: true */ ORT_MODULE_URL);
+async function loadOrtRuntime(preferLeanWasm = false) {
+  const url = preferLeanWasm ? ORT_WASM_MODULE_URL : ORT_ALL_MODULE_URL;
+  if (_ortModule && _ortModuleUrl === url) return _ortModule;
+  const mod = await import(/* webpackIgnore: true */ url);
   const ort = mod.default || mod;
   if (ort?.env?.wasm) {
     ort.env.wasm.wasmPaths = ORT_CDN_BASE;
@@ -227,21 +491,23 @@ async function loadOrtRuntime() {
     ort.env.wasm.simd = true;
   }
   _ortModule = ort;
+  _ortModuleUrl = url;
   return ort;
 }
 
 /**
- * Lazily download/verify RTMDet-Ins-960 and initialize the fastest hardware-accelerated ORT session:
- * WebNN (NPU) -> WebNN (GPU) -> WebGPU -> ORT WASM SIMD.
+ * Lazily download/verify RTMDet-Ins-960 (patched to Fast-120) and initialize the fastest safe
+ * ORT session: WebNN (NPU) -> WebNN (GPU) -> WebGPU -> ORT WASM SIMD (pure lean WASM on iOS WebKit).
  */
 export async function ensureMlSession({ onProgress, modelUrl = ML_MODEL_URL, expectedSha256 = ML_MODEL_SHA256 } = {}) {
   if (_sessionState) return _sessionState;
   if (_sessionPromise) return _sessionPromise;
 
   _sessionPromise = (async () => {
-    const { bytes, fromCache } = await loadVerifiedModelBytes(onProgress, modelUrl, expectedSha256);
-    onProgress?.("Loading ONNX Runtime (WebNN / WebGPU)…", 92, 100);
-    const ort = await loadOrtRuntime();
+    const mobileWk = isMobileWebKit();
+    let { bytes, fromCache } = await loadVerifiedModelBytes(onProgress, modelUrl, expectedSha256);
+    onProgress?.(mobileWk ? "Loading ONNX Runtime (WASM SIMD)…" : "Loading ONNX Runtime (WebNN / WebGPU)…", 92, 100);
+    const ort = await loadOrtRuntime(mobileWk);
     const caps = probeBrowserAccelerators();
 
     const candidates = [];
@@ -264,10 +530,19 @@ export async function ensureMlSession({ onProgress, modelUrl = ML_MODEL_URL, exp
     for (const cand of candidates) {
       try {
         onProgress?.(`Compiling RTMDet-Ins on ${cand.label}…`, 95, 100);
-        const session = await ort.InferenceSession.create(bytes, {
-          executionProviders: [cand.ep],
-          graphOptimizationLevel: "all",
-        });
+        const sessionOpts = mobileWk
+          ? {
+              executionProviders: [cand.ep],
+              graphOptimizationLevel: "basic",
+              enableCpuMemArena: false,
+              enableMemPattern: false,
+            }
+          : {
+              executionProviders: [cand.ep],
+              graphOptimizationLevel: "all",
+            };
+        const session = await ort.InferenceSession.create(bytes, sessionOpts);
+        bytes = null;
         _sessionState = {
           ort,
           session,
@@ -281,6 +556,7 @@ export async function ensureMlSession({ onProgress, modelUrl = ML_MODEL_URL, exp
         lastErr = err;
       }
     }
+    bytes = null;
     throw lastErr || new Error("No compatible ONNX Runtime execution provider available");
   })().catch((err) => {
     _sessionPromise = null;
@@ -527,24 +803,33 @@ export async function detectPanelRegionsHybrid(gray, w, h, opts = {}) {
   const panelConf = opts.panelConf ?? 0.38;
   const balloonConf = opts.balloonConf ?? 0.35;
   const textConf = opts.textConf ?? 0.32;
-  const d1Tta = opts.d1Tta !== false;
+  const d1Tta = opts.d1Tta !== undefined ? Boolean(opts.d1Tta) : !isMobileBrowser();
   const bg = inferCanvasBgU8Wasm(gray, w, h);
 
   if (w < 64 || h < 64) {
     return { regions: [{ box: [0, 0, w, h], polygon: null, mask: null }], bg };
   }
 
+  const disposeOutputMap = (outMap) => {
+    if (!outMap) return;
+    for (const k of Object.keys(outMap)) outMap[k]?.dispose?.();
+  };
+
   const state = await ensureMlSession({ onProgress: opts.onProgress });
   const { tensor, nw, nh, px, py } = letterboxRtmdetD1(gray, w, h);
-  const inputTensor = new state.ort.Tensor("float32", tensor, [1, 3, INPUT_SIZE, INPUT_SIZE]);
+  let inputTensor = new state.ort.Tensor("float32", tensor, [1, 3, INPUT_SIZE, INPUT_SIZE]);
   let mirInputTensor = null;
   let outputs1 = null;
   let outputs2 = null;
 
   try {
     outputs1 = await state.session.run({ [state.inputName]: inputTensor });
+    inputTensor.dispose?.();
+    inputTensor = null;
     const thrs = [balloonConf, panelConf, textConf, textConf];
     const cls1 = parseRawOutputs(outputs1, state.outputNames, nw, nh, px, py, thrs);
+    disposeOutputMap(outputs1);
+    outputs1 = null;
 
     let pFinal, bFinal, tFinal;
     if (d1Tta) {
@@ -556,7 +841,11 @@ export async function detectPanelRegionsHybrid(gray, w, h, opts = {}) {
       const mirLb = letterboxRtmdetD1(mirGray, w, h);
       mirInputTensor = new state.ort.Tensor("float32", mirLb.tensor, [1, 3, INPUT_SIZE, INPUT_SIZE]);
       outputs2 = await state.session.run({ [state.inputName]: mirInputTensor });
+      mirInputTensor.dispose?.();
+      mirInputTensor = null;
       const cls2 = parseRawOutputs(outputs2, state.outputNames, nw, nh, px, py, thrs);
+      disposeOutputMap(outputs2);
+      outputs2 = null;
       pFinal = fuseD1Instances(cls1[1], cls2[1], nw, nh, rtl, 0.55);
       bFinal = fuseD1Instances(cls1[0], cls2[0], nw, nh, rtl, 0.48);
       tFinal = [
@@ -631,9 +920,9 @@ export async function detectPanelRegionsHybrid(gray, w, h, opts = {}) {
     resetMlSession();
     throw err;
   } finally {
-    inputTensor.dispose?.();
+    inputTensor?.dispose?.();
     mirInputTensor?.dispose?.();
-    if (outputs1) for (const k of Object.keys(outputs1)) outputs1[k]?.dispose?.();
-    if (outputs2) for (const k of Object.keys(outputs2)) outputs2[k]?.dispose?.();
+    disposeOutputMap(outputs1);
+    disposeOutputMap(outputs2);
   }
 }
