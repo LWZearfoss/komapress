@@ -2007,3 +2007,781 @@ KP_API int prune_page_numbers_u8(const uint8_t *src, uint8_t *dst, int w, int h)
     kp_ivec_free(&erase_boxes4);
     return erased_any ? 1 : 0;
 }
+
+/* =========================================================================
+ * Outer-Margin 90-Degree Rotated Text / Translator Footnote Extraction (L2)
+ * ========================================================================= */
+
+typedef struct {
+    int x0;
+    int y0;
+    int x1;
+    int y1;
+    int area;
+    int cc_id;
+} kp_mn_cc_t;
+
+static void kp_mn_sort_ints(int *arr, int n) {
+    for (int i = 1; i < n; i++) {
+        int key = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > key) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+static void kp_mn_sort_doubles(double *arr, int n) {
+    for (int i = 1; i < n; i++) {
+        double key = arr[i];
+        int j = i - 1;
+        while (j >= 0 && arr[j] > key) {
+            arr[j + 1] = arr[j];
+            j--;
+        }
+        arr[j + 1] = key;
+    }
+}
+
+/* Score how strongly a horizontally-oriented grayscale strip matches upright Latin typography.
+ * Strictly 180-degree antisymmetric: score(rot_cw) == -score(rot_ccw) on symmetric line splits.
+ * Fuses italic-deskewed left-vs-right glyph boundary smoothness, left-vs-right vertical stem
+ * mass, baseline-vs-capline punctuation gravity, ascender/descender balance, and multi-line
+ * ragged-right paragraph alignment. */
+static double kp_mn_score_upright_u8(const uint8_t *img, int w, int h) {
+    if (!img || !valid_dims(w, h) || w < 16 || h < 8) return 0.0;
+    size_t np = 0u;
+    if (!kp_mul_size((size_t)w, (size_t)h, &np) || np == 0u) return 0.0;
+    int32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    for (size_t i = 0; i < np; i++) hist[img[i]]++;
+    int bg = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)np, 75.0));
+    int fg = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)np, 2.0));
+    if (bg - fg < 16) return 0.0;
+    int thr = (bg + fg) / 2;
+
+    uint8_t *mask = (uint8_t *)malloc(np);
+    int *row_cnt = (int *)calloc((size_t)h, sizeof(int));
+    if (!mask || !row_cnt) {
+        free(mask);
+        free(row_cnt);
+        return 0.0;
+    }
+    int peak = 1;
+    for (int y = 0; y < h; y++) {
+        const uint8_t *sr = img + (size_t)y * (size_t)w;
+        uint8_t *mr = mask + (size_t)y * (size_t)w;
+        int rc = 0;
+        for (int x = 0; x < w; x++) {
+            uint8_t v = (sr[x] < thr) ? 1u : 0u;
+            mr[x] = v;
+            rc += (int)v;
+        }
+        row_cnt[y] = rc;
+        if (rc > peak) peak = rc;
+    }
+
+    int lthr = kp_max_i(2, (peak * 12) / 100);
+    int ly0_arr[8], ly1_arr[8];
+    int n_lines = 0;
+    int in_l = 0, cur_y0 = 0;
+    for (int y = 0; y < h; y++) {
+        if (row_cnt[y] >= lthr && !in_l) {
+            in_l = 1;
+            cur_y0 = y;
+        } else if (row_cnt[y] < lthr && in_l) {
+            if (y - cur_y0 >= 5 && n_lines < 8) {
+                ly0_arr[n_lines] = cur_y0;
+                ly1_arr[n_lines] = y;
+                n_lines++;
+            }
+            in_l = 0;
+        }
+    }
+    if (in_l && h - cur_y0 >= 5 && n_lines < 8) {
+        ly0_arr[n_lines] = cur_y0;
+        ly1_arr[n_lines] = h;
+        n_lines++;
+    }
+    if (n_lines == 0) {
+        free(mask);
+        free(row_cnt);
+        return 0.0;
+    }
+
+    /* Multi-line ragged-right paragraph alignment cue */
+    double ragged_score = 0.0;
+    if (n_lines >= 2) {
+        int lx0[8], lx1[8];
+        int valid_spans = 0;
+        for (int li = 0; li < n_lines; li++) {
+            int fx = w, ex = -1;
+            for (int y = ly0_arr[li]; y < ly1_arr[li]; y++) {
+                const uint8_t *mr = mask + (size_t)y * (size_t)w;
+                for (int x = 0; x < w; x++) {
+                    if (mr[x]) {
+                        if (x < fx) fx = x;
+                        if (x > ex) ex = x;
+                    }
+                }
+            }
+            if (ex >= fx) {
+                lx0[valid_spans] = fx;
+                lx1[valid_spans] = ex;
+                valid_spans++;
+            }
+        }
+        if (valid_spans >= 2) {
+            int lh0 = kp_max_i(1, ly1_arr[0] - ly0_arr[0]);
+            int l_align = kp_abs_i(lx0[0] - lx0[valid_spans - 1]);
+            int r_align = kp_abs_i(lx1[0] - lx1[valid_spans - 1]);
+            int r_short = lx1[0] - lx1[valid_spans - 1];
+            int l_short = lx0[0] - lx0[valid_spans - 1];
+            if (r_short > lh0 && l_align * 2 < r_short) ragged_score += 2.5;
+            else if (l_short > lh0 && r_align * 2 < l_short) ragged_score -= 2.5;
+        }
+    }
+
+    int max_lh = 1;
+    for (int li = 0; li < n_lines; li++) {
+        int lh = ly1_arr[li] - ly0_arr[li];
+        if (lh > max_lh) max_lh = lh;
+    }
+    int shear_pad = kp_max_i(8, max_lh);
+    int col_buf_len = w + 2 * shear_pad + 4;
+    int *col_acc = (int *)malloc((size_t)col_buf_len * sizeof(int));
+    uint8_t *dmask = (uint8_t *)malloc((size_t)max_lh * (size_t)w);
+    int32_t *lbls = (int32_t *)malloc((size_t)max_lh * (size_t)w * sizeof(int32_t));
+    const int k_max_bb = 2048;
+    int *bbs = (int *)malloc((size_t)k_max_bb * 5u * sizeof(int));
+    if (!col_acc || !dmask || !lbls || !bbs) {
+        free(col_acc); free(dmask); free(lbls); free(bbs);
+        free(mask); free(row_cnt);
+        return ragged_score;
+    }
+
+    double asc_score = 0.0;
+    double asym_sum = 0.0;
+    double stem_sum = 0.0;
+    double punc_score = 0.0;
+
+    for (int li = 0; li < n_lines; li++) {
+        int ly0 = ly0_arr[li], ly1 = ly1_arr[li];
+        int lh = ly1 - ly0;
+        if (lh < 6) continue;
+
+        /* Mixed-case ascender vs descender overhang around dense x-height band */
+        int lmax = 1;
+        for (int r = 0; r < lh; r++) {
+            if (row_cnt[ly0 + r] > lmax) lmax = row_cnt[ly0 + r];
+        }
+        int d_first = -1, d_last = -1;
+        int d_thr = (lmax * 45) / 100;
+        for (int r = 0; r < lh; r++) {
+            if (row_cnt[ly0 + r] >= d_thr) {
+                if (d_first < 0) d_first = r;
+                d_last = r;
+            }
+        }
+        if (d_first >= 0) {
+            double top_ov = (double)d_first / (double)lh;
+            double bot_ov = (double)((lh - 1) - d_last) / (double)lh;
+            asc_score += (top_ov - bot_ov) * 2.0;
+        }
+
+        /* Estimate optimal italic shear maximizing slanted vertical-stroke sharpness */
+        double best_s = 0.0;
+        int64_t best_sharp = -1;
+        for (int si = -7; si <= 7; si++) {
+            double s = (double)si * 0.05;
+            memset(col_acc, 0, (size_t)col_buf_len * sizeof(int));
+            for (int r = 0; r < lh; r++) {
+                int dy = (lh - 1) - r;
+                int dx = kp_round_half_even_d(s * (double)dy);
+                const uint8_t *mr = mask + (size_t)(ly0 + r) * (size_t)w;
+                for (int x = 0; x < w; x++) {
+                    if (mr[x]) {
+                        int k = x - dx + shear_pad;
+                        if (k >= 0 && k < col_buf_len) col_acc[k]++;
+                    }
+                }
+            }
+            int64_t sharp = 0;
+            for (int k = 0; k < col_buf_len; k++) {
+                int64_t v = (int64_t)col_acc[k];
+                sharp += v * v;
+            }
+            if (sharp > best_sharp) {
+                best_sharp = sharp;
+                best_s = s;
+            }
+        }
+
+        /* Deskew single line into compact binary grid */
+        memset(dmask, 0, (size_t)lh * (size_t)w);
+        for (int r = 0; r < lh; r++) {
+            int dy = (lh - 1) - r;
+            int dx = kp_round_half_even_d(best_s * (double)dy);
+            const uint8_t *mr = mask + (size_t)(ly0 + r) * (size_t)w;
+            uint8_t *dr = dmask + (size_t)r * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                if (mr[x]) {
+                    int nx = x - dx;
+                    if (nx >= 0 && nx < w) dr[nx] = 1u;
+                }
+            }
+        }
+
+        int tot_cc = cc_label_u8(dmask, w, lh, lbls, bbs, k_max_bb);
+        int nc = (tot_cc > 0) ? kp_min_i(tot_cc, k_max_bb) : 0;
+        for (int ci = 0; ci < nc; ci++) {
+            int cx0 = bbs[ci * 5 + 0];
+            int cy0 = bbs[ci * 5 + 1];
+            int cx1 = bbs[ci * 5 + 2];
+            int cy1 = bbs[ci * 5 + 3];
+            int area = bbs[ci * 5 + 4];
+            int gw = cx1 - cx0, gh = cy1 - cy0;
+            if (area < 3) continue;
+            if (gh * 100 <= lh * 45 && gw * 100 <= lh * 55) {
+                double cy = 0.5 * (double)(cy0 + cy1) / (double)lh;
+                if (cy >= 0.65) punc_score += 0.35;
+                else if (cy <= 0.35) punc_score -= 0.35;
+                continue;
+            }
+            if (gh * 2 < lh || gw < 3 || gw * 10 > lh * 14) continue;
+            int32_t cid = (int32_t)(ci + 1);
+            int sum_l = 0, sum_r = 0, rows_hit = 0;
+            for (int r = cy0; r < cy1; r++) {
+                const int32_t *lr = lbls + (size_t)r * (size_t)w;
+                int fl = -1, fr = -1;
+                for (int x = cx0; x < cx1; x++) {
+                    if (lr[x] == cid) {
+                        if (fl < 0) fl = x;
+                        fr = x;
+                    }
+                }
+                if (fl >= 0) {
+                    sum_l += (fl - cx0);
+                    sum_r += ((cx1 - 1) - fr);
+                    rows_hit++;
+                }
+            }
+            if (rows_hit < 5) continue;
+            double rl = (double)sum_l / ((double)rows_hit * (double)gw);
+            double rr = (double)sum_r / ((double)rows_hit * (double)gw);
+            int q = kp_max_i(1, (gw * 30) / 100);
+            int l_max_c = 0, r_max_c = 0;
+            for (int x = cx0; x < cx0 + q; x++) {
+                int c = 0;
+                for (int r = cy0; r < cy1; r++) {
+                    if (lbls[(size_t)r * (size_t)w + (size_t)x] == cid) c++;
+                }
+                if (c > l_max_c) l_max_c = c;
+            }
+            for (int x = cx1 - q; x < cx1; x++) {
+                int c = 0;
+                for (int r = cy0; r < cy1; r++) {
+                    if (lbls[(size_t)r * (size_t)w + (size_t)x] == cid) c++;
+                }
+                if (c > r_max_c) r_max_c = c;
+            }
+            asym_sum += (rr - rl);
+            stem_sum += ((double)(l_max_c - r_max_c) / (double)gh);
+        }
+    }
+
+    free(col_acc); free(dmask); free(lbls); free(bbs);
+    free(mask); free(row_cnt);
+    return asym_sum + 0.6 * stem_sum + punc_score + asc_score + ragged_score;
+}
+
+KP_API int kp_extract_margin_notes_u8(
+    const uint8_t *src,
+    uint8_t *dst_cleaned,
+    int w,
+    int h,
+    int *out_notes6,
+    int max_notes
+) {
+    if (!src || !valid_dims(w, h) || max_notes < 0 || (max_notes > 0 && !out_notes6)) return -1;
+    if (w < 200 || h < 200 || max_notes == 0) return 0;
+
+    kp_photometry_t ph;
+    if (kp_analyze_photometry_u8(src, w, h, &ph) != 0) return -1;
+    if (ph.dyn_range < 24 || ph.substrate_kind == KP_SUBSTRATE_DARK) return 0;
+
+    int ink_thr = kp_clamp_i(
+        ph.l_ink + ((ph.l_paper - ph.l_ink) * 58) / 100,
+        ph.l_ink + 12,
+        kp_max_i(ph.l_ink + 12, ph.l_paper - 22)
+    );
+    int bg_fill = kp_clamp_i(ph.l_paper, 160, 255);
+
+    int outer_w = kp_clamp_i(kp_round_half_even_d(0.14 * (double)w), 32, w / 3);
+    int max_cc_h = kp_max_i(40, kp_round_half_even_d(0.11 * (double)h));
+    int max_cc_w = kp_max_i(16, kp_round_half_even_d(0.045 * (double)w));
+    int max_cc_area = kp_max_i(900, kp_round_half_even_d(0.0012 * (double)w * (double)h));
+    int max_strip_w = kp_max_i(16, kp_round_half_even_d(0.095 * (double)w));
+    int min_strip_h = kp_max_i(48, kp_round_half_even_d(0.14 * (double)h));
+    int max_vgap = kp_max_i(36, kp_round_half_even_d(0.045 * (double)h));
+
+    size_t strip_px = (size_t)outer_w * (size_t)h;
+    uint8_t *mask = (uint8_t *)malloc(strip_px);
+    int32_t *labels = (int32_t *)malloc(strip_px * sizeof(int32_t));
+    const int k_max_bb = 4096;
+    int *bboxes = (int *)malloc((size_t)k_max_bb * 5u * sizeof(int));
+    kp_mn_cc_t *panel_ccs = (kp_mn_cc_t *)malloc((size_t)k_max_bb * sizeof(kp_mn_cc_t));
+    kp_mn_cc_t *out_ccs = (kp_mn_cc_t *)malloc((size_t)k_max_bb * sizeof(kp_mn_cc_t));
+    uint8_t *in_run = (uint8_t *)malloc((size_t)(k_max_bb + 1));
+    int *col_cnt = (int *)malloc((size_t)outer_w * sizeof(int));
+    if (!mask || !labels || !bboxes || !panel_ccs || !out_ccs || !in_run || !col_cnt) {
+        free(mask); free(labels); free(bboxes);
+        free(panel_ccs); free(out_ccs); free(in_run); free(col_cnt);
+        return -1;
+    }
+
+    int n_found = 0;
+    int copied_dst = 0;
+
+    for (int side = 0; side <= 1 && n_found < max_notes; side++) {
+        int sx = (side == 0) ? 0 : (w - outer_w);
+        for (int y = 0; y < h; y++) {
+            const uint8_t *sr = src + (size_t)y * (size_t)w + (size_t)sx;
+            uint8_t *mr = mask + (size_t)y * (size_t)outer_w;
+            for (int x = 0; x < outer_w; x++) {
+                mr[x] = (sr[x] <= ink_thr) ? 1u : 0u;
+            }
+        }
+
+        int tot_cc = cc_label_u8(mask, outer_w, h, labels, bboxes, k_max_bb);
+        if (tot_cc < 16) continue;
+        int nc = kp_min_i(tot_cc, k_max_bb);
+
+        int n_pan = 0, n_small = 0;
+        kp_mn_cc_t *dots_ccs = (kp_mn_cc_t *)malloc((size_t)nc * sizeof(kp_mn_cc_t));
+        int n_dots = 0;
+        for (int i = 0; i < nc; i++) {
+            int x0 = bboxes[i * 5 + 0], y0 = bboxes[i * 5 + 1];
+            int x1 = bboxes[i * 5 + 2], y1 = bboxes[i * 5 + 3];
+            int area = bboxes[i * 5 + 4];
+            int cw = x1 - x0, ch = y1 - y0;
+            int touches_inner = (side == 0) ? (x1 >= outer_w - 1) : (x0 <= 1);
+            if (touches_inner || ch > max_cc_h || cw > max_cc_w || area > max_cc_area) {
+                panel_ccs[n_pan].x0 = x0; panel_ccs[n_pan].y0 = y0;
+                panel_ccs[n_pan].x1 = x1; panel_ccs[n_pan].y1 = y1;
+                panel_ccs[n_pan].area = area; panel_ccs[n_pan].cc_id = i + 1;
+                n_pan++;
+            } else if (area >= 4 && cw >= 2 && ch >= 2) {
+                out_ccs[n_small].x0 = x0; out_ccs[n_small].y0 = y0;
+                out_ccs[n_small].x1 = x1; out_ccs[n_small].y1 = y1;
+                out_ccs[n_small].area = area; out_ccs[n_small].cc_id = i + 1;
+                n_small++;
+            } else if (dots_ccs && area >= 1 && cw <= 8 && ch <= 8) {
+                dots_ccs[n_dots].x0 = x0; dots_ccs[n_dots].y0 = y0;
+                dots_ccs[n_dots].x1 = x1; dots_ccs[n_dots].y1 = y1;
+                dots_ccs[n_dots].area = area; dots_ccs[n_dots].cc_id = i + 1;
+                n_dots++;
+            }
+        }
+        if (n_small < 16) { free(dots_ccs); continue; }
+
+        /* Keep strictly outer-margin CCs separated by >= 1 clean pixel from overlapping panel CCs */
+        int n_out = 0;
+        for (int i = 0; i < n_small; i++) {
+            kp_mn_cc_t c = out_ccs[i];
+            int ok = 1;
+            for (int p = 0; p < n_pan; p++) {
+                if (c.y1 >= panel_ccs[p].y0 - 6 && c.y0 <= panel_ccs[p].y1 + 6) {
+                    if (side == 0 && c.x1 + 1 > panel_ccs[p].x0) { ok = 0; break; }
+                    if (side == 1 && c.x0 < panel_ccs[p].x1 + 1) { ok = 0; break; }
+                }
+            }
+            if (ok) out_ccs[n_out++] = c;
+        }
+        if (n_out < 16) { free(dots_ccs); continue; }
+
+        /* Exact D1-symmetric sort by (y0 asc, outer-distance asc) */
+        for (int i = 1; i < n_out; i++) {
+            kp_mn_cc_t key = out_ccs[i];
+            int kdist = (side == 0) ? key.x0 : (outer_w - key.x1);
+            int j = i - 1;
+            while (j >= 0) {
+                int jdist = (side == 0) ? out_ccs[j].x0 : (outer_w - out_ccs[j].x1);
+                if (out_ccs[j].y0 > key.y0 || (out_ccs[j].y0 == key.y0 && jdist > kdist)) {
+                    out_ccs[j + 1] = out_ccs[j];
+                    j--;
+                } else {
+                    break;
+                }
+            }
+            out_ccs[j + 1] = key;
+        }
+
+        /* Group into contiguous horizontally-aligned vertical column runs */
+        uint8_t *used_cc = (uint8_t *)calloc((size_t)n_out, 1u);
+        int max_hgap = kp_max_i(10, kp_round_half_even_d(0.015 * (double)w));
+        for (int seed = 0; seed < n_out && n_found < max_notes; seed++) {
+            if (!used_cc || used_cc[seed]) continue;
+            used_cc[seed] = 1u;
+            int rx0 = out_ccs[seed].x0, ry0 = out_ccs[seed].y0;
+            int rx1 = out_ccs[seed].x1, ry1 = out_ccs[seed].y1;
+            int r_count = 1;
+            memset(in_run, 0, (size_t)(nc + 1));
+            if (out_ccs[seed].cc_id > 0 && out_ccs[seed].cc_id <= nc) in_run[out_ccs[seed].cc_id] = 1u;
+            int grew = 1;
+            while (grew) {
+                grew = 0;
+                for (int k = seed + 1; k < n_out; k++) {
+                    if (used_cc[k]) continue;
+                    kp_mn_cc_t c = out_ccs[k];
+                    if (c.y0 > ry1 + max_vgap) break;
+                    if (c.y1 >= ry0 - max_vgap && c.x0 <= rx1 + max_hgap && c.x1 >= rx0 - max_hgap) {
+                        int nrx0 = kp_min_i(rx0, c.x0), nrx1 = kp_max_i(rx1, c.x1);
+                        int nry0 = kp_min_i(ry0, c.y0), nry1 = kp_max_i(ry1, c.y1);
+                        if (nrx1 - nrx0 <= max_strip_w) {
+                            /* Invariant: candidate margin-note box must NEVER bridge across or overlap any panel CC! */
+                            int hits_panel = 0;
+                            for (int p = 0; p < n_pan; p++) {
+                                if (nrx0 < panel_ccs[p].x1 && nrx1 > panel_ccs[p].x0
+                                    && nry0 < panel_ccs[p].y1 && nry1 > panel_ccs[p].y0) {
+                                    hits_panel = 1;
+                                    break;
+                                }
+                            }
+                            if (!hits_panel) {
+                                used_cc[k] = 1u;
+                                rx0 = nrx0; rx1 = nrx1;
+                                ry0 = nry0; ry1 = nry1;
+                                if (c.cc_id > 0 && c.cc_id <= nc) in_run[c.cc_id] = 1u;
+                                r_count++;
+                                grew = 1;
+                            }
+                        }
+                    }
+                }
+            }
+            if (r_count < 16) continue;
+            int rw = rx1 - rx0, rh = ry1 - ry0;
+            if (rw < 8 || rw > max_strip_w) continue;
+            if (rh < kp_max_i(min_strip_h, 5 * rw)) continue;
+
+            /* Outer clearance: strictly outside run toward page edge must be blank (< 16 non-run ink px) */
+            int outer_noise = 0;
+            for (int y = ry0; y < ry1; y++) {
+                const uint8_t *mr = mask + (size_t)y * (size_t)outer_w;
+                if (side == 0) {
+                    for (int x = 0; x < rx0; x++) outer_noise += (int)mr[x];
+                } else {
+                    for (int x = rx1; x < outer_w; x++) outer_noise += (int)mr[x];
+                }
+            }
+            if (outer_noise >= 16) continue;
+
+            /* Topological separation: every run-ink pixel's inner neighbor along the strip edge must
+             * NOT touch any non-run ink, and the strip must sit cleanly outside the inner panel edge. */
+            int bridged = 0;
+            for (int y = ry0; y < ry1 && !bridged; y++) {
+                const int32_t *lr = labels + (size_t)y * (size_t)outer_w;
+                int edge_x = -1;
+                if (side == 0) {
+                    for (int x = rx1 - 1; x >= rx0; x--) {
+                        int32_t cid = lr[x];
+                        if (cid > 0 && cid <= nc && in_run[cid]) { edge_x = x; break; }
+                    }
+                    if (edge_x >= 0 && edge_x + 1 < outer_w) {
+                        int32_t nb = lr[edge_x + 1];
+                        if (nb > 0 && (nb > nc || !in_run[nb])) bridged = 1;
+                    }
+                } else {
+                    for (int x = rx0; x < rx1; x++) {
+                        int32_t cid = lr[x];
+                        if (cid > 0 && cid <= nc && in_run[cid]) { edge_x = x; break; }
+                    }
+                    if (edge_x > 0) {
+                        int32_t nb = lr[edge_x - 1];
+                        if (nb > 0 && (nb > nc || !in_run[nb])) bridged = 1;
+                    }
+                }
+            }
+            if (bridged) continue;
+
+            /* Continuous vertical moat invariant: there must exist at least ONE column strictly on
+             * the inner side of the strip with <= 1 ink pixel across the entire vertical span [ry0, ry1).
+             * Rejects full-bleed screentone/halftone art extending continuously across the margin! */
+            int moat_win = kp_max_i(4, kp_round_half_even_d(0.012 * (double)w));
+            int has_clean_moat = 0;
+            if (side == 0) {
+                int m_hi = kp_min_i(outer_w - 1, rx1 + moat_win);
+                for (int mx = rx1; mx <= m_hi; mx++) {
+                    int m_ink = 0;
+                    for (int y = ry0; y < ry1; y++) {
+                        m_ink += (int)mask[(size_t)y * (size_t)outer_w + (size_t)mx];
+                        if (m_ink > 1) break;
+                    }
+                    if (m_ink <= 1) { has_clean_moat = 1; break; }
+                }
+            } else {
+                int m_lo = kp_max_i(0, rx0 - 1 - moat_win);
+                for (int mx = rx0 - 1; mx >= m_lo; mx--) {
+                    int m_ink = 0;
+                    for (int y = ry0; y < ry1; y++) {
+                        m_ink += (int)mask[(size_t)y * (size_t)outer_w + (size_t)mx];
+                        if (m_ink > 1) break;
+                    }
+                    if (m_ink <= 1) { has_clean_moat = 1; break; }
+                }
+            }
+            if (!has_clean_moat) continue;
+
+            /* Solid dark printed ink invariant (rejects pale mid-gray halftone stipple!) */
+            {
+                int32_t ihist[256];
+                memset(ihist, 0, sizeof(ihist));
+                int64_t itot = 0;
+                for (int y = ry0; y < ry1; y++) {
+                    const uint8_t *sr = src + (size_t)y * (size_t)w + (size_t)sx;
+                    const int32_t *lr = labels + (size_t)y * (size_t)outer_w;
+                    for (int x = rx0; x < rx1; x++) {
+                        int32_t cid = lr[x];
+                        if (cid > 0 && cid <= nc && in_run[cid]) {
+                            ihist[sr[x]]++;
+                            itot++;
+                        }
+                    }
+                }
+                int max_med_ink = ph.l_ink + ((ph.l_paper - ph.l_ink) * 42) / 100;
+                if (itot < 64 || kp_hist_percentile_d(ihist, 256, itot, 50.0) > (double)max_med_ink) {
+                    continue;
+                }
+            }
+
+            /* Require real adjacent body/panel ink on the inner side across [ry0, ry1) */
+            int body_rows = 0, sample_rows = 0;
+            int bx0 = (side == 0) ? kp_min_i(w, sx + rx1 + 1) : 0;
+            int bx1 = (side == 0) ? w : kp_max_i(0, sx + rx0 - 1);
+            if (bx1 - bx0 < w / 3) continue;
+            for (int y = ry0; y < ry1; y += 3) {
+                const uint8_t *sr = src + (size_t)y * (size_t)w;
+                int cnt = 0;
+                for (int x = bx0; x < bx1; x += 2) {
+                    if (sr[x] <= ink_thr) {
+                        cnt++;
+                        if (cnt >= 3) break;
+                    }
+                }
+                if (cnt >= 3) body_rows++;
+                sample_rows++;
+            }
+            if (sample_rows == 0 || body_rows * 10 < sample_rows) continue;
+
+            /* Segment parallel vertical text lines (1..4 columns) strictly from run pixels */
+            int peak_c = 1;
+            for (int x = 0; x < rw; x++) {
+                int c = 0;
+                for (int y = ry0; y < ry1; y++) {
+                    int32_t cid = labels[(size_t)y * (size_t)outer_w + (size_t)(rx0 + x)];
+                    if (cid > 0 && cid <= nc && in_run[cid]) c++;
+                }
+                col_cnt[x] = c;
+                if (c > peak_c) peak_c = c;
+            }
+            int lthr = kp_max_i(2, (peak_c * 5) / 100);
+            int lx0_a[8], lx1_a[8];
+            int n_vlines = 0;
+            int in_vl = 0, vl0 = 0;
+            for (int x = 0; x < rw; x++) {
+                if (col_cnt[x] >= lthr && !in_vl) { in_vl = 1; vl0 = x; }
+                else if (col_cnt[x] < lthr && in_vl) {
+                    if (x - vl0 >= 5 && n_vlines < 8) {
+                        lx0_a[n_vlines] = vl0; lx1_a[n_vlines] = x; n_vlines++;
+                    }
+                    in_vl = 0;
+                }
+            }
+            if (in_vl && rw - vl0 >= 5 && n_vlines < 8) {
+                lx0_a[n_vlines] = vl0; lx1_a[n_vlines] = rw; n_vlines++;
+            }
+            if (n_vlines < 1 || n_vlines > 4) continue;
+
+            int min_lw = rw, max_lw = 0;
+            for (int li = 0; li < n_vlines; li++) {
+                int lw = lx1_a[li] - lx0_a[li];
+                if (lw < min_lw) min_lw = lw;
+                if (lw > max_lw) max_lw = lw;
+            }
+            if (max_lw > max_cc_w || max_lw > 2 * min_lw) continue;
+
+            /* High-density horizontal-set text rhythm per line (occ >= 0.65) */
+            int occ_ok = 1;
+            for (int li = 0; li < n_vlines; li++) {
+                int first_y = -1, last_y = -1, ink_rows = 0;
+                for (int y = ry0; y < ry1; y++) {
+                    const int32_t *lr = labels + (size_t)y * (size_t)outer_w + (size_t)rx0;
+                    int hit = 0;
+                    for (int x = lx0_a[li]; x < lx1_a[li]; x++) {
+                        int32_t cid = lr[x];
+                        if (cid > 0 && cid <= nc && in_run[cid]) { hit = 1; break; }
+                    }
+                    if (hit) {
+                        if (first_y < 0) first_y = y;
+                        last_y = y;
+                        ink_rows++;
+                    }
+                }
+                int span = (first_y >= 0) ? (last_y - first_y + 1) : 0;
+                if (ink_rows < 10 || span <= 0 || ink_rows * 100 < span * 65) {
+                    occ_ok = 0;
+                    break;
+                }
+            }
+            if (!occ_ok) continue;
+
+            /* Glyph aspect & fill consistency (strictly separates 90-deg rotated text from 0-deg upright!) */
+            int *gws = (int *)malloc((size_t)r_count * sizeof(int));
+            int *ghs = (int *)malloc((size_t)r_count * sizeof(int));
+            double *fills = (double *)malloc((size_t)r_count * sizeof(double));
+            if (!gws || !ghs || !fills) {
+                free(gws); free(ghs); free(fills);
+                continue;
+            }
+            int ng = 0, max_gw = 0, real_stroke_ccs = 0;
+            for (int k = 0; k < n_out; k++) {
+                kp_mn_cc_t c = out_ccs[k];
+                if (c.cc_id <= 0 || c.cc_id > nc || !in_run[c.cc_id]) continue;
+                if (c.area < 8) continue;
+                int gw = c.x1 - c.x0, gh = c.y1 - c.y0;
+                gws[ng] = gw;
+                ghs[ng] = gh;
+                fills[ng] = (double)c.area / (double)(gw * gh);
+                if (gw > max_gw) max_gw = gw;
+                if (kp_max_i(gw, gh) >= 6 && c.area >= 14) real_stroke_ccs++;
+                ng++;
+            }
+            int glyph_ok = 0;
+            if (ng >= 14 && real_stroke_ccs * 10 >= ng * 6
+                && max_gw <= kp_round_half_even_d(1.85 * (double)max_lw)) {
+                kp_mn_sort_ints(gws, ng);
+                kp_mn_sort_ints(ghs, ng);
+                kp_mn_sort_doubles(fills, ng);
+                double med_w = (ng & 1) ? (double)gws[ng / 2] : 0.5 * (double)(gws[ng / 2 - 1] + gws[ng / 2]);
+                double med_h = (ng & 1) ? (double)ghs[ng / 2] : 0.5 * (double)(ghs[ng / 2 - 1] + ghs[ng / 2]);
+                double med_f = (ng & 1) ? fills[ng / 2] : 0.5 * (fills[ng / 2 - 1] + fills[ng / 2]);
+                if (med_w >= 1.05 * med_h && med_f >= 0.22 && med_f <= 0.90) {
+                    glyph_ok = 1;
+                }
+            }
+            free(gws); free(ghs); free(fills);
+            if (!glyph_ok) continue;
+
+            /* Retain tiny terminal punctuation (e.g. trailing '.') aligned strictly within [rx0, rx1) */
+            if (dots_ccs) {
+                int dot_pad = kp_max_i(8, max_lw);
+                for (int di = 0; di < n_dots; di++) {
+                    kp_mn_cc_t d = dots_ccs[di];
+                    if (d.x0 >= rx0 && d.x1 <= rx1 && d.y1 >= ry0 - dot_pad && d.y0 <= ry1 + dot_pad) {
+                        int nry0 = kp_min_i(ry0, d.y0), nry1 = kp_max_i(ry1, d.y1);
+                        int hits_p = 0;
+                        for (int p = 0; p < n_pan; p++) {
+                            if (rx0 < panel_ccs[p].x1 && rx1 > panel_ccs[p].x0
+                                && nry0 < panel_ccs[p].y1 && nry1 > panel_ccs[p].y0) {
+                                hits_p = 1; break;
+                            }
+                        }
+                        if (!hits_p) {
+                            if (d.cc_id > 0 && d.cc_id <= nc) in_run[d.cc_id] = 1u;
+                            ry0 = nry0;
+                            ry1 = nry1;
+                        }
+                    }
+                }
+                rh = ry1 - ry0;
+            }
+
+            /* Extract isolated grayscale strip (bg-padded, ZERO leakage from adjacent panel border!) */
+            int gx0 = sx + rx0, gy0 = ry0, gx1 = sx + rx1, gy1 = ry1;
+            int pad = 2;
+            int pw = rw + 2 * pad, ph_s = rh + 2 * pad;
+            uint8_t *crop = (uint8_t *)malloc((size_t)pw * (size_t)ph_s);
+            uint8_t *rot_cw = (uint8_t *)malloc((size_t)pw * (size_t)ph_s);
+            uint8_t *rot_ccw = (uint8_t *)malloc((size_t)pw * (size_t)ph_s);
+            if (!crop || !rot_cw || !rot_ccw) {
+                free(crop); free(rot_cw); free(rot_ccw);
+                continue;
+            }
+            memset(crop, bg_fill, (size_t)pw * (size_t)ph_s);
+            for (int y = 0; y < rh; y++) {
+                const uint8_t *sr = src + (size_t)(gy0 + y) * (size_t)w + (size_t)gx0;
+                const int32_t *lr = labels + (size_t)(ry0 + y) * (size_t)outer_w + (size_t)rx0;
+                uint8_t *dr = crop + (size_t)(y + pad) * (size_t)pw + (size_t)pad;
+                for (int x = 0; x < rw; x++) {
+                    int32_t cid = lr[x];
+                    /* Keep run ink and background inside strip; mask any stray non-run corner speck */
+                    if (cid > 0 && (cid > nc || !in_run[cid])) dr[x] = (uint8_t)bg_fill;
+                    else dr[x] = sr[x];
+                }
+            }
+            rotate_u8_90(crop, pw, ph_s, 1, rot_cw);
+            rotate_u8_90(crop, pw, ph_s, 2, rot_ccw);
+            double sc_cw = kp_mn_score_upright_u8(rot_cw, ph_s, pw);
+            double sc_ccw = kp_mn_score_upright_u8(rot_ccw, ph_s, pw);
+            free(crop); free(rot_cw); free(rot_ccw);
+
+            if (kp_abs_d(sc_cw - sc_ccw) < 0.80) continue;
+            int rot_dir = (sc_cw >= sc_ccw) ? 1 : 2;
+
+            out_notes6[n_found * 6 + 0] = gx0;
+            out_notes6[n_found * 6 + 1] = gy0;
+            out_notes6[n_found * 6 + 2] = gx1;
+            out_notes6[n_found * 6 + 3] = gy1;
+            out_notes6[n_found * 6 + 4] = side;
+            out_notes6[n_found * 6 + 5] = rot_dir;
+            n_found++;
+
+            if (dst_cleaned) {
+                if (!copied_dst) {
+                    if (dst_cleaned != src) memcpy(dst_cleaned, src, (size_t)w * (size_t)h);
+                    copied_dst = 1;
+                }
+                /* Sample local surrounding paper color cleanly */
+                int32_t lhist[256];
+                memset(lhist, 0, sizeof(lhist));
+                int64_t ltot = 0;
+                int ex0 = kp_max_i(0, gx0 - 4), ex1 = kp_min_i(w, gx1 + 4);
+                int ey0 = kp_max_i(0, gy0 - 4), ey1 = kp_min_i(h, gy1 + 4);
+                for (int y = ey0; y < ey1; y++) {
+                    const uint8_t *sr = src + (size_t)y * (size_t)w;
+                    for (int x = ex0; x < ex1; x++) {
+                        if (y >= gy0 && y < gy1 && x >= gx0 && x < gx1) continue;
+                        if (sr[x] > ink_thr) {
+                            lhist[sr[x]]++;
+                            ltot++;
+                        }
+                    }
+                }
+                int local_fill = (ltot >= 16)
+                    ? kp_clamp_i(kp_round_half_even_d(kp_hist_percentile_d(lhist, 256, ltot, 75.0)), 160, 255)
+                    : bg_fill;
+                /* Surgically erase strictly the run's pixels (plus 1px anti-alias halo clamped inside
+                 * [gx0, gx1) x [gy0, gy1) and never overwriting non-run panel borders!). */
+                for (int y = gy0; y < gy1; y++) {
+                    uint8_t *dr = dst_cleaned + (size_t)y * (size_t)w;
+                    const int32_t *lr = labels + (size_t)y * (size_t)outer_w;
+                    for (int x = gx0; x < gx1; x++) {
+                        int lx = x - sx;
+                        int32_t cid = lr[lx];
+                        if (cid > 0 && (cid > nc || !in_run[cid])) continue;
+                        dr[x] = (uint8_t)local_fill;
+                    }
+                }
+            }
+        }
+        free(used_cc);
+        free(dots_ccs);
+    }
+
+    free(mask); free(labels); free(bboxes);
+    free(panel_ccs); free(out_ccs); free(in_run); free(col_cnt);
+    return n_found;
+}

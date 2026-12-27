@@ -545,6 +545,19 @@ KP_API int split_spread_boxes_u8(
 
 KP_API int prune_page_numbers_u8(const uint8_t *src, uint8_t *dst, int w, int h);
 
+/* Extract and optionally erase confirmed 90-degree rotated outer-margin text strips
+ * (e.g. vertical translator footnotes / editor marginalia).
+ * Output stride is 6 ints per note: {x0, y0, x1, y1, side (0=left,1=right), rot_dir (1=cw,2=ccw)}.
+ * Returns number of notes extracted (0..max_notes), or -1 on invalid args / OOM. */
+KP_API int kp_extract_margin_notes_u8(
+    const uint8_t *src,
+    uint8_t *dst_cleaned,
+    int w,
+    int h,
+    int *out_notes6,
+    int max_notes
+);
+
 /* =========================================================================
  * Variational Neuro-Symbolic Segmentation Engine (L3)
  * (src/kp_segment.c)
@@ -663,6 +676,26 @@ KP_API int kp_compose_screen_u8(
     int bottom_reserve,
     const int *insets4,
     int descreen_halftones,
+    uint8_t *out_canvas
+);
+
+/* Rotate an extracted outer-margin vertical footnote upright (rot_dir: 1=CW, 2=CCW),
+ * word-boundary reflow when needed for legible e-ink cap height, and compose onto a
+ * clean bordered target_w x target_h canvas respecting bezel insets & footer reserve. */
+KP_API int kp_compose_margin_note_screen_u8(
+    const uint8_t *page_gray,
+    int page_w,
+    int page_h,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    int rot_dir,
+    int target_w,
+    int target_h,
+    int bg,
+    int bottom_reserve,
+    const int *insets4,
     uint8_t *out_canvas
 );
 

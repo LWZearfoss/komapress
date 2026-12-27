@@ -21,9 +21,11 @@ import {
   boxProjectU8Wasm,
   ccFindBboxesSubboxDsWasm,
   ccLabelU8Wasm,
+  composeMarginNoteScreenWasm,
   composeScreenWasm,
   descreenHalftoneU8Wasm,
   estimatePanelMinScalesWasm,
+  extractMarginNotesU8Wasm,
   flatFieldSpineU8Wasm,
   floodFillExteriorU8Wasm,
   folioClusterBboxesWasm,
@@ -1492,6 +1494,57 @@ assert.equal(pResWhole.screens.length, 1);
       });
       assert.equal(folioRes.blanksPruned, 1, "Page made blank by folio pruning must be skipped");
       assert.equal(folioRes.screens.length, 0, "Blank page must emit 0 screens");
+
+      // 32. Outer-margin 90-degree rotated footnote extraction, orientation, word reflow & card composition
+      {
+        const mnW = 1200, mnH = 1700;
+        const mnImg = new Uint8Array(mnW * mnH).fill(255);
+        const drawPanel = (x0, y0, x1, y1) => {
+          for (let y = y0; y < y1; y++) mnImg.fill(15, y * mnW + x0, y * mnW + x1);
+          for (let y = y0 + 4; y < y1 - 4; y++) mnImg.fill(210, y * mnW + x0 + 4, y * mnW + x1 - 4);
+        };
+        drawPanel(130, 60, 610, 800);
+        drawPanel(640, 60, 1120, 800);
+        drawPanel(130, 840, 610, 1620);
+        drawPanel(640, 840, 1120, 1620);
+        // Build crisp upright uppercase text ("ERFLBDP EFRBLDP ...") and rotate 90 CCW into left outer margin
+        const txt = "ERFLBDP EFRBLDP ERFLBDP EFRBLDP ERFLBDP EFRBLDP";
+        const hw = txt.length * 13 + 8, hh = 20;
+        const hb = new Uint8Array(hw * hh).fill(255);
+        for (let i = 0; i < txt.length; i++) {
+          const ch = txt[i];
+          if (ch === " ") continue;
+          const gx = 4 + i * 13, gy = 2;
+          for (let y = 0; y < 16; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 2);
+          if ("EFPRBD".includes(ch)) for (let y = 0; y < 2; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 9);
+          if ("EFPRB".includes(ch)) for (let y = 7; y < 9; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 8);
+          if ("ELBD".includes(ch)) for (let y = 14; y < 16; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 9);
+          if ("PRB".includes(ch)) for (let y = 0; y < 9; y++) hb.fill(15, (gy + y) * hw + gx + 8, (gy + y) * hw + gx + 10);
+          if ("BD".includes(ch)) for (let y = ch === "B" ? 7 : 2; y < 15; y++) hb.fill(15, (gy + y) * hw + gx + 8, (gy + y) * hw + gx + 10);
+        }
+        // Rotate 90 CCW: (x, y) -> (y, hw - 1 - x) into dst (hh x hw) at (80, 480)
+        for (let y = 0; y < hh; y++) {
+          for (let x = 0; x < hw; x++) {
+            const v = hb[y * hw + x];
+            if (v < 250) mnImg[(480 + (hw - 1 - x)) * mnW + (80 + y)] = v;
+          }
+        }
+        const ext = extractMarginNotesU8Wasm(mnImg, mnW, mnH, 4);
+        assert.equal(ext.notes.length, 1, `WASM must extract 1 left-margin 90-CCW footnote, got ${ext.notes.length}`);
+        assert.equal(ext.notes[0].side, 0, "Expected left margin (side=0)");
+        assert.equal(ext.notes[0].rotDir, 1, "Expected CW restoration (rotDir=1) for 90-CCW footnote");
+        const card = composeMarginNoteScreenWasm(mnImg, mnW, mnH, ext.notes[0], 552, 768, 255, 20, [24, 8, 16, 8]);
+        let cardInk = 0;
+        for (let i = 0; i < card.length; i++) if (card[i] < 180) cardInk++;
+        assert.ok(cardInk > 1000 && cardInk < 120000, `Unexpected margin-note card ink: ${cardInk}`);
+        const e2eNote = processSourceImageToCanvases(mnImg, mnW, mnH, {
+          width: 552, height: 768, bitDepth: 1, layoutMode: "smart_panels",
+          rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+          flatFieldIllumination: false, marginPad: 2, bezelSafeArea: true, bezelInsets: [24, 8, 16, 8],
+          progressBar: true, pageNumbers: true,
+        });
+        assert.ok(e2eNote.screens.length >= 2, `Expected panel screen(s) + note card, got ${e2eNote.screens.length}`);
+      }
 
       assert.equal(ex.wasm_active_bytes(), 0, "New WASM guards leaked memory!");
     }

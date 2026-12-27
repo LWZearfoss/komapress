@@ -147,11 +147,227 @@ static void test_folio_pruning_precision_and_recall(void) {
     kp_canvas_free(&blk);
 }
 
+/* Draw crisp synthetic upright Latin uppercase glyph (8x14, strong left-stem asymmetry on E/F/L/P/R/B/D)
+ * into a temporary horizontal line buffer for rotated outer-margin footnote regression tests. */
+static void draw_syn_glyph(uint8_t *buf, int bw, int bh, int gx, int gy, char ch) {
+    (void)bh;
+    int s = 2;
+    /* Helper lambda via inline loops: 10x16 glyph cell */
+    if (ch == 'E' || ch == 'F' || ch == 'L' || ch == 'P' || ch == 'R' || ch == 'B' || ch == 'D') {
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < s; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'E' || ch == 'F' || ch == 'P' || ch == 'R' || ch == 'B' || ch == 'D') {
+        for (int y = 0; y < s; y++)
+            for (int x = 0; x < 9; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'E' || ch == 'F' || ch == 'P' || ch == 'R' || ch == 'B') {
+        for (int y = 7; y < 7 + s; y++)
+            for (int x = 0; x < 8; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'E' || ch == 'L' || ch == 'B' || ch == 'D') {
+        for (int y = 14; y < 16; y++)
+            for (int x = 0; x < 9; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'P' || ch == 'R' || ch == 'B') {
+        for (int y = 0; y < 9; y++)
+            for (int x = 8; x < 10; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'B' || ch == 'D') {
+        for (int y = (ch == 'B' ? 7 : 2); y < 15; y++)
+            for (int x = 8; x < 10; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+    if (ch == 'R') {
+        for (int k = 0; k < 7; k++) {
+            buf[(gy + 9 + k) * bw + (gx + 3 + k)] = 15;
+            buf[(gy + 9 + k) * bw + (gx + 4 + k)] = 15;
+        }
+    }
+    if (ch == '.') {
+        for (int y = 13; y < 16; y++)
+            for (int x = 1; x < 4; x++)
+                buf[(gy + y) * bw + (gx + x)] = 15;
+    }
+}
+
+static void draw_rotated_margin_note(
+    kp_canvas_t *pg, int dst_x, int dst_y, const char *line1, const char *line2, int make_ccw
+) {
+    int n1 = (int)strlen(line1);
+    int n2 = line2 ? (int)strlen(line2) : 0;
+    int max_n = (n1 > n2) ? n1 : n2;
+    int hw = max_n * 13 + 8;
+    int hh = line2 ? 42 : 20;
+    uint8_t *hb = (uint8_t *)malloc((size_t)hw * (size_t)hh);
+    uint8_t *rb = (uint8_t *)malloc((size_t)hw * (size_t)hh);
+    KP_CHECK(hb != NULL && rb != NULL);
+    memset(hb, 255, (size_t)hw * (size_t)hh);
+    for (int i = 0; i < n1; i++) {
+        if (line1[i] != ' ') draw_syn_glyph(hb, hw, hh, 4 + i * 13, 2, line1[i]);
+    }
+    if (line2) {
+        for (int i = 0; i < n2; i++) {
+            if (line2[i] != ' ') draw_syn_glyph(hb, hw, hh, 4 + i * 13, 24, line2[i]);
+        }
+    }
+    /* make_ccw == 1 -> rotate 90 CCW (needs rot_dir=1 CW to restore upright)
+     * make_ccw == 0 -> rotate 90 CW  (needs rot_dir=2 CCW to restore upright) */
+    KP_CHECK_EQ(rotate_u8_90(hb, hw, hh, make_ccw ? 2 : 1, rb), 0);
+    int rw = hh, rh = hw;
+    for (int y = 0; y < rh; y++) {
+        if (dst_y + y < 0 || dst_y + y >= pg->h) continue;
+        for (int x = 0; x < rw; x++) {
+            if (dst_x + x < 0 || dst_x + x >= pg->w) continue;
+            if (rb[y * rw + x] < 250) {
+                pg->px[(dst_y + y) * pg->w + (dst_x + x)] = rb[y * rw + x];
+            }
+        }
+    }
+    free(hb);
+    free(rb);
+}
+
+static void test_margin_note_extraction_rotation_reflow_and_negatives(void) {
+    const int W = 1200, H = 1700;
+    const char *l1 = "ERFLBDP EFRBLDP ERFLBDP EFRBLDP ERFLBDP EFRBLDP";
+    const char *l2 = "RLFEPBD RLFEPBD RLFEPBD RLFEPBD RLFEPBD.";
+
+    /* 1) Left-margin 90-CCW 2-line footnote spanning middle+bottom left panels:
+     *    must extract with rot_dir=1 (CW), erase cleanly without touching 2px-away panel border,
+     *    preserve reading order & full-width layout, and emit a crisp reflowed horizontal note card! */
+    kp_canvas_t p1 = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&p1, 510, 40, 1120, 430, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 118, 90, 490, 430, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 670, 460, 1120, 1020, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 118, 460, 650, 700, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 118, 725, 650, 1020, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 670, 1050, 1120, 1620, 4, 210, 15);
+    kp_canvas_draw_panel(&p1, 118, 1050, 650, 1620, 4, 210, 15);
+    /* Place 42px-wide 2-line 90-CCW footnote at x=73..115 (only 3px moat from panel border x=118!) */
+    draw_rotated_margin_note(&p1, 73, 520, l1, l2, 1);
+
+    uint8_t *cleaned = (uint8_t *)malloc((size_t)W * (size_t)H);
+    KP_CHECK(cleaned != NULL);
+    int notes[4 * 6] = {0};
+    int nn = kp_extract_margin_notes_u8(p1.px, cleaned, W, H, notes, 4);
+    KP_CHECK_EQ(nn, 1);
+    KP_CHECK_EQ(notes[4], 0); /* left margin */
+    KP_CHECK_EQ(notes[5], 1); /* rot_dir == 1 (CW restores upright!) */
+    KP_CHECK(notes[0] >= 70 && notes[2] <= 117);
+    /* Erased on cleaned page, while adjacent panel border at x=118 is 100% intact! */
+    int rem_ink = 0;
+    for (int y = notes[1]; y < notes[3]; y++) {
+        for (int x = notes[0]; x < notes[2]; x++) {
+            if (cleaned[y * W + x] < 128) rem_ink++;
+        }
+    }
+    KP_CHECK_EQ(rem_ink, 0);
+    KP_CHECK(cleaned[800 * W + 119] <= 20);
+
+    /* Reflow card composition produces crisp bordered non-blank screen respecting EEGO A4 insets */
+    int ins[4] = {24, 8, 16, 8};
+    uint8_t *card = (uint8_t *)malloc(552u * 768u);
+    KP_CHECK(card != NULL);
+    KP_CHECK_EQ(kp_compose_margin_note_screen_u8(
+        p1.px, W, H, notes[0], notes[1], notes[2], notes[3], notes[5],
+        552, 768, 255, 20, ins, card), 0);
+    int card_ink = 0;
+    for (int y = 0; y < 768; y++) {
+        for (int x = 0; x < 552; x++) {
+            if (card[y * 552 + x] < 180) card_ink++;
+        }
+    }
+    KP_CHECK(card_ink > 1500 && card_ink < 120000);
+    /* Bezel inset rows [0..24) must stay completely clean paper */
+    for (int y = 0; y < 24; y++)
+        for (int x = 0; x < 552; x++)
+            KP_CHECK_EQ(card[y * 552 + x], 255);
+
+    /* End-to-end kp_process_page_u8 must emit panel screens + extracted note card with zero error */
+    kp_config_t cfg;
+    kp_config_default(&cfg);
+    kp_device_preset_t pr;
+    KP_CHECK_EQ(kp_get_device_preset("eego-a4", &pr), 0);
+    cfg.width = pr.width; cfg.height = pr.height;
+    memcpy(cfg.bezel_insets, pr.bezel_insets, sizeof(cfg.bezel_insets));
+    cfg.footer_corner_pad = pr.footer_corner_pad;
+    kp_page_result_t pres;
+    KP_CHECK_EQ(kp_process_page_u8(p1.px, W, H, &cfg, 0, 0, &pres), 0);
+    KP_CHECK(pres.n_screens >= 4);
+    kp_page_result_free(&pres);
+
+    /* 2) Left-margin 90-CW single-line vertical note -> rot_dir=2 (CCW restores upright) */
+    kp_canvas_t p2 = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&p2, 140, 60, 1120, 800, 4, 210, 15);
+    kp_canvas_draw_panel(&p2, 140, 840, 1120, 1620, 4, 210, 15);
+    draw_rotated_margin_note(&p2, 85, 220, l1, NULL, 0);
+    nn = kp_extract_margin_notes_u8(p2.px, NULL, W, H, notes, 4);
+    KP_CHECK_EQ(nn, 1);
+    KP_CHECK_EQ(notes[4], 0);
+    KP_CHECK_EQ(notes[5], 2); /* rot_dir == 2 (CCW restores upright!) */
+
+    /* 3) Right-margin 90-CCW single-line vertical note -> side=1, rot_dir=1 (CW restores upright) */
+    kp_canvas_t p3 = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&p3, 80, 60, 1060, 800, 4, 210, 15);
+    kp_canvas_draw_panel(&p3, 80, 840, 1060, 1620, 4, 210, 15);
+    draw_rotated_margin_note(&p3, 1090, 650, l1, NULL, 1);
+    nn = kp_extract_margin_notes_u8(p3.px, NULL, W, H, notes, 4);
+    KP_CHECK_EQ(nn, 1);
+    KP_CHECK_EQ(notes[4], 1);
+    KP_CHECK_EQ(notes[5], 1);
+
+    /* 4) NEGATIVE: Upright vertically stacked letters ("C H A P T E R") MUST NOT be extracted */
+    kp_canvas_t neg_up = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&neg_up, 150, 60, 1120, 1620, 4, 210, 15);
+    for (int i = 0; i < 18; i++) {
+        draw_syn_glyph(neg_up.px, W, H, 70, 140 + i * 48, "ERFLBDP"[i % 7]);
+    }
+    KP_CHECK_EQ(kp_extract_margin_notes_u8(neg_up.px, NULL, W, H, notes, 4), 0);
+
+    /* 5) NEGATIVE: Protruding narration caption box border MUST NOT be extracted */
+    kp_canvas_t neg_box = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&neg_box, 100, 60, 1060, 1620, 4, 210, 15);
+    kp_canvas_draw_panel(&neg_box, 920, 120, 1120, 520, 4, 255, 15);
+    KP_CHECK_EQ(kp_extract_margin_notes_u8(neg_box.px, NULL, W, H, notes, 4), 0);
+
+    /* 6) NEGATIVE: Dark-background margin page MUST NOT false-trigger */
+    kp_canvas_t neg_dark = kp_canvas_new(W, H, 10);
+    kp_canvas_draw_panel(&neg_dark, 150, 60, 1120, 1620, 4, 60, 240);
+    KP_CHECK_EQ(kp_extract_margin_notes_u8(neg_dark.px, NULL, W, H, notes, 4), 0);
+
+    /* 7) NEGATIVE: Full-bleed screentone/halftone panel reaching x=0 without vertical moat MUST NOT false-trigger */
+    kp_canvas_t neg_tone = kp_canvas_new(W, H, 255);
+    kp_canvas_draw_panel(&neg_tone, 40, 820, 1120, 1620, 4, 210, 15);
+    for (int y = 16; y < 520; y += 6) {
+        for (int x = 0; x < 1120; x += 6) {
+            kp_canvas_fill_rect(&neg_tone, x, y, x + 3, y + 2, 130);
+        }
+    }
+    KP_CHECK_EQ(kp_extract_margin_notes_u8(neg_tone.px, NULL, W, H, notes, 4), 0);
+
+    free(card);
+    free(cleaned);
+    kp_canvas_free(&p1);
+    kp_canvas_free(&p2);
+    kp_canvas_free(&p3);
+    kp_canvas_free(&neg_up);
+    kp_canvas_free(&neg_box);
+    kp_canvas_free(&neg_dark);
+    kp_canvas_free(&neg_tone);
+}
+
 int main(int argc, char **argv) {
     kp_test_init(argc, argv);
     KP_RUN_TEST(test_geom_clusters_and_scanline_partition);
     KP_RUN_TEST(test_rotate90_and_skew_estimation);
     KP_RUN_TEST(test_spread_split_and_bubble_avoidance);
     KP_RUN_TEST(test_folio_pruning_precision_and_recall);
+    KP_RUN_TEST(test_margin_note_extraction_rotation_reflow_and_negatives);
     return kp_test_summary("test_preprocess");
 }

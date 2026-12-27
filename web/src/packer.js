@@ -14,7 +14,9 @@ import {
   trimMargins,
 } from "./image_ops.js";
 import {
+  composeMarginNoteScreenWasm,
   composeScreenWasm,
+  extractMarginNotesU8Wasm,
   splitCleanGuttersWasm as splitCleanGutters,
   estimatePanelMinScalesWasm,
   estimateSkewAngleU8Wasm,
@@ -122,16 +124,32 @@ function resolvePackViewport(config) {
   return { targetW, targetH, insets, visW, visH, footerReserve, packH, descreen };
 }
 
-function preprocessHalf(half, config) {
+function preprocessHalf(half, config, extractNotes = false) {
   if (config.skipBlankPages && isBlankPage(half.gray, half.w, half.h)) return null;
   let pruned = config.prunePageNumbers ? prunePageNumbers(half.gray, half.w, half.h) : half.gray;
   if (config.flatFieldIllumination !== false && isWasmReady()) {
     pruned = flatFieldSpineU8Wasm(pruned, half.w, half.h).gray;
   }
+  const preNoteGray = pruned;
+  let notes = [];
+  if (extractNotes && isWasmReady()) {
+    const ext = extractMarginNotesU8Wasm(pruned, half.w, half.h, 4);
+    pruned = ext.gray;
+    notes = ext.notes;
+  }
   const trimmed = trimMargins(pruned, half.w, half.h, config.marginPad ?? 2);
   const norm = normalizeLevels(trimmed.gray, trimmed.w, trimmed.h);
   if (config.skipBlankPages && isBlankPage(norm, trimmed.w, trimmed.h)) return null;
-  return { gray: norm, w: trimmed.w, h: trimmed.h };
+  return {
+    gray: norm,
+    w: trimmed.w,
+    h: trimmed.h,
+    trimY0: trimmed.box ? trimmed.box[1] : 0,
+    preNoteGray,
+    preNoteW: half.w,
+    preNoteH: half.h,
+    notes,
+  };
 }
 
 function packSmartPanels(g, pw, ph, regs, vp, config) {
@@ -153,10 +171,43 @@ function tryPrepareDeskewedHalf(curGray, curW, curH, bg, config) {
   return trimMargins(rot.gray, rot.w, rot.h, rotPad);
 }
 
-function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut) {
+function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut, prep = null) {
+  const isWholeFallback = packed.length === 1 && packed[0].layout === "whole";
+  if (isWholeFallback && prep && prep.notes && prep.notes.length > 0 && prep.preNoteGray) {
+    const t0 = trimMargins(prep.preNoteGray, prep.preNoteW, prep.preNoteH, config.marginPad ?? 2);
+    const n0 = normalizeLevels(t0.gray, t0.w, t0.h);
+    const bg0 = inferCanvasBg(n0, t0.w, t0.h);
+    const sc0 = Math.min(vp.visW / Math.max(1, t0.w), vp.packH / Math.max(1, t0.h));
+    const scr0 = { regions: [{ box: [0, 0, t0.w, t0.h], polygon: null, mask: null }], layout: "whole", scales: [sc0], zoom: 1.0 };
+    debugPages.push({ gray: n0, w: t0.w, h: t0.h, regions: scr0.regions, bg: bg0 });
+    const canvas0 = composeScreen(n0, t0.w, t0.h, scr0, vp.targetW, vp.targetH, bg0, 0, config.rtl, vp.footerReserve, vp.insets, vp.descreen);
+    screensOut.push({ gray: canvas0, w: vp.targetW, h: vp.targetH, zoom: 1.0, panelCount: 1, debugPageIdx: debugPages.length - 1 });
+    return;
+  }
+
   debugPages.push({ gray: curGray, w: curW, h: curH, regions, bg });
   const debugPageIdx = debugPages.length - 1;
-  for (const scr of packed) {
+  const notes = (prep && Array.isArray(prep.notes)) ? prep.notes : [];
+  const trimY0 = (prep && Number.isFinite(prep.trimY0)) ? prep.trimY0 : 0;
+  const noteAfter = notes.map((nt) => {
+    const ny0 = nt.y0 - trimY0;
+    const ny1 = nt.y1 - trimY0;
+    let bestS = packed.length - 1;
+    let anyOv = false;
+    for (let s = 0; s < packed.length; s++) {
+      for (const rg of packed[s].regions) {
+        if (rg.box[3] >= ny0 && rg.box[1] <= ny1) {
+          bestS = s;
+          anyOv = true;
+          break;
+        }
+      }
+    }
+    return anyOv ? bestS : packed.length - 1;
+  });
+
+  for (let s = 0; s < packed.length; s++) {
+    const scr = packed[s];
     const canvas = composeScreen(
       curGray, curW, curH, scr, vp.targetW, vp.targetH, bg,
       config.panelGap ?? 12, config.rtl, vp.footerReserve, vp.insets, vp.descreen
@@ -169,6 +220,21 @@ function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config,
       panelCount: scr.regions.length,
       debugPageIdx,
     });
+    for (let ni = 0; ni < notes.length; ni++) {
+      if (noteAfter[ni] !== s) continue;
+      const noteCanvas = composeMarginNoteScreenWasm(
+        prep.preNoteGray, prep.preNoteW, prep.preNoteH, notes[ni],
+        vp.targetW, vp.targetH, bg, vp.footerReserve, vp.insets
+      );
+      screensOut.push({
+        gray: noteCanvas,
+        w: vp.targetW,
+        h: vp.targetH,
+        zoom: 1.0,
+        panelCount: 1,
+        debugPageIdx,
+      });
+    }
   }
 }
 
@@ -185,7 +251,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
   const layout = config.layoutMode || "smart_panels";
 
   for (const half of halves) {
-    const prep = preprocessHalf(half, config);
+    const prep = preprocessHalf(half, config, layout === "smart_panels");
     if (!prep) {
       blanksPruned++;
       continue;
@@ -277,7 +343,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
         }
       }
     }
-    emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut);
+    emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut, prep);
   }
 
   return { screens: screensOut, debugPages, blanksPruned };
@@ -299,7 +365,7 @@ export async function processSourceImageToCanvasesAsync(rawGray, rawW, rawH, con
   const detOpts = { rtl: config.rtl, targetW: vp.visW, targetH: vp.packH };
 
   for (const half of halves) {
-    const prep = preprocessHalf(half, config);
+    const prep = preprocessHalf(half, config, true);
     if (!prep) {
       blanksPruned++;
       continue;
@@ -323,7 +389,7 @@ export async function processSourceImageToCanvasesAsync(rawGray, rawW, rawH, con
         }
       }
     }
-    emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut);
+    emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config, debugPages, screensOut, prep);
   }
 
   return { screens: screensOut, debugPages, blanksPruned };

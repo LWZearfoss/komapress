@@ -806,6 +806,38 @@ export function prunePageNumbersU8Wasm(gray, w, h) {
   });
 }
 
+/** C11-WASM outer-margin 90-degree rotated text / footnote extractor. */
+export function extractMarginNotesU8Wasm(gray, w, h, maxNotes = 4) {
+  if (w < 200 || h < 200 || maxNotes <= 0) return { gray, notes: [] };
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  const ex = _wasmExports;
+  const n = assertGrayBuf(gray, w, h, "extractMarginNotesU8Wasm");
+  return withWasmArena(ex, (alloc) => {
+    const pSrc = alloc(n);
+    const pDst = alloc(n);
+    const pNotes = alloc(maxNotes * 6 * 4);
+    new Uint8Array(ex.memory.buffer, pSrc, n).set(gray.subarray(0, n));
+    const rc = ex.kp_extract_margin_notes_u8(pSrc, pDst, w | 0, h | 0, pNotes, maxNotes | 0);
+    if (rc < 0) throw new Error(`kp_extract_margin_notes_u8 failed (rc=${rc})`);
+    if (rc === 0) return { gray, notes: [] };
+    const view = new Int32Array(ex.memory.buffer, pNotes, rc * 6);
+    const notes = [];
+    for (let i = 0; i < rc; i++) {
+      const o = i * 6;
+      notes.push({
+        x0: view[o],
+        y0: view[o + 1],
+        x1: view[o + 2],
+        y1: view[o + 3],
+        side: view[o + 4],
+        rotDir: view[o + 5],
+      });
+    }
+    const cleaned = new Uint8Array(new Uint8Array(ex.memory.buffer, pDst, n));
+    return { gray: cleaned, notes };
+  });
+}
+
 /** Order region objects in natural manga/comic reading order via single-source C11-WASM. */
 export function orderRegionsWasm(regions, rtl = true, pageW = 0, pageH = 0) {
   if (!regions || regions.length <= 1) return regions ? regions.slice() : [];
@@ -1202,6 +1234,30 @@ export function composeScreenWasm(
     } finally {
       if (listBuilt) ex.kp_region_list_free(pList);
     }
+  });
+}
+
+/** Single-source C11-WASM outer-margin rotated footnote card compositor with word-boundary reflow. */
+export function composeMarginNoteScreenWasm(
+  pageGray, pageW, pageH, note, targetW, targetH, bg, bottomReserve = 0, insets = [0, 0, 0, 0]
+) {
+  if (!_wasmExports) throw new Error("WASM module not initialized");
+  assertGrayBuf(pageGray, pageW, pageH, "composeMarginNoteScreenWasm");
+  const ex = _wasmExports;
+  const ins = Array.isArray(insets) && insets.length === 4 ? insets.map(clampNonNegI32) : [0, 0, 0, 0];
+  return withWasmArena(ex, (alloc) => {
+    const pGray = alloc(pageW * pageH);
+    const pOut = alloc(targetW * targetH);
+    const pIns = alloc(16);
+    new Uint8Array(ex.memory.buffer, pGray, pageW * pageH).set(pageGray.subarray(0, pageW * pageH));
+    new Int32Array(ex.memory.buffer, pIns, 4).set(ins);
+    const rc = ex.kp_compose_margin_note_screen_u8(
+      pGray, pageW | 0, pageH | 0,
+      note.x0 | 0, note.y0 | 0, note.x1 | 0, note.y1 | 0, note.rotDir | 0,
+      targetW | 0, targetH | 0, bg | 0, bottomReserve | 0, pIns, pOut
+    );
+    if (rc !== 0) throw new Error(`kp_compose_margin_note_screen_u8 failed (rc=${rc})`);
+    return new Uint8Array(new Uint8Array(ex.memory.buffer, pOut, targetW * targetH));
   });
 }
 

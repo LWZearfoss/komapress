@@ -1151,3 +1151,455 @@ KP_API int kp_smart_split_landscape_halves_u8(
     if (max_boxes >= 2) memcpy(out_boxes4 + 4, bot_b, 4u * sizeof(int));
     return 2;
 }
+
+/* =========================================================================
+ * Extracted Outer-Margin Footnote Card Compositor with Word-Boundary Reflow
+ * ========================================================================= */
+
+typedef struct {
+    int line_idx;
+    int x0;
+    int x1;
+} kp_note_word_t;
+
+static int kp_note_pack_words_greedy(
+    const kp_note_word_t *words,
+    int n_words,
+    int max_w,
+    int word_gap,
+    int *out_line_of_word
+) {
+    int line = 0;
+    int cur_w = 0;
+    for (int i = 0; i < n_words; i++) {
+        int ww = words[i].x1 - words[i].x0;
+        if (cur_w > 0 && cur_w + word_gap + ww > max_w) {
+            line++;
+            cur_w = ww;
+        } else {
+            cur_w = (cur_w == 0) ? ww : (cur_w + word_gap + ww);
+        }
+        if (out_line_of_word) out_line_of_word[i] = line;
+    }
+    return (n_words > 0) ? (line + 1) : 0;
+}
+
+KP_API int kp_compose_margin_note_screen_u8(
+    const uint8_t *page_gray,
+    int page_w,
+    int page_h,
+    int x0,
+    int y0,
+    int x1,
+    int y1,
+    int rot_dir,
+    int target_w,
+    int target_h,
+    int bg,
+    int bottom_reserve,
+    const int *insets4,
+    uint8_t *out_canvas
+) {
+    if (!page_gray || !out_canvas || !valid_dims(page_w, page_h) || !valid_dims(target_w, target_h)) {
+        return -1;
+    }
+    int cx0 = kp_clamp_i(x0, 0, page_w);
+    int cy0 = kp_clamp_i(y0, 0, page_h);
+    int cx1 = kp_clamp_i(x1, cx0, page_w);
+    int cy1 = kp_clamp_i(y1, cy0, page_h);
+    int nw = cx1 - cx0, nh = cy1 - cy0;
+    if (nw <= 0 || nh <= 0) return -1;
+
+    int ins_t = 0, ins_r = 0, ins_b = 0, ins_l = 0;
+    if (insets4) {
+        ins_t = kp_clamp_i(insets4[0], 0, target_h);
+        ins_r = kp_clamp_i(insets4[1], 0, target_w);
+        ins_b = kp_clamp_i(insets4[2], 0, target_h);
+        ins_l = kp_clamp_i(insets4[3], 0, target_w);
+        if (ins_l + ins_r >= target_w) { ins_l = 0; ins_r = 0; }
+        if (ins_t + ins_b >= target_h) { ins_t = 0; ins_b = 0; }
+    }
+    int vis_w = kp_max_i(1, target_w - ins_l - ins_r);
+    int vis_h = kp_max_i(1, target_h - ins_t - ins_b);
+    int b_res = kp_clamp_i(bottom_reserve, 0, vis_h - 1);
+    int avail_h = kp_max_i(1, vis_h - b_res);
+    uint8_t bg_u8 = (uint8_t)kp_clamp_i(bg, 0, 255);
+
+    /* Crop strictly [cx0, cx1) x [cy0, cy1) into a bg-padded strip so adjacent panel borders never leak */
+    int pad = 2;
+    int sw = nw + 2 * pad, sh = nh + 2 * pad;
+    uint8_t *crop = (uint8_t *)malloc((size_t)sw * (size_t)sh);
+    uint8_t *rot_buf = (uint8_t *)malloc((size_t)sw * (size_t)sh);
+    if (!crop || !rot_buf) {
+        free(crop); free(rot_buf);
+        return -1;
+    }
+    memset(crop, bg_u8, (size_t)sw * (size_t)sh);
+    for (int y = 0; y < nh; y++) {
+        memcpy(crop + (size_t)(y + pad) * (size_t)sw + (size_t)pad,
+               page_gray + (size_t)(cy0 + y) * (size_t)page_w + (size_t)cx0,
+               (size_t)nw);
+    }
+    int rdir = (rot_dir == 2) ? 2 : 1;
+    if (rotate_u8_90(crop, sw, sh, rdir, rot_buf) != 0) {
+        free(crop); free(rot_buf);
+        return -1;
+    }
+    free(crop);
+    int rw = sh, rh = sw;
+
+    /* Adaptive ink threshold on rotated strip */
+    int32_t hist[256];
+    memset(hist, 0, sizeof(hist));
+    size_t rpx = (size_t)rw * (size_t)rh;
+    for (size_t i = 0; i < rpx; i++) hist[rot_buf[i]]++;
+    int paper_v = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 75.0));
+    int ink_v = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 2.0));
+    int dark_text = (paper_v >= ink_v + 12) ? 1 : 0;
+    int thr = (paper_v + ink_v) / 2;
+
+    /* Segment horizontal text lines via row ink projection */
+    int *row_cnt = (int *)calloc((size_t)rh, sizeof(int));
+    if (!row_cnt) { free(rot_buf); return -1; }
+    int rpeak = 1;
+    for (int y = 0; y < rh; y++) {
+        const uint8_t *rr = rot_buf + (size_t)y * (size_t)rw;
+        int c = 0;
+        for (int x = 0; x < rw; x++) {
+            int is_ink = dark_text ? ((int)rr[x] < thr) : ((int)rr[x] > thr);
+            c += is_ink;
+        }
+        row_cnt[y] = c;
+        if (c > rpeak) rpeak = c;
+    }
+    int rthr = kp_max_i(2, (rpeak * 10) / 100);
+    int ly0_a[8], ly1_a[8];
+    int n_lines = 0, in_l = 0, cur_y0 = 0;
+    for (int y = 0; y < rh; y++) {
+        if (row_cnt[y] >= rthr && !in_l) { in_l = 1; cur_y0 = y; }
+        else if (row_cnt[y] < rthr && in_l) {
+            if (y - cur_y0 >= 5 && n_lines < 8) {
+                ly0_a[n_lines] = cur_y0; ly1_a[n_lines] = y; n_lines++;
+            }
+            in_l = 0;
+        }
+    }
+    if (in_l && rh - cur_y0 >= 5 && n_lines < 8) {
+        ly0_a[n_lines] = cur_y0; ly1_a[n_lines] = rh; n_lines++;
+    }
+    if (n_lines == 0) {
+        ly0_a[0] = 0; ly1_a[0] = rh; n_lines = 1;
+    }
+
+    int line_h = ly1_a[0] - ly0_a[0];
+    if (n_lines >= 2) {
+        int lhs[8];
+        for (int i = 0; i < n_lines; i++) lhs[i] = ly1_a[i] - ly0_a[i];
+        for (int i = 1; i < n_lines; i++) {
+            int k = lhs[i], j = i - 1;
+            while (j >= 0 && lhs[j] > k) { lhs[j + 1] = lhs[j]; j--; }
+            lhs[j + 1] = k;
+        }
+        line_h = lhs[n_lines / 2];
+    }
+    line_h = kp_max_i(6, line_h);
+
+    /* Split adjacent lines strictly at their minimum-ink valley row (never steal neighbor descenders!) */
+    for (int i = 0; i + 1 < n_lines; i++) {
+        int va = kp_max_i(ly0_a[i] + 2, ly1_a[i] - 1);
+        int vb = kp_min_i(ly1_a[i + 1] - 2, ly0_a[i + 1] + 1);
+        if (va <= vb) {
+            int best_y = (ly1_a[i] + ly0_a[i + 1]) / 2;
+            int best_c = row_cnt[best_y];
+            for (int y = va; y <= vb; y++) {
+                if (row_cnt[y] < best_c) {
+                    best_c = row_cnt[y];
+                    best_y = y;
+                }
+            }
+            ly1_a[i] = kp_min_i(ly1_a[i] + 1, best_y);
+            ly0_a[i + 1] = kp_max_i(ly0_a[i + 1] - 1, best_y + 1);
+        }
+    }
+    if (n_lines > 0) {
+        /* Expand outer top/bottom line edges to full ink extent so sparse mixed-case
+         * ascenders/descenders (e.g. g, j, p, q, y) are NEVER clipped! */
+        int top_ink = ly0_a[0];
+        for (int y = 0; y < ly0_a[0]; y++) {
+            if (row_cnt[y] > 0) { top_ink = y; break; }
+        }
+        int bot_ink = ly1_a[n_lines - 1];
+        for (int y = rh - 1; y >= ly1_a[n_lines - 1]; y--) {
+            if (row_cnt[y] > 0) { bot_ink = y + 1; break; }
+        }
+        ly0_a[0] = kp_max_i(0, top_ink - 1);
+        ly1_a[n_lines - 1] = kp_min_i(rh, bot_ink + 1);
+    }
+    free(row_cnt);
+
+    int card_margin = kp_clamp_i(vis_w / 20, 10, 32);
+    int card_pad = kp_clamp_i(vis_w / 24, 10, 28);
+    int text_w = kp_max_i(32, vis_w - 2 * card_margin - 2 * card_pad);
+    int text_h = kp_max_i(32, avail_h - 2 * card_margin - 2 * card_pad);
+
+    const uint8_t *blk_src = rot_buf;
+    int blk_w = rw, blk_h = rh;
+    uint8_t *reflow_buf = NULL;
+
+    double sc_raw = kp_min_d((double)text_w / (double)rw, (double)text_h / (double)rh);
+    if (sc_raw * (double)line_h < 18.0 && rw > line_h * 10) {
+        /* Word-boundary line reflow so long margin notes render at crisp, legible e-ink size */
+        double target_cap = kp_clamp_d((double)vis_w * 0.044, 20.0, 27.0);
+        int wrap_w = kp_clamp_i(
+            kp_round_half_even_d((double)text_w * (double)line_h / target_cap),
+            kp_max_i(64, line_h * 8),
+            rw
+        );
+        int *col_c = (int *)malloc((size_t)rw * sizeof(int));
+        kp_note_word_t *words = (kp_note_word_t *)malloc(512u * sizeof(kp_note_word_t));
+        int n_words = 0;
+        if (col_c && words) {
+            for (int li = 0; li < n_lines; li++) {
+                int y_a = ly0_a[li], y_b = ly1_a[li];
+                int first_x = rw, last_x = -1;
+                for (int x = 0; x < rw; x++) {
+                    int c = 0;
+                    for (int y = y_a; y < y_b; y++) {
+                        uint8_t px = rot_buf[(size_t)y * (size_t)rw + (size_t)x];
+                        if (dark_text ? ((int)px < thr) : ((int)px > thr)) c++;
+                    }
+                    col_c[x] = c;
+                    if (c > 0) {
+                        if (x < first_x) first_x = x;
+                        last_x = x;
+                    }
+                }
+                if (last_x < first_x) continue;
+
+                /* Bimodal Otsu gap split separating inter-letter kerning from inter-word spaces
+                 * (ignores outlier huge gaps > 2*line_h so punctuation/bullet offsets never skew Otsu). */
+                int base_wgap = kp_max_i(3, kp_round_half_even_d(0.30 * (double)line_h));
+                int max_wgap = kp_max_i(base_wgap, kp_round_half_even_d(0.75 * (double)line_h));
+                int hist_cap = kp_clamp_i(line_h * 2, 16, 63);
+                int gap_hist[64];
+                memset(gap_hist, 0, sizeof(gap_hist));
+                int total_gaps = 0, max_obs_gap = 0;
+                {
+                    int gx = first_x;
+                    while (gx <= last_x) {
+                        while (gx <= last_x && col_c[gx] > 0) gx++;
+                        int gs = gx;
+                        while (gx <= last_x && col_c[gx] == 0) gx++;
+                        if (gx <= last_x) {
+                            int gw = gx - gs;
+                            if (gw >= 1 && gw <= hist_cap) {
+                                gap_hist[gw]++;
+                                total_gaps++;
+                                if (gw > max_obs_gap) max_obs_gap = gw;
+                            }
+                        }
+                    }
+                }
+                int min_wgap = base_wgap;
+                if (total_gaps >= 6 && max_obs_gap >= base_wgap + 2) {
+                    double best_var = -1.0;
+                    int best_t = base_wgap;
+                    double tot_sum = 0.0;
+                    for (int b = 1; b <= max_obs_gap; b++) tot_sum += (double)b * (double)gap_hist[b];
+                    int w0 = 0;
+                    double s0 = 0.0;
+                    for (int t = 1; t < max_obs_gap; t++) {
+                        w0 += gap_hist[t];
+                        s0 += (double)t * (double)gap_hist[t];
+                        int w1 = total_gaps - w0;
+                        if (w0 <= 0 || w1 <= 0) continue;
+                        double m0 = s0 / (double)w0;
+                        double m1 = (tot_sum - s0) / (double)w1;
+                        double bv = (double)w0 * (double)w1 * (m1 - m0) * (m1 - m0);
+                        if (bv > best_var) {
+                            best_var = bv;
+                            best_t = t + 1;
+                        }
+                    }
+                    min_wgap = kp_clamp_i(best_t, base_wgap, max_wgap);
+                }
+                /* If line is wider than wrap_w and has < 2 clean gaps >= min_wgap, relax */
+                if (last_x - first_x + 1 > wrap_w) {
+                    int ngaps = 0, run0 = 0;
+                    for (int x = first_x; x <= last_x; x++) {
+                        if (col_c[x] == 0) run0++;
+                        else { if (run0 >= min_wgap) ngaps++; run0 = 0; }
+                    }
+                    if (ngaps < 2 && min_wgap > 2) min_wgap = kp_max_i(2, base_wgap - 1);
+                }
+
+                int wx0 = first_x, x = first_x;
+                while (x <= last_x && n_words < 500) {
+                    while (x <= last_x && col_c[x] > 0) x++;
+                    int gap_s = x;
+                    while (x <= last_x && col_c[x] == 0) x++;
+                    int gap_w = x - gap_s;
+                    if (gap_w >= min_wgap || x > last_x) {
+                        int wx1 = gap_s;
+                        while (wx1 > wx0 && col_c[wx1 - 1] == 0) wx1--;
+                        while (wx0 < wx1 && col_c[wx0] == 0) wx0++;
+                        if (wx1 > wx0) {
+                            /* If a single chunk still exceeds wrap_w, split at its widest internal gap */
+                            int sub0 = wx0;
+                            while (wx1 - sub0 > wrap_w && n_words < 500) {
+                                int split_hi = kp_min_i(wx1 - 1, sub0 + wrap_w);
+                                int split_lo = sub0 + kp_max_i(16, wrap_w / 3);
+                                int best_x = split_hi, best_c = 1000000;
+                                for (int sx = split_hi; sx >= split_lo; sx--) {
+                                    if (col_c[sx] < best_c) {
+                                        best_c = col_c[sx];
+                                        best_x = sx;
+                                        if (best_c == 0) break;
+                                    }
+                                }
+                                int se = best_x;
+                                while (se > sub0 && col_c[se - 1] == 0) se--;
+                                if (se > sub0) {
+                                    words[n_words].line_idx = li;
+                                    words[n_words].x0 = sub0;
+                                    words[n_words].x1 = se;
+                                    n_words++;
+                                }
+                                sub0 = best_x + 1;
+                                while (sub0 < wx1 && col_c[sub0] == 0) sub0++;
+                            }
+                            if (wx1 > sub0 && n_words < 500) {
+                                words[n_words].line_idx = li;
+                                words[n_words].x0 = sub0;
+                                words[n_words].x1 = wx1;
+                                n_words++;
+                            }
+                        }
+                        wx0 = x;
+                    }
+                }
+            }
+
+            if (n_words >= 2) {
+                int word_gap = kp_max_i(5, kp_round_half_even_d(0.45 * (double)line_h));
+                int line_gap = kp_max_i(6, kp_round_half_even_d(0.50 * (double)line_h));
+                int max_ww = 1, tot_ww = 0;
+                for (int i = 0; i < n_words; i++) {
+                    int ww = words[i].x1 - words[i].x0;
+                    if (ww > max_ww) max_ww = ww;
+                    tot_ww += ww;
+                }
+                int eff_wrap = kp_max_i(wrap_w, max_ww);
+                int *wline = (int *)malloc((size_t)n_words * sizeof(int));
+                if (wline) {
+                    int n_out_l = kp_note_pack_words_greedy(words, n_words, eff_wrap, word_gap, wline);
+                    if (n_out_l >= 2) {
+                        int total_span = tot_ww + kp_max_i(0, n_words - n_out_l) * word_gap;
+                        int bal_w = kp_clamp_i(total_span / n_out_l + line_h * 2, max_ww, eff_wrap);
+                        int n_bal = kp_note_pack_words_greedy(words, n_words, bal_w, word_gap, NULL);
+                        if (n_bal <= n_out_l) {
+                            n_out_l = kp_note_pack_words_greedy(words, n_words, bal_w, word_gap, wline);
+                        }
+                    }
+
+                    int max_line_h = line_h;
+                    for (int li = 0; li < n_lines; li++) {
+                        int lh = ly1_a[li] - ly0_a[li];
+                        if (lh > max_line_h) max_line_h = lh;
+                    }
+                    int rf_w = 1;
+                    for (int ol = 0; ol < n_out_l; ol++) {
+                        int lw_sum = 0;
+                        for (int i = 0; i < n_words; i++) {
+                            if (wline[i] != ol) continue;
+                            int ww = words[i].x1 - words[i].x0;
+                            lw_sum = (lw_sum == 0) ? ww : (lw_sum + word_gap + ww);
+                        }
+                        if (lw_sum > rf_w) rf_w = lw_sum;
+                    }
+                    int rf_h = n_out_l * max_line_h + kp_max_i(0, n_out_l - 1) * line_gap;
+                    size_t rf_px = 0;
+                    if (rf_w > 0 && rf_h > 0 && kp_mul_size((size_t)rf_w, (size_t)rf_h, &rf_px)
+                        && rf_px <= (32u * 1024u * 1024u)) {
+                        reflow_buf = (uint8_t *)malloc(rf_px);
+                        if (reflow_buf) {
+                            memset(reflow_buf, bg_u8, rf_px);
+                            for (int ol = 0; ol < n_out_l; ol++) {
+                                int dst_y = ol * (max_line_h + line_gap);
+                                int dst_x = 0;
+                                for (int i = 0; i < n_words; i++) {
+                                    if (wline[i] != ol) continue;
+                                    int li = words[i].line_idx;
+                                    int wy0 = ly0_a[li], wy1 = ly1_a[li];
+                                    int wh = wy1 - wy0;
+                                    int ww = words[i].x1 - words[i].x0;
+                                    int y_off = dst_y + (max_line_h - wh) / 2;
+                                    for (int r = 0; r < wh; r++) {
+                                        memcpy(reflow_buf + (size_t)(y_off + r) * (size_t)rf_w + (size_t)dst_x,
+                                               rot_buf + (size_t)(wy0 + r) * (size_t)rw + (size_t)words[i].x0,
+                                               (size_t)ww);
+                                    }
+                                    dst_x += ww + word_gap;
+                                }
+                            }
+                            blk_src = reflow_buf;
+                            blk_w = rf_w;
+                            blk_h = rf_h;
+                        }
+                    }
+                    free(wline);
+                }
+            }
+        }
+        free(col_c);
+        free(words);
+    }
+
+    /* Scale text block cleanly into viewport (cap upscale at 2.0x to preserve sharp strokes) */
+    double sc = kp_min_d((double)text_w / (double)blk_w, (double)text_h / (double)blk_h);
+    if (sc > 2.0) sc = 2.0;
+    int dw = kp_clamp_i(kp_round_half_even_d((double)blk_w * sc), 1, text_w);
+    int dh = kp_clamp_i(kp_round_half_even_d((double)blk_h * sc), 1, text_h);
+
+    uint8_t *scaled = (uint8_t *)malloc((size_t)dw * (size_t)dh);
+    if (!scaled) {
+        free(reflow_buf);
+        free(rot_buf);
+        return -1;
+    }
+    int rrc = resize_u8_separable(blk_src, blk_w, blk_w, blk_h, scaled, dw, dw, dh, 1);
+    free(reflow_buf);
+    free(rot_buf);
+    if (rrc != 0) {
+        free(scaled);
+        return -1;
+    }
+
+    memset(out_canvas, bg_u8, (size_t)target_w * (size_t)target_h);
+    int ox = ins_l + (vis_w - dw) / 2;
+    int oy = ins_t + (avail_h - dh) / 2;
+    for (int y = 0; y < dh; y++) {
+        memcpy(out_canvas + (size_t)(oy + y) * (size_t)target_w + (size_t)ox,
+               scaled + (size_t)y * (size_t)dw,
+               (size_t)dw);
+    }
+    free(scaled);
+
+    /* Subtle 1px hairline footnote card border around padded text block */
+    int fx0 = kp_max_i(ins_l + 4, ox - card_pad);
+    int fy0 = kp_max_i(ins_t + 4, oy - card_pad);
+    int fx1 = kp_min_i(target_w - ins_r - 5, ox + dw + card_pad - 1);
+    int fy1 = kp_min_i(ins_t + avail_h - 5, oy + dh + card_pad - 1);
+    if (fx1 - fx0 >= 8 && fy1 - fy0 >= 8) {
+        uint8_t bv = (bg_u8 >= 128u) ? 72u : 184u;
+        for (int x = fx0; x <= fx1; x++) {
+            out_canvas[(size_t)fy0 * (size_t)target_w + (size_t)x] = bv;
+            out_canvas[(size_t)fy1 * (size_t)target_w + (size_t)x] = bv;
+        }
+        for (int y = fy0; y <= fy1; y++) {
+            out_canvas[(size_t)y * (size_t)target_w + (size_t)fx0] = bv;
+            out_canvas[(size_t)y * (size_t)target_w + (size_t)fx1] = bv;
+        }
+    }
+    return 0;
+}

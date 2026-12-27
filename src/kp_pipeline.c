@@ -146,7 +146,7 @@ static int kp_append_i32(char *buf, int cap, int pos, int32_t v) {
 KP_API int kp_config_cache_signature(const kp_config_t *cfg, char *out_buf, int max_bytes) {
     if (!cfg || !out_buf || max_bytes < 16) return -1;
     int p = 0;
-    p = kp_append_str(out_buf, max_bytes, p, "kp9:");
+    p = kp_append_str(out_buf, max_bytes, p, "kp10:");
     p = kp_append_i32(out_buf, max_bytes, p, cfg->width);
     p = kp_append_str(out_buf, max_bytes, p, "x");
     p = kp_append_i32(out_buf, max_bytes, p, cfg->height);
@@ -947,30 +947,56 @@ KP_API int kp_process_page_with_detector_u8(
             else free(tmp);
         }
 
+        int half_is_cover = (is_cover && hi == 0) ? 1 : 0;
+
+        /* Extract confirmed 90-degree rotated outer-margin footnotes in smart_panels mode
+         * (skipped on covers so cover art is untouched; reverted if page stays whole-page). */
+        const uint8_t *pre_note_cur = cur;
+        uint8_t *note_clean_owned = NULL;
+        int notes6[4 * 6];
+        int n_notes = 0;
+        if (cfg->layout_mode == 0 && !(cfg->keep_cover_upright && half_is_cover)
+            && !(cfg->spread_mode == 2 && is_wide_unsplit && cfg->width < cfg->height && (double)hw > (double)hh * 1.15)) {
+            uint8_t *tmp = (uint8_t *)malloc((size_t)hw * (size_t)hh);
+            if (!tmp) { free(ff_owned); free(pruned_owned); free(half_owned); rc = -1; break; }
+            int mrc = kp_extract_margin_notes_u8(cur, tmp, hw, hh, notes6, 4);
+            if (mrc > 0) {
+                n_notes = mrc;
+                note_clean_owned = tmp;
+                cur = tmp;
+            } else {
+                free(tmp);
+            }
+        }
+
         int tbox[4] = {0, 0, hw, hh};
         int trc = trim_margins_box_u8(cur, hw, hh, 1.5f, cfg->margin_pad, tbox);
         uint8_t *trim_owned = NULL;
         int bw = hw, bh = hh;
         if (trc == 1) {
             trim_owned = kp_crop_copy_u8(cur, hw, tbox[0], tbox[1], tbox[2], tbox[3]);
-            if (!trim_owned) { free(ff_owned); free(pruned_owned); free(half_owned); rc = -1; break; }
+            if (!trim_owned) {
+                free(note_clean_owned); free(ff_owned); free(pruned_owned); free(half_owned);
+                rc = -1; break;
+            }
             cur = trim_owned;
             bw = tbox[2] - tbox[0];
             bh = tbox[3] - tbox[1];
         }
 
         uint8_t *norm_owned = (uint8_t *)malloc((size_t)bw * (size_t)bh);
-        if (!norm_owned) { free(trim_owned); free(ff_owned); free(pruned_owned); free(half_owned); rc = -1; break; }
+        if (!norm_owned) {
+            free(trim_owned); free(note_clean_owned); free(ff_owned); free(pruned_owned); free(half_owned);
+            rc = -1; break;
+        }
         int nrc = normalize_levels_u8(cur, norm_owned, bw, bh);
         const uint8_t *bp = (nrc == 1) ? norm_owned : cur;
 
         if (cfg->skip_blank_pages && is_blank_page_u8(bp, bw, bh) == 1) {
             blanks_pruned++;
-            free(norm_owned); free(trim_owned); free(ff_owned); free(pruned_owned); free(half_owned);
+            free(norm_owned); free(trim_owned); free(note_clean_owned); free(ff_owned); free(pruned_owned); free(half_owned);
             continue;
         }
-
-        int half_is_cover = (is_cover && hi == 0) ? 1 : 0;
 
         /* 1. Auto-rotate unsplit double-page spread */
         if (cfg->spread_mode == 2 && is_wide_unsplit && !(cfg->keep_cover_upright && half_is_cover)
@@ -1089,12 +1115,50 @@ KP_API int kp_process_page_with_detector_u8(
                         if (!cv) {
                             rc = -1;
                         } else if (n_scr == 0) {
-                            float bsc = (float)kp_min_d((double)vis_w / (double)kp_max_i(1, cur_bw), (double)pack_h / (double)kp_max_i(1, cur_bh));
-                            if (kp_single_region_compose(cur_bp, cur_bw, cur_bh, 0, 0, cur_bw, cur_bh, bsc, 0, cfg->rtl, cfg->width, cfg->height, bg_v, footer_res, eff_ins, cfg->descreen_halftones, cv) != 0
+                            /* Whole-page fallback: preserve unmodified pre-note page if notes were extracted */
+                            const uint8_t *wp_src = cur_bp;
+                            int wp_w = cur_bw, wp_h = cur_bh, wp_bg = bg_v;
+                            uint8_t *wp_trim = NULL, *wp_norm = NULL;
+                            if (n_notes > 0 && pre_note_cur) {
+                                int ptb[4] = {0, 0, hw, hh};
+                                const uint8_t *pcur = pre_note_cur;
+                                int pw0 = hw, ph0 = hh;
+                                if (trim_margins_box_u8(pre_note_cur, hw, hh, 1.5f, cfg->margin_pad, ptb) == 1) {
+                                    wp_trim = kp_crop_copy_u8(pre_note_cur, hw, ptb[0], ptb[1], ptb[2], ptb[3]);
+                                    if (wp_trim) { pcur = wp_trim; pw0 = ptb[2] - ptb[0]; ph0 = ptb[3] - ptb[1]; }
+                                }
+                                wp_norm = (uint8_t *)malloc((size_t)pw0 * (size_t)ph0);
+                                if (wp_norm && normalize_levels_u8(pcur, wp_norm, pw0, ph0) == 1) wp_src = wp_norm;
+                                else wp_src = pcur;
+                                wp_w = pw0; wp_h = ph0;
+                                wp_bg = infer_canvas_bg_u8(wp_src, wp_w, wp_h);
+                            }
+                            float bsc = (float)kp_min_d((double)vis_w / (double)kp_max_i(1, wp_w), (double)pack_h / (double)kp_max_i(1, wp_h));
+                            if (kp_single_region_compose(wp_src, wp_w, wp_h, 0, 0, wp_w, wp_h, bsc, 0, cfg->rtl, cfg->width, cfg->height, wp_bg, footer_res, eff_ins, cfg->descreen_halftones, cv) != 0
                                 || kp_page_acc_push(&acc, cv, cfg->width, cfg->height, 0, 0, cfg, render_blobs) != 0) {
                                 rc = -1;
                             }
+                            free(wp_norm);
+                            free(wp_trim);
                         } else {
+                            /* Place each extracted outer-margin note immediately after the last screen
+                             * whose panels vertically overlap the note's original page vertical span. */
+                            int note_after[4];
+                            for (int ni = 0; ni < n_notes; ni++) {
+                                int ny0 = notes6[ni * 6 + 1] - tbox[1];
+                                int ny1 = notes6[ni * 6 + 3] - tbox[1];
+                                int best_s = n_scr - 1;
+                                int any_ov = 0;
+                                for (int s = 0; s < n_scr; s++) {
+                                    int hit = 0;
+                                    for (int j = 0; j < sc_ct[s]; j++) {
+                                        const kp_region_t *rg = &rlist.regions[sc_st[s] + j];
+                                        if ((int)rg->y1 >= ny0 && (int)rg->y0 <= ny1) { hit = 1; break; }
+                                    }
+                                    if (hit) { best_s = s; any_ov = 1; }
+                                }
+                                note_after[ni] = any_ov ? best_s : (n_scr - 1);
+                            }
                             for (int s = 0; s < n_scr && rc == 0; s++) {
                                 if (kp_compose_screen_u8(
                                         cur_bp, cur_bw, cur_bh, &rlist, sc_st[s], sc_ct[s],
@@ -1102,6 +1166,19 @@ KP_API int kp_process_page_with_detector_u8(
                                         cfg->panel_gap, bg_v, footer_res, eff_ins, cfg->descreen_halftones, cv) != 0
                                     || kp_page_acc_push(&acc, cv, cfg->width, cfg->height, 0, sc_ly[s], cfg, render_blobs) != 0) {
                                     rc = -1;
+                                    break;
+                                }
+                                for (int ni = 0; ni < n_notes && rc == 0; ni++) {
+                                    if (note_after[ni] != s) continue;
+                                    if (kp_compose_margin_note_screen_u8(
+                                            pre_note_cur, hw, hh,
+                                            notes6[ni * 6 + 0], notes6[ni * 6 + 1],
+                                            notes6[ni * 6 + 2], notes6[ni * 6 + 3],
+                                            notes6[ni * 6 + 5],
+                                            cfg->width, cfg->height, bg_v, footer_res, eff_ins, cv) != 0
+                                        || kp_page_acc_push(&acc, cv, cfg->width, cfg->height, 0, 1, cfg, render_blobs) != 0) {
+                                        rc = -1;
+                                    }
                                 }
                             }
                         }
@@ -1162,7 +1239,7 @@ KP_API int kp_process_page_with_detector_u8(
             free(cv);
         }
 
-        free(norm_owned); free(trim_owned); free(ff_owned); free(pruned_owned); free(half_owned);
+        free(norm_owned); free(trim_owned); free(note_clean_owned); free(ff_owned); free(pruned_owned); free(half_owned);
     }
 
     if (rc != 0) {

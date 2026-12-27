@@ -44,10 +44,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Install Z3, cvc5, CBMC & Lean 4
+      - name: Install Z3, cvc5, CBMC 6.11 & Lean 4
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gcc z3 cvc5 cbmc curl
+          sudo apt-get install -y -qq --no-install-recommends gcc z3 cvc5 curl
+          curl -fsSL https://github.com/diffblue/cbmc/releases/download/cbmc-6.11.0/ubuntu-24.04-cbmc-6.11.0-Linux.deb -o /tmp/cbmc.deb
+          sudo apt-get install -y -qq /tmp/cbmc.deb
+          rm -f /tmp/cbmc.deb
+          cbmc --version
           curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Layer 1 Lean 4 proofs

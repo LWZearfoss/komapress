@@ -1870,6 +1870,20 @@ KP_API int kp_audit_page_with_detector_u8(
             if (flat_field_spine_u8(pruned, tmp, hw, hh) == 1) { ff_owned = tmp; pre_trim = tmp; }
             else free(tmp);
         }
+        int half_is_cover_pre = (is_cover && hi == 0) ? 1 : 0;
+        if (cfg->layout_mode == 0 && !(cfg->keep_cover_upright && half_is_cover_pre)
+            && !(cfg->spread_mode == 2 && is_wide_unsplit && cfg->width < cfg->height && (double)hw > (double)hh * 1.15)) {
+            int notes6[4 * 6];
+            uint8_t *tmp = (uint8_t *)malloc((size_t)hw * (size_t)hh);
+            if (!tmp) { free(ff_owned); free(pruned_owned); free(half_owned); return -1; }
+            if (kp_extract_margin_notes_u8(pre_trim, tmp, hw, hh, notes6, 4) > 0) {
+                free(ff_owned);
+                ff_owned = tmp;
+                pre_trim = tmp;
+            } else {
+                free(tmp);
+            }
+        }
 
         int tbox[4] = {0, 0, hw, hh};
         int trc = trim_margins_box_u8(pre_trim, hw, hh, 1.5f, cfg->margin_pad, tbox);
