@@ -805,6 +805,52 @@ static int kp_single_region_compose(
     );
 }
 
+static int kp_emit_whole_fallback(
+    kp_page_acc_t *acc,
+    const kp_config_t *cfg,
+    int render_blobs,
+    const uint8_t *cur_bp,
+    int cur_bw,
+    int cur_bh,
+    int bg_v,
+    int n_notes,
+    const uint8_t *pre_note_cur,
+    int hw,
+    int hh,
+    int vis_w,
+    int pack_h,
+    int footer_res,
+    const int eff_ins[4],
+    uint8_t *cv
+) {
+    const uint8_t *wp_src = cur_bp;
+    int wp_w = cur_bw, wp_h = cur_bh, wp_bg = bg_v;
+    uint8_t *wp_trim = NULL, *wp_norm = NULL;
+    if (n_notes > 0 && pre_note_cur) {
+        int ptb[4] = {0, 0, hw, hh};
+        const uint8_t *pcur = pre_note_cur;
+        int pw0 = hw, ph0 = hh;
+        if (trim_margins_box_u8(pre_note_cur, hw, hh, 1.5f, cfg->margin_pad, ptb) == 1) {
+            wp_trim = kp_crop_copy_u8(pre_note_cur, hw, ptb[0], ptb[1], ptb[2], ptb[3]);
+            if (wp_trim) { pcur = wp_trim; pw0 = ptb[2] - ptb[0]; ph0 = ptb[3] - ptb[1]; }
+        }
+        wp_norm = (uint8_t *)malloc((size_t)pw0 * (size_t)ph0);
+        if (wp_norm && normalize_levels_u8(pcur, wp_norm, pw0, ph0) == 1) wp_src = wp_norm;
+        else wp_src = pcur;
+        wp_w = pw0; wp_h = ph0;
+        wp_bg = infer_canvas_bg_u8(wp_src, wp_w, wp_h);
+    }
+    float bsc = (float)kp_min_d((double)vis_w / (double)kp_max_i(1, wp_w), (double)pack_h / (double)kp_max_i(1, wp_h));
+    int rc = kp_single_region_compose(
+        wp_src, wp_w, wp_h, 0, 0, wp_w, wp_h, bsc, 0, cfg->rtl,
+        cfg->width, cfg->height, wp_bg, footer_res, eff_ins, cfg->descreen_halftones, cv
+    );
+    free(wp_norm);
+    free(wp_trim);
+    if (rc != 0) return -1;
+    return kp_page_acc_push(acc, cv, cfg->width, cfg->height, 0, 0, cfg, render_blobs);
+}
+
 static int kp_pack_with_typo(
     const uint8_t *bp, int bw, int bh, const kp_region_list_t *rlist,
     const kp_config_t *cfg, int vis_w, int pack_h,
@@ -1115,31 +1161,11 @@ KP_API int kp_process_page_with_detector_u8(
                         if (!cv) {
                             rc = -1;
                         } else if (n_scr == 0) {
-                            /* Whole-page fallback: preserve unmodified pre-note page if notes were extracted */
-                            const uint8_t *wp_src = cur_bp;
-                            int wp_w = cur_bw, wp_h = cur_bh, wp_bg = bg_v;
-                            uint8_t *wp_trim = NULL, *wp_norm = NULL;
-                            if (n_notes > 0 && pre_note_cur) {
-                                int ptb[4] = {0, 0, hw, hh};
-                                const uint8_t *pcur = pre_note_cur;
-                                int pw0 = hw, ph0 = hh;
-                                if (trim_margins_box_u8(pre_note_cur, hw, hh, 1.5f, cfg->margin_pad, ptb) == 1) {
-                                    wp_trim = kp_crop_copy_u8(pre_note_cur, hw, ptb[0], ptb[1], ptb[2], ptb[3]);
-                                    if (wp_trim) { pcur = wp_trim; pw0 = ptb[2] - ptb[0]; ph0 = ptb[3] - ptb[1]; }
-                                }
-                                wp_norm = (uint8_t *)malloc((size_t)pw0 * (size_t)ph0);
-                                if (wp_norm && normalize_levels_u8(pcur, wp_norm, pw0, ph0) == 1) wp_src = wp_norm;
-                                else wp_src = pcur;
-                                wp_w = pw0; wp_h = ph0;
-                                wp_bg = infer_canvas_bg_u8(wp_src, wp_w, wp_h);
-                            }
-                            float bsc = (float)kp_min_d((double)vis_w / (double)kp_max_i(1, wp_w), (double)pack_h / (double)kp_max_i(1, wp_h));
-                            if (kp_single_region_compose(wp_src, wp_w, wp_h, 0, 0, wp_w, wp_h, bsc, 0, cfg->rtl, cfg->width, cfg->height, wp_bg, footer_res, eff_ins, cfg->descreen_halftones, cv) != 0
-                                || kp_page_acc_push(&acc, cv, cfg->width, cfg->height, 0, 0, cfg, render_blobs) != 0) {
+                            if (kp_emit_whole_fallback(
+                                    &acc, cfg, render_blobs, cur_bp, cur_bw, cur_bh, bg_v,
+                                    n_notes, pre_note_cur, hw, hh, vis_w, pack_h, footer_res, eff_ins, cv) != 0) {
                                 rc = -1;
                             }
-                            free(wp_norm);
-                            free(wp_trim);
                         } else {
                             /* Place each extracted outer-margin note immediately after the last screen
                              * whose panels vertically overlap the note's original page vertical span. */
