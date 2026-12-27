@@ -1,9 +1,16 @@
-/** Dedicated Web Worker running C11 eink_fast.wasm + Smart-Panel DP + container export off the main thread. */
+/** Dedicated Web Worker running C11 komapress.wasm + Hybrid RTMDet-Ins + Smart-Panel DP off the main thread. */
 
 import { buildCbzVolume, buildEpubVolume, buildXtcVolume, decodePageBlobToRgba } from "./formats.js";
 import { decodeImageBytesToGray } from "./image_ops.js";
+import {
+  detectPanelRegionsHybrid,
+  ensureMlSession,
+  getActiveMlProvider,
+  probeBrowserAccelerators,
+  resetMlSession,
+} from "./hybrid_detector.js";
 import { stampOverlayOnBlob } from "./overlay.js";
-import { processSourceImageToCanvases } from "./packer.js";
+import { processSourceImageToCanvases, processSourceImageToCanvasesAsync } from "./packer.js";
 import { getWasmInfo, initWasm, renderCanvasToPageWasm } from "./wasm.js";
 import { extractArchivePages, naturalCompare } from "./zip.js";
 
@@ -251,6 +258,37 @@ async function handleRender(config) {
     ? (config.landscapeRotation || "cw")
     : null;
 
+  const useHybridMl = (config.layoutMode || "smart_panels") === "smart_panels";
+  let neuralActive = false;
+  let neuralLabel = "";
+  if (useHybridMl) {
+    try {
+      const state = await ensureMlSession({
+        onProgress: (text, current, total) => {
+          if (gen !== _renderGen) return;
+          self.postMessage({ type: "progress", phase: "ml_init", current, total, text });
+        },
+      });
+      if (gen !== _renderGen) return;
+      neuralActive = true;
+      neuralLabel = state.providerLabel;
+      self.postMessage({
+        type: "ml_status",
+        active: true,
+        provider: state.providerLabel,
+        fromCache: !!state.fromCache,
+      });
+    } catch (mlErr) {
+      if (gen !== _renderGen) return;
+      neuralActive = false;
+      self.postMessage({
+        type: "ml_status",
+        active: false,
+        offlineReason: mlErr?.message || String(mlErr),
+      });
+    }
+  }
+
   // Build deterministic flat task list across chapters for optional multi-worker parallel render
   const flatTasks = [];
   for (let ci = 0; ci < chaptersSnapshot.length; ci++) {
@@ -260,7 +298,7 @@ async function handleRender(config) {
   }
 
   let parallelResults = null;
-  if (flatTasks.length >= 4) {
+  if (!neuralActive && flatTasks.length >= 4) {
     try {
       parallelResults = await renderPagesParallel(flatTasks, config, gen, (done, tot) => {
         if (gen !== _renderGen) return;
@@ -313,18 +351,40 @@ async function handleRender(config) {
       for (const p of ch.pages) {
         if (gen !== _renderGen) return;
         processedPages++;
+        const engineLabel = neuralActive ? `RTMDet-Ins (${neuralLabel}) + C11 Variational` : "C11 WASM Structural";
         self.postMessage({
           type: "progress",
           phase: "render",
           current: processedPages,
           total: totalSourcePages,
-          text: `Smart-Panel + C11 WASM (${processedPages}/${totalSourcePages})...`,
+          text: `${engineLabel} (${processedPages}/${totalSourcePages})...`,
         });
 
-        const { screens, debugPages, blanksPruned: bp } = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+        let pageOut;
+        if (neuralActive) {
+          try {
+            pageOut = await processSourceImageToCanvasesAsync(p.gray, p.w, p.h, config, detectPanelRegionsHybrid);
+          } catch (rtErr) {
+            resetMlSession();
+            neuralActive = false;
+            self.postMessage({
+              type: "ml_status",
+              active: false,
+              offlineReason: rtErr?.message || String(rtErr),
+            });
+            pageOut = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+          }
+        } else {
+          pageOut = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+        }
+        const { screens, debugPages, blanksPruned: bp } = pageOut;
+        if (gen !== _renderGen) return;
         blanksPruned += bp || 0;
         for (const scr of screens) {
-          const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
+          const usePostDitherRot = Boolean(landRot && scr.visualGray && scr.visualW && scr.visualH);
+          const { blob, elapsedMs } = usePostDitherRot
+            ? renderCanvasToPageWasm(scr.visualGray, scr.visualW, scr.visualH, config, scr.w, scr.h, landRot)
+            : renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
           wasmTotalMs += elapsedMs;
           chOut.screens.push(scr);
           chOut.blobs.push(blob);
@@ -491,7 +551,12 @@ self.onmessage = async (ev) => {
     if (msg.type === "init") {
       try {
         await initWasm();
-        self.postMessage({ type: "ready", ...getWasmInfo() });
+        self.postMessage({
+          type: "ready",
+          ...getWasmInfo(),
+          accelerators: probeBrowserAccelerators(),
+          mlProvider: getActiveMlProvider(),
+        });
       } catch (initErr) {
         self.postMessage({ type: "init_error", message: initErr?.message || String(initErr) });
       }

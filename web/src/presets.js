@@ -1,7 +1,5 @@
 /** Built-in e-ink device presets, optimal per-device defaults, and encoder configuration. */
 
-export const WEBTOON_ASPECT_RATIO = 2.65;
-
 const CROSSPOINT_DEFAULTS = Object.freeze({
   format: "xtc",
   bitDepth: 1,

@@ -174,8 +174,15 @@ export function openZip(buffer) {
   }
   if (eocd < 0) throw new Error("Invalid ZIP/CBZ/EPUB archive (missing central directory).");
 
-  const cdCount = dv.getUint16(eocd + 10, true);
-  const cdOffset = dv.getUint32(eocd + 16, true);
+  let cdCount = dv.getUint16(eocd + 10, true);
+  let cdOffset = dv.getUint32(eocd + 16, true);
+  if ((cdCount === 0xffff || cdOffset === 0xffffffff) && eocd >= 20 && dv.getUint32(eocd - 20, true) === 0x07064b50) {
+    const z64Off = Number(dv.getBigUint64(eocd - 12, true));
+    if (z64Off >= 0 && z64Off + 56 <= u8.length && dv.getUint32(z64Off, true) === 0x06064b50) {
+      cdCount = Number(dv.getBigUint64(z64Off + 32, true));
+      cdOffset = Number(dv.getBigUint64(z64Off + 48, true));
+    }
+  }
   const td = new TextDecoder("utf-8");
   const entries = new Map();
   const allEntries = [];
@@ -184,12 +191,30 @@ export function openZip(buffer) {
   for (let i = 0; i < cdCount && pos + 46 <= u8.length; i++) {
     if (dv.getUint32(pos, true) !== 0x02014b50) break;
     const method = dv.getUint16(pos + 10, true);
-    const compSize = dv.getUint32(pos + 20, true);
-    const uncompSize = dv.getUint32(pos + 24, true);
+    let compSize = dv.getUint32(pos + 20, true);
+    let uncompSize = dv.getUint32(pos + 24, true);
     const nameLen = dv.getUint16(pos + 28, true);
     const extraLen = dv.getUint16(pos + 30, true);
     const commentLen = dv.getUint16(pos + 32, true);
-    const localOff = dv.getUint32(pos + 42, true);
+    let localOff = dv.getUint32(pos + 42, true);
+    if (pos + 46 + nameLen + extraLen + commentLen > u8.length) break;
+    if (compSize === 0xffffffff || uncompSize === 0xffffffff || localOff === 0xffffffff) {
+      let ep = pos + 46 + nameLen;
+      const eend = ep + extraLen;
+      while (ep + 4 <= eend) {
+        const tag = dv.getUint16(ep, true);
+        const sz = dv.getUint16(ep + 2, true);
+        ep += 4;
+        if (ep + sz > eend) break;
+        if (tag === 0x0001) {
+          let q = ep;
+          if (uncompSize === 0xffffffff && q + 8 <= ep + sz) { uncompSize = Number(dv.getBigUint64(q, true)); q += 8; }
+          if (compSize === 0xffffffff && q + 8 <= ep + sz) { compSize = Number(dv.getBigUint64(q, true)); q += 8; }
+          if (localOff === 0xffffffff && q + 8 <= ep + sz) { localOff = Number(dv.getBigUint64(q, true)); }
+        }
+        ep += sz;
+      }
+    }
     const name = td.decode(u8.subarray(pos + 46, pos + 46 + nameLen));
     pos += 46 + nameLen + extraLen + commentLen;
 
@@ -367,6 +392,9 @@ export async function extractArchivePages(buffer, filename = "") {
  * Build a spec-compliant ZIP archive from [{ name: string, data: Uint8Array, store?: boolean }].
  */
 export async function buildZip(files) {
+  if (files.length > 0xffff) {
+    throw new RangeError(`ZIP archive exceeds 65535 entry limit (got ${files.length})`);
+  }
   const te = new TextEncoder();
   const localParts = [];
   const centralParts = [];
@@ -420,6 +448,9 @@ export async function buildZip(files) {
 
   let cdSize = 0;
   for (const c of centralParts) cdSize += c.length;
+  if (offset > 0xffffffff || cdSize > 0xffffffff) {
+    throw new RangeError("ZIP archive exceeds 4 GiB standard ZIP32 offset limit");
+  }
 
   const eocd = new Uint8Array(22);
   const edv = new DataView(eocd.buffer);

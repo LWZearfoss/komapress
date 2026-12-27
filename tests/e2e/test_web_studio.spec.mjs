@@ -107,6 +107,11 @@ try {
   const context = await browser.newContext({ acceptDownloads: true, viewport: { width: 1400, height: 920 } });
   const page = await context.newPage();
 
+  // Keep local E2E deterministic and offline-fast (never depend on external CDN/HuggingFace reachability)
+  await context.route(/^https?:\/\/(?!127\.0\.0\.1|localhost)/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/octet-stream", body: Buffer.alloc(0) })
+  );
+
   const errors = [];
   page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
   page.on("console", (msg) => {

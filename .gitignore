@@ -1,23 +1,16 @@
-# Python & build artifacts
-__pycache__/
-*.py[cod]
-*$py.class
+# Build artifacts
+build/
+dist/
+*.o
+*.a
 *.so
 *.dylib
 *.dll
-*.pyd
-build/
-dist/
-*.egg-info/
-.eggs/
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.hypothesis/
-.venv/
-venv/
+*.exe
+*.plist
 
-# Never commit comics, manga archives, or rendered books
+# Never commit comics, manga archives, model weights, or rendered books
+*.onnx
 *.cbz
 *.cbr
 *.cb7
@@ -34,6 +27,9 @@ venv/
 !web/demo/black_jack_p17.jpg
 *.jpeg
 *.webp
+
+# Node / local test tooling
+node_modules/
 
 # OS / editor
 .DS_Store

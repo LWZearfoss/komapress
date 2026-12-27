@@ -20,8 +20,14 @@ self.onmessage = async (ev) => {
     const blobs = [];
     let wasmMs = 0;
     const transfers = [];
+    const landRot = (config.layoutMode === "landscape_halves" && config.width < config.height)
+      ? (config.landscapeRotation || "cw")
+      : null;
     for (const scr of screens) {
-      const { blob, elapsedMs } = renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
+      const usePostDitherRot = Boolean(landRot && scr.visualGray && scr.visualW && scr.visualH);
+      const { blob, elapsedMs } = usePostDitherRot
+        ? renderCanvasToPageWasm(scr.visualGray, scr.visualW, scr.visualH, config, scr.w, scr.h, landRot)
+        : renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
       wasmMs += elapsedMs;
       blobs.push(blob);
       transfers.push(blob.buffer, scr.gray.buffer);

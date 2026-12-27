@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v3.0.0 static WebAssembly studio. */
+/** Main UI controller for komapress v4.0.0 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,
@@ -37,8 +37,6 @@ const els = {
   optSkipBlank: document.getElementById("optSkipBlank"),
   optPruneFolios: document.getElementById("optPruneFolios"),
   optSplitSpreads: document.getElementById("optSplitSpreads"),
-  optDiagonalRow: document.getElementById("optDiagonalRow"),
-  optDiagonal: document.getElementById("optDiagonal"),
   optProgressBar: document.getElementById("optProgressBar"),
   optPageNumbers: document.getElementById("optPageNumbers"),
   optBezelSafeRow: document.getElementById("optBezelSafeRow"),
@@ -68,8 +66,6 @@ const els = {
   panelGapVal: document.getElementById("panelGapVal"),
   marginPadInput: document.getElementById("marginPadInput"),
   marginPadVal: document.getElementById("marginPadVal"),
-  optSplitWideRow: document.getElementById("optSplitWideRow"),
-  optSplitWide: document.getElementById("optSplitWide"),
   optThumbnailRow: document.getElementById("optThumbnailRow"),
   optThumbnail: document.getElementById("optThumbnail"),
   resetPresetBtn: document.getElementById("resetPresetBtn"),
@@ -126,6 +122,9 @@ let desiredIdx = 0;
 let lastEstBytes = 0;
 let rerenderTimer = null;
 let dragDepth = 0;
+let browserAccels = { webnn: false, webgpu: false, wasmSimd: true };
+let activeMlProvider = null;
+let wasmBaseBadge = "C11 WASM SIMD";
 
 function formatBytes(n) {
   if (!n || n <= 0) return "0 KB";
@@ -217,10 +216,6 @@ function updateDeviceAndControlStates() {
   const isSmart = layout === "smart_panels";
   const isLandscape = layout === "landscape_halves";
   els.landscapeRotField.classList.toggle("hidden", !isLandscape);
-  els.optDiagonal.disabled = !isSmart;
-  els.optDiagonalRow.classList.toggle("is-disabled", !isSmart);
-  els.optSplitWide.disabled = !isSmart;
-  els.optSplitWideRow.classList.toggle("is-disabled", !isSmart);
   els.smartPackingControls.classList.toggle("is-disabled", !isSmart);
   els.targetZoomInput.disabled = !isSmart;
   els.maxZoomInput.disabled = !isSmart;
@@ -263,11 +258,9 @@ function applyControlsFromConfig(cfg) {
   els.optSkipBlank.checked = !!cfg.skipBlankPages;
   els.optPruneFolios.checked = !!cfg.prunePageNumbers;
   els.optSplitSpreads.checked = !!cfg.splitSpreads;
-  els.optDiagonal.checked = !!cfg.diagonalPanels;
   els.optProgressBar.checked = !!cfg.progressBar;
   els.optPageNumbers.checked = !!cfg.pageNumbers;
   els.optBezelSafe.checked = !!cfg.bezelSafeArea;
-  els.optSplitWide.checked = !!cfg.splitWidePanels;
   els.optThumbnail.checked = !!cfg.embedThumbnail;
 
   els.gammaInput.value = String(cfg.gamma);
@@ -312,8 +305,6 @@ function readConfig() {
     rtl: readingRtl,
     splitSpreads: els.optSplitSpreads.checked,
     prunePageNumbers: els.optPruneFolios.checked,
-    diagonalPanels: els.optDiagonal.checked,
-    splitWidePanels: els.optSplitWide.checked,
     skipBlankPages: els.optSkipBlank.checked,
     progressBar: els.optProgressBar.checked,
     pageNumbers: els.optPageNumbers.checked,
@@ -534,8 +525,24 @@ worker.onmessage = (ev) => {
   if (msg.type === "ready") {
     const kb = msg.byteLength ? `${(msg.byteLength / 1024).toFixed(1)} KB` : "";
     const tag = msg.simd ? "C11 WASM SIMD" : "C11 WASM";
-    els.wasmBadge.textContent = kb ? `${tag} · ${kb}` : tag;
+    wasmBaseBadge = kb ? `${tag} · ${kb}` : tag;
+    if (msg.accelerators) browserAccels = msg.accelerators;
+    if (msg.mlProvider) activeMlProvider = msg.mlProvider;
+    const targetHint = browserAccels.webnn ? "WebNN Ready" : (browserAccels.webgpu ? "WebGPU Ready" : "Hybrid Ready");
+    els.wasmBadge.textContent = activeMlProvider ? `${wasmBaseBadge} · ${activeMlProvider}` : `${wasmBaseBadge} · ${targetHint}`;
     els.wasmBadge.className = "status-chip status-ok";
+    updateDeviceAndControlStates();
+  } else if (msg.type === "ml_status") {
+    if (msg.active && msg.provider) {
+      activeMlProvider = msg.provider;
+      els.wasmBadge.textContent = `${wasmBaseBadge} · ${msg.provider}`;
+      els.wasmBadge.className = "status-chip status-ok";
+      updateDeviceAndControlStates();
+    } else if (msg.offlineReason) {
+      activeMlProvider = null;
+      els.wasmBadge.textContent = `${wasmBaseBadge} · Offline Symbolic`;
+      updateDeviceAndControlStates();
+    }
   } else if (msg.type === "init_error") {
     els.wasmBadge.textContent = "WASM unavailable";
     els.wasmBadge.className = "status-chip status-err";
@@ -732,11 +739,9 @@ for (const el of [
   els.optSkipBlank,
   els.optPruneFolios,
   els.optSplitSpreads,
-  els.optDiagonal,
   els.optProgressBar,
   els.optPageNumbers,
   els.optBezelSafe,
-  els.optSplitWide,
   els.optThumbnail,
 ]) {
   el.addEventListener("change", () => scheduleRerender());

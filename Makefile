@@ -1,19 +1,100 @@
 CC ?= gcc
-CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -fPIC
-SAN_FLAGS := -O1 -g -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer
-LIB_OUT := src/komapress/_eink_fast.so
-C_SRCS := csrc/kp_audit.c csrc/kp_dither.c csrc/kp_geom.c csrc/kp_image.c csrc/kp_masking.c csrc/kp_pack.c csrc/kp_panels.c csrc/kp_pipeline.c csrc/kp_preprocess.c csrc/kp_veto.c csrc/kp_vision.c csrc/kp_xtc.c
-C_HDRS := csrc/include/komapress.h csrc/eink_fast.h csrc/kp_internal.h
-C_TEST_SRCS := csrc/tests/test_foundation.c csrc/tests/test_dither_and_overlay.c csrc/tests/test_vision_and_image.c csrc/tests/test_preprocess.c csrc/tests/test_veto_and_mask.c csrc/tests/test_panels_and_diagonal.c csrc/tests/test_layout_and_pack.c csrc/tests/test_xtc_codec.c csrc/tests/test_audit_and_regress.c csrc/tests/test_metamorphic_fuzz.c
+CXX ?= g++
+PREFIX ?= /usr/local
 
-.PHONY: all build wasm test test-san test-neon lint arch formal bench clean
+STRICT_CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -fPIC
+HOST_CFLAGS   := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fPIC
+SAN_FLAGS     := -O1 -g -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer
+
+BUILD_DIR := build
+UNAME_S   := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+SHLIB_EXT     := dylib
+SHLIB_LDFLAGS := -dynamiclib -install_name @rpath/libkomapress.dylib
+OV_LDFLAGS    := -dynamiclib -install_name @rpath/libkomapress_ov.dylib
+CLI_RPATH     := -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../lib -Wl,-rpath,$(PREFIX)/lib
+else
+SHLIB_EXT     := so
+SHLIB_LDFLAGS := -shared
+OV_LDFLAGS    := -shared
+CLI_RPATH     := -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,$(PREFIX)/lib
+endif
+LIB_SO    := $(BUILD_DIR)/libkomapress.$(SHLIB_EXT)
+LIB_A     := $(BUILD_DIR)/libkomapress_core.a
+CLI_BIN   := $(BUILD_DIR)/komapress
+OV_SO     := $(BUILD_DIR)/libkomapress_ov.$(SHLIB_EXT)
+
+CORE_SRCS := src/kp_audit.c src/kp_dither.c src/kp_image.c src/kp_pack.c src/kp_photometry.c src/kp_pipeline.c src/kp_preprocess.c src/kp_seg_atoms.c src/kp_seg_walls.c src/kp_segment.c src/kp_vision.c src/kp_xtc.c
+HOST_SRCS := src/host/kp_rtmdet.c src/host/kp_codec.c
+CORE_HDRS := include/komapress.h src/kp_internal.h src/kp_seg_internal.h
+
+HAVE_JPEG := $(shell printf '#include <stdio.h>\n#include <jpeglib.h>\n' | $(CC) -E - >/dev/null 2>&1 && echo 1 || echo 0)
+ifeq ($(HAVE_JPEG),1)
+HOST_DEFS := -DKP_HAVE_LIBJPEG
+HOST_LIBS := -ljpeg -lpng -lz -lm -lpthread -ldl
+else
+HOST_DEFS :=
+HOST_LIBS := -lpng -lz -lm -lpthread -ldl
+endif
+
+CORE_TEST_SRCS := \
+	tests/test_foundation.c \
+	tests/test_dither_and_overlay.c \
+	tests/test_vision_and_image.c \
+	tests/test_preprocess.c \
+	tests/test_variational_segment.c \
+	tests/test_layout_and_pack.c \
+	tests/test_xtc_codec.c \
+	tests/test_audit_and_regress.c \
+	tests/test_metamorphic_fuzz.c \
+	tests/test_memory_and_bounds.c
+
+HOST_TEST_SRCS := tests/test_hybrid_runtime.c
+
+OV_ROOT ?= /opt/intel/openvino/runtime
+
+.PHONY: all build openvino wasm test test-san test-neon arch analyze formal formal-lean formal-smt formal-cbmc formal-diff formal-mutate bench install clean
 
 all: build
 
-build: $(LIB_OUT)
+build: $(LIB_SO) $(LIB_A) $(CLI_BIN)
 
-$(LIB_OUT): $(C_SRCS) $(C_HDRS)
-	$(CC) $(CFLAGS) -Icsrc -Icsrc/include -shared $(C_SRCS) -o $(LIB_OUT)
+$(BUILD_DIR)/core_obj $(BUILD_DIR)/host_obj:
+	mkdir -p $(BUILD_DIR)/core_obj $(BUILD_DIR)/host_obj
+
+$(LIB_A): $(CORE_SRCS) $(CORE_HDRS) | $(BUILD_DIR)/core_obj
+	@for f in $(CORE_SRCS); do \
+		base=$$(basename "$$f" .c); \
+		$(CC) $(STRICT_CFLAGS) -Isrc -Iinclude -c "$$f" -o "$(BUILD_DIR)/core_obj/$$base.o" || exit 1; \
+	done
+	ar rcs $(LIB_A) $(BUILD_DIR)/core_obj/*.o
+
+$(LIB_SO): $(LIB_A) $(HOST_SRCS) $(CORE_HDRS) | $(BUILD_DIR)/host_obj
+	@for f in $(HOST_SRCS); do \
+		base=$$(basename "$$f" .c); \
+		$(CC) $(HOST_CFLAGS) $(HOST_DEFS) -Isrc -Iinclude -c "$$f" -o "$(BUILD_DIR)/host_obj/$$base.o" || exit 1; \
+	done
+	$(CC) $(SHLIB_LDFLAGS) -o $(LIB_SO) $(BUILD_DIR)/core_obj/*.o $(BUILD_DIR)/host_obj/*.o $(HOST_LIBS)
+
+$(CLI_BIN): $(LIB_SO) src/host/main.c include/komapress.h
+	$(CC) $(HOST_CFLAGS) -Iinclude src/host/main.c -L$(BUILD_DIR) $(CLI_RPATH) -lkomapress $(HOST_LIBS) -o $(CLI_BIN)
+
+openvino: $(OV_SO)
+
+$(OV_SO): src/host/kp_ov_backend.cpp include/komapress.h | $(BUILD_DIR)/host_obj
+	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -fPIC $(OV_LDFLAGS) \
+		-Iinclude -isystem $(OV_ROOT)/include \
+		src/host/kp_ov_backend.cpp \
+		-L$(OV_ROOT)/lib/intel64 -Wl,-rpath,$(OV_ROOT)/lib/intel64 -lopenvino \
+		-o $(OV_SO)
+
+install: build
+	install -d $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/include
+	install -m 0755 $(LIB_SO) $(DESTDIR)$(PREFIX)/lib/libkomapress.$(SHLIB_EXT)
+	install -m 0644 $(LIB_A) $(DESTDIR)$(PREFIX)/lib/libkomapress_core.a
+	install -m 0755 $(CLI_BIN) $(DESTDIR)$(PREFIX)/bin/komapress
+	install -m 0644 include/komapress.h $(DESTDIR)$(PREFIX)/include/komapress.h
+	@if [ -f $(OV_SO) ]; then install -m 0755 $(OV_SO) $(DESTDIR)$(PREFIX)/lib/libkomapress_ov.$(SHLIB_EXT); fi
 
 WASM_EXPORTS := \
 	-Wl,--export=floyd_serp_to_xtg \
@@ -62,7 +143,8 @@ WASM_EXPORTS := \
 	-Wl,--export=shift_seam_off_bubble_u8 \
 	-Wl,--export=split_spread_boxes_u8 \
 	-Wl,--export=prune_page_numbers_u8 \
-	-Wl,--export=cut_slices_speech_bubble_u8 \
+	-Wl,--export=kp_cut_slices_bubble_u8 \
+	-Wl,--export=kp_split_clean_gutters_u8 \
 	-Wl,--export=kp_region_list_free \
 	-Wl,--export=kp_region_list_size \
 	-Wl,--export=kp_region_list_count \
@@ -72,9 +154,8 @@ WASM_EXPORTS := \
 	-Wl,--export=kp_region_list_masks_len \
 	-Wl,--export=kp_region_list_copy_masks_u8 \
 	-Wl,--export=kp_region_list_build \
-	-Wl,--export=kp_postprocess_regions_u8 \
-	-Wl,--export=kp_detect_panels_u8 \
-	-Wl,--export=kp_detect_panel_regions_u8 \
+	-Wl,--export=kp_segment_ml_masks_u8 \
+	-Wl,--export=kp_hybrid_arbitrate_u8 \
 	-Wl,--export=order_panel_boxes_c \
 	-Wl,--export=pack_upright_dp_c \
 	-Wl,--export=estimate_panel_min_scales_c \
@@ -86,14 +167,17 @@ WASM_EXPORTS := \
 	-Wl,--export=kp_xtc_build_thumbnail_u8 \
 	-Wl,--export=kp_xtc_build_mem \
 	-Wl,--export=kp_xtc_validate_mem \
+	-Wl,--export=kp_xtc_read_chapters_mem \
 	-Wl,--export=kp_device_preset_count \
 	-Wl,--export=kp_get_device_preset_by_index \
 	-Wl,--export=kp_get_device_preset \
 	-Wl,--export=kp_config_default \
+	-Wl,--export=kp_config_cache_signature \
 	-Wl,--export=kp_measure_trim_ink_lost_u8 \
 	-Wl,--export=kp_process_page_u8 \
 	-Wl,--export=kp_page_result_free \
 	-Wl,--export=kp_audit_detached_dropped_ink_u8 \
+	-Wl,--export=kp_audit_mask_erased_ink_u8 \
 	-Wl,--export=kp_audit_overlap_conservation_u8 \
 	-Wl,--export=kp_audit_bubble_text_bisection_u8 \
 	-Wl,--export=kp_audit_per_box_undersplit_u8 \
@@ -106,58 +190,129 @@ WASM_EXPORTS := \
 	-Wl,--export=kp_audit_score_page \
 	-Wl,--export=kp_audit_page_u8
 
-WASM_COMMON := --target=wasm32 -O3 -std=c11 -ffp-contract=off -ffreestanding -fno-builtin \
-	-Wall -Wextra -Werror -Icsrc -Icsrc/include -Icsrc/wasm_shim \
-	-nostdlib -Wl,--no-entry -Wl,--strip-all $(WASM_EXPORTS)
+wasm: $(CORE_SRCS) $(CORE_HDRS) src/wasm_runtime.c
+	clang --target=wasm32 -O3 -std=c11 -ffp-contract=off -ffreestanding -nostdlib \
+		-Wall -Wextra -Werror -msimd128 -mbulk-memory -Isrc -Iinclude -Isrc/wasm_shim \
+		-Wl,--no-entry -Wl,--initial-memory=2097152 -Wl,--max-memory=268435456 \
+		$(WASM_EXPORTS) \
+		$(CORE_SRCS) src/wasm_runtime.c -o web/wasm/komapress.wasm
+	@ls -lh web/wasm/komapress.wasm
 
-wasm: $(C_SRCS) $(C_HDRS) csrc/wasm_runtime.c
-	mkdir -p web/wasm
-	clang $(WASM_COMMON) -msimd128 csrc/wasm_runtime.c $(C_SRCS) -o web/wasm/eink_fast.wasm
-
-test-neon: $(C_SRCS) $(C_HDRS)
-	for f in $(C_SRCS); do \
-		clang --target=aarch64-linux-gnu -O3 -std=c11 -ffp-contract=off -ffreestanding -fno-builtin \
-			-Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Icsrc -Icsrc/include -Icsrc/wasm_shim \
+test-neon: $(CORE_SRCS) $(CORE_HDRS)
+	@for f in $(CORE_SRCS); do \
+		clang --target=aarch64-none-elf -march=armv8-a+simd -O3 -std=c11 -ffp-contract=off -ffreestanding \
+			-Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Isrc -Iinclude -Isrc/wasm_shim \
 			-c "$$f" -o /tmp/komapress_neon.o || exit 1; \
 	done
-	rm -f /tmp/komapress_neon.o
-
-test-san: $(C_SRCS) $(C_HDRS) csrc/test_c_san.c csrc/fuzz_eink_fast.c $(C_TEST_SRCS)
-	mkdir -p /tmp/kp_san_avx2 /tmp/kp_san_scalar
-	for f in $(C_SRCS); do \
-		base=$$(basename "$$f" .c); \
-		$(CC) $(SAN_FLAGS) -Icsrc -Icsrc/include -c "$$f" -o "/tmp/kp_san_avx2/$$base.o" || exit 1; \
-		$(CC) $(SAN_FLAGS) -DKP_DISABLE_AVX2 -Icsrc -Icsrc/include -c "$$f" -o "/tmp/kp_san_scalar/$$base.o" || exit 1; \
-	done
-	$(CC) $(SAN_FLAGS) -Icsrc -Icsrc/include /tmp/kp_san_avx2/*.o csrc/test_c_san.c -o /tmp/komapress_test_c_san
-	/tmp/komapress_test_c_san
-	$(CC) $(SAN_FLAGS) -DKP_DISABLE_AVX2 -Icsrc -Icsrc/include /tmp/kp_san_scalar/*.o csrc/test_c_san.c -o /tmp/komapress_test_c_san
-	/tmp/komapress_test_c_san
-	for t in $(C_TEST_SRCS); do \
-		$(CC) $(SAN_FLAGS) -Icsrc -Icsrc/include /tmp/kp_san_avx2/*.o "$$t" -lm -o /tmp/komapress_unit_san || exit 1; \
-		/tmp/komapress_unit_san || exit 1; \
-		$(CC) $(SAN_FLAGS) -DKP_DISABLE_AVX2 -Icsrc -Icsrc/include /tmp/kp_san_scalar/*.o "$$t" -lm -o /tmp/komapress_unit_san || exit 1; \
-		/tmp/komapress_unit_san || exit 1; \
-	done
-	$(CC) $(SAN_FLAGS) -DSTANDALONE_FUZZ_SMOKE -Icsrc -Icsrc/include /tmp/kp_san_avx2/*.o csrc/fuzz_eink_fast.c -o /tmp/komapress_fuzz_smoke
-	/tmp/komapress_fuzz_smoke
-	rm -rf /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/komapress_test_c_san /tmp/komapress_unit_san /tmp/komapress_fuzz_smoke
+	@rm -f /tmp/komapress_neon.o
+	@echo "[PASS] ARM64 NEON freestanding C11 cross-compile clean!"
 
 test: build
-	PYTHONPATH=src pytest
+	@for t in $(CORE_TEST_SRCS); do \
+		$(CC) $(HOST_CFLAGS) -Isrc -Iinclude -Itests "$$t" $(LIB_A) -lm -o /tmp/kp_test_bin || exit 1; \
+		/tmp/kp_test_bin || exit 1; \
+	done
+	@for t in $(HOST_TEST_SRCS); do \
+		$(CC) $(HOST_CFLAGS) $(HOST_DEFS) -Isrc -Iinclude -Itests "$$t" -L$(BUILD_DIR) -Wl,-rpath,$(CURDIR)/$(BUILD_DIR) -lkomapress $(HOST_LIBS) -o /tmp/kp_test_bin || exit 1; \
+		/tmp/kp_test_bin || exit 1; \
+	done
+	@rm -f /tmp/kp_test_bin
+	@$(CLI_BIN) version && $(CLI_BIN) devices >/dev/null
+	@echo "[PASS] All native C11 core, host runtime & CLI tests passed!"
 
-lint:
-	ruff check src tests benchmarks scripts
+test-san: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) tests/fuzz_harness.c $(CORE_TEST_SRCS) $(HOST_TEST_SRCS)
+	mkdir -p /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/kp_san_host
+	@for f in $(CORE_SRCS); do \
+		base=$$(basename "$$f" .c); \
+		$(CC) $(SAN_FLAGS) -Isrc -Iinclude -c "$$f" -o "/tmp/kp_san_avx2/$$base.o" || exit 1; \
+		$(CC) $(SAN_FLAGS) -DKP_DISABLE_AVX2 -Isrc -Iinclude -c "$$f" -o "/tmp/kp_san_scalar/$$base.o" || exit 1; \
+	done
+	@for f in $(HOST_SRCS); do \
+		base=$$(basename "$$f" .c); \
+		$(CC) $(SAN_FLAGS) $(HOST_DEFS) -Isrc -Iinclude -c "$$f" -o "/tmp/kp_san_host/$$base.o" || exit 1; \
+	done
+	@for t in $(CORE_TEST_SRCS); do \
+		$(CC) $(SAN_FLAGS) -Isrc -Iinclude -Itests /tmp/kp_san_avx2/*.o "$$t" -lm -o /tmp/kp_unit_san || exit 1; \
+		/tmp/kp_unit_san || exit 1; \
+		$(CC) $(SAN_FLAGS) -DKP_DISABLE_AVX2 -Isrc -Iinclude -Itests /tmp/kp_san_scalar/*.o "$$t" -lm -o /tmp/kp_unit_san || exit 1; \
+		/tmp/kp_unit_san || exit 1; \
+	done
+	@for t in $(HOST_TEST_SRCS); do \
+		$(CC) $(SAN_FLAGS) $(HOST_DEFS) -Isrc -Iinclude -Itests /tmp/kp_san_avx2/*.o /tmp/kp_san_host/*.o "$$t" $(HOST_LIBS) -o /tmp/kp_unit_san || exit 1; \
+		/tmp/kp_unit_san || exit 1; \
+	done
+	$(CC) $(SAN_FLAGS) -DSTANDALONE_FUZZ_SMOKE -Isrc -Iinclude /tmp/kp_san_avx2/*.o tests/fuzz_harness.c -o /tmp/kp_fuzz_smoke
+	/tmp/kp_fuzz_smoke
+	rm -rf /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/kp_san_host /tmp/kp_unit_san /tmp/kp_fuzz_smoke
 
-arch:
-	python3 scripts/check_architecture.py
+arch: tools/check_architecture.c
+	$(CC) $(HOST_CFLAGS) tools/check_architecture.c -o /tmp/kp_arch_check
+	/tmp/kp_arch_check
+	@rm -f /tmp/kp_arch_check
 
-formal:
-	lean formal/KomapressModel.lean
+analyze: $(CORE_SRCS) $(CORE_HDRS)
+	@echo "=== Layer 7 Static Analysis: GCC -fanalyzer ==="
+	@for f in $(CORE_SRCS); do \
+		$(CC) -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror \
+			-Wno-analyzer-malloc-leak -Wno-analyzer-use-of-uninitialized-value \
+			-Isrc -Iinclude -c "$$f" -o /tmp/kp_ana.o || exit 1; \
+	done
+	@rm -f /tmp/kp_ana.o
+	@if command -v cppcheck >/dev/null 2>&1; then \
+		echo "=== Layer 7 Static Analysis: cppcheck ==="; \
+		cppcheck -j4 --enable=warning,performance,portability --error-exitcode=1 --quiet \
+			-U_MSC_VER -U_WIN32 -U__CYGWIN__ -U__wasm__ -U__wasm_simd128__ -U__aarch64__ -D__x86_64__ \
+			-Isrc -Iinclude $(CORE_SRCS) || exit 1; \
+	fi
+	@if command -v clang >/dev/null 2>&1; then \
+		echo "=== Layer 7 Static Analysis: clang --analyze ==="; \
+		for f in $(CORE_SRCS); do \
+			clang --analyze -Xanalyzer -analyzer-output=text -Xanalyzer -analyzer-werror -std=c11 -Isrc -Iinclude "$$f" -o /tmp/kp_ana.plist || exit 1; \
+		done; \
+		rm -f /tmp/kp_ana.plist; \
+	fi
+	@echo "[PASS] Layer 7 static symbolic path analysis clean!"
 
-bench: build
-	PYTHONPATH=src python benchmarks/bench_ci.py --check
+formal-lean:
+	@LEAN_BIN=$$(command -v lean || echo "$$HOME/.elan/bin/lean"); \
+	"$$LEAN_BIN" formal/KomapressModel.lean
+
+formal-smt: formal/smt_audit.c
+	$(CC) $(HOST_CFLAGS) formal/smt_audit.c -o /tmp/kp_smt_audit
+	/tmp/kp_smt_audit
+	@rm -f /tmp/kp_smt_audit
+
+formal-cbmc:
+	@for fn in harness_seg_min2_merge_exact harness_seg_geo_step_metric_exact harness_seg_project_simplex_exact harness_seg_pdhg_flux_and_tau_exact harness_photometry_affine_and_polarity_exact harness_sym_bin_and_overflow_exact harness_zip64_and_wasm_alloc_bounds_exact harness_otsu_threshold_exact; do \
+		unwind=8; \
+		unit="src/kp_photometry.c"; \
+		case "$$fn" in harness_seg_*) unit="src/kp_segment.c" ;; esac; \
+		if [ "$$fn" = "harness_otsu_threshold_exact" ]; then unwind=260; fi; \
+		echo "=== CBMC: $$fn ($$unit) ==="; \
+		out=$$(cbmc formal/cbmc_harnesses.c "$$unit" -Isrc -Iinclude -DKP_DISABLE_AVX2 \
+			--object-bits 12 --bounds-check --pointer-check --signed-overflow-check --div-by-zero-check \
+			--unwinding-assertions --unwind $$unwind --function "$$fn" 2>&1); \
+		rc=$$?; \
+		printf '%s\n' "$$out" | tail -n 3; \
+		[ $$rc -eq 0 ] || exit $$rc; \
+	done
+
+formal-diff: $(LIB_A) formal/diff_lean_c11.c
+	$(CC) $(HOST_CFLAGS) -Isrc -Iinclude formal/diff_lean_c11.c $(LIB_A) -lm -o /tmp/kp_diff_lean
+	/tmp/kp_diff_lean
+	@rm -f /tmp/kp_diff_lean
+
+formal-mutate: formal/mutation_audit.c
+	$(CC) $(HOST_CFLAGS) formal/mutation_audit.c -o /tmp/kp_mut_audit
+	/tmp/kp_mut_audit
+	@rm -f /tmp/kp_mut_audit
+
+formal: formal-lean formal-smt formal-cbmc formal-diff formal-mutate
+
+bench: $(LIB_A) benchmarks/bench_ci.c
+	$(CC) $(HOST_CFLAGS) -Isrc -Iinclude benchmarks/bench_ci.c $(LIB_A) -lm -o /tmp/kp_bench_ci
+	/tmp/kp_bench_ci --check
+	@rm -f /tmp/kp_bench_ci
 
 clean:
-	rm -f $(LIB_OUT) /tmp/komapress_test_c_san /tmp/komapress_unit_san /tmp/komapress_fuzz_smoke /tmp/komapress_neon.o
-	rm -rf build dist *.egg-info src/*.egg-info .pytest_cache .ruff_cache
+	rm -rf $(BUILD_DIR) /tmp/kp_test_bin /tmp/kp_unit_san /tmp/kp_fuzz_smoke /tmp/kp_san_* /tmp/komapress_neon.o /tmp/kp_arch_check /tmp/kp_smt_audit /tmp/kp_diff_lean /tmp/kp_mut_audit /tmp/kp_bench_ci /tmp/kp_ana.o /tmp/kp_ana.plist

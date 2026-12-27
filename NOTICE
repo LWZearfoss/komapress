@@ -1,0 +1,18 @@
+Third-Party Attributions for komapress
+======================================
+
+Neuro-Symbolic ML-Primary Panel, Balloon & Text Segmentation Weights
+--------------------------------------------------------------------
+In komapress v4.0.0+, the default `hybrid` detector (and optional Web Studio
+Neural Pro mode) downloads on demand (or loads from `KOMAPRESS_HYBRID_MODEL`)
+and SHA-256-verifies the following pure permissive open-weights ONNX model:
+
+- Model: `fumetodev/rtmdet-manga-layout-onnx` (`rtmdet-manga-layout-960.onnx`, OpenMMLab RTMDet-Ins)
+- Source: https://huggingface.co/fumetodev/rtmdet-manga-layout-onnx
+- SHA-256: `5b3135c6b038926d7291629e4dca6fbeeec68e4710537f2a65b20d695942d60e`
+- License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+No model weights are bundled in komapress source archives, release tarballs,
+or the static WebAssembly Studio deployment. The built-in clean-gutter
+structural prior (`kp_split_clean_gutters_u8`) and WebAssembly Studio Instant
+mode remain 100% zero-ML MIT-licensed C11.

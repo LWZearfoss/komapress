@@ -1,11 +1,11 @@
 # komapress
 
-**Upright smart-panel manga & comic encoder for small e-ink screens — outputs CrossPoint `.xtc`/`.xtch`, `.cbz`, and Fixed-Layout `.epub`.**
+**Upright smart-panel manga & comic encoder for small e-ink screens — freestanding C11 library, CLI, and WebAssembly SIMD128 Web Studio outputting CrossPoint `.xtc`/`.xtch`, `.cbz`, and Fixed-Layout `.epub`.**
 
-> **Try it in your browser (runs locally via WebAssembly — nothing is uploaded):** **[komapress.luke.zone](https://komapress.luke.zone)**
+> **Try it in your browser (runs 100% locally via WebNN / WebGPU + WebAssembly — nothing is uploaded):** **[komapress.luke.zone](https://komapress.luke.zone)**
 > **Self-hosted Suwayomi + CrossPoint Wi-Fi sync server:** **[crosspoint-manga-sync](https://github.com/LWZearfoss/crosspoint-manga-sync)**
 
-Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full manga pages until dialogue becomes illegible, while 2-bit grayscale refreshes are significantly slower than native 1-bit B/W page turns. `komapress` keeps your reader **upright** and magnifies panels **1.5×–2.45×** into clean 1-bit or 2-bit e-ink pages while suppressing screentone Moiré and keeping speech-bubble lettering sharp.
+Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full manga pages until dialogue becomes illegible, while 2-bit grayscale refreshes are noticeably slower than native 1-bit B/W page turns. `komapress` keeps your reader **upright** and magnifies panels **1.5×–2.45×** into crisp 1-bit or 2-bit e-ink pages while suppressing screentone Moiré and keeping speech-bubble lettering sharp.
 
 ![komapress before-and-after upright smart-panel e-ink rendering showcase](docs/showcase.png)
 
@@ -13,21 +13,22 @@ Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full mang
 
 ---
 
-## Features
+## Architecture & Features
 
-- **Smart-Panel Upright Packing (`1–4 panels/screen`):** Segments manga and comic pages — including diagonal/slanted gutters, dark flashback gutters, overhanging speech bubbles, and double-page spreads — and packs them upright in RTL manga or LTR comic reading order (including 4-koma layouts) without splitting dialogue.
+- **Neuro-Symbolic Variational Quotient-Graph Smart-Panel Engine (`1–4 panels/screen`):**
+  Pairs Apache-2.0 4-class instance segmentation (`RTMDet-Ins-960`: panels, speech balloons, text lines, and SFX) with a freestanding C11 **Global Exact-$D_1$ Top-2 Geodesic + Atomic Quotient-Graph Anisotropic TV-L1 Variational Solver** (`kp_segment_ml_masks_u8`) and a 10-axis symbolic safety arbiter (`kp_hybrid_arbitrate_u8`). Speech balloons, dialogue clusters, and frame-crossing katakana/SFX contract into indivisible atomic supernodes on an anisotropic structure-tensor quotient graph solved by diagonally preconditioned Chambolle-Pock PDHG over the foreground unit simplex — cleanly carving curved character breakouts, nested inset panels, slanted gutters, and overhanging bubbles with zero dialogue bisection, zero erased ink, and exact $D_1$ horizontal mirror symmetry.
+  - **Native Hardware Acceleration (`libkomapress_ov.so`):** OpenVINO Fast-120 static/dynamic IR graph split preferring **Intel AI Boost NPU (`NPU_TURBO` + cached blobs) → Intel iGPU → CPU**, with async pipelined $D_1$ test-time augmentation.
+  - **Browser Hardware Acceleration (`komapress.luke.zone`):** Automatically selects **WebNN (NPU) → WebNN (GPU) → WebGPU → ORT WASM** alongside single-source freestanding C11 `web/wasm/komapress.wasm` (SIMD128).
 - **Double-Page Spread Handling (`--spread-mode split|auto_rotate|upright`):** Splits 2-page spreads and 3-page foldouts along quiet, bubble-safe binding seams, or automatically rotates continuous double-page splashes 90° for extra scale (`--keep-cover-upright` preserves upright covers).
 - **Print-Sharp E-Ink Preprocessing:**
-  - **Screentone Moiré Suppression (`--no-descreen` to disable):** Removes periodic halftone Moiré before scaling while leaving line art, cross-hatching, and speech-bubble text crisp.
-  - **Spine-Shadow Flat-Fielding (`--no-flat-field` to disable):** Flattens dark binding shadows on physical scans so gutter detection stays reliable without altering clean digital pages.
-  - **Contrast-Preserving Grayscale (`--no-contrast-color` to disable):** Preserves readability on isoluminant color art (such as colored titles on similarly bright backgrounds).
-  - **Page Cleanup:** Automatic small-angle deskew, margin page-number/folio pruning, blank flyleaf skipping (`--skip-blank`), and optional typography-aware zoom floors (`--typography-pack`).
-- **1-Bit `.xtc` & 2-Bit `.xtch` Dithering:** Five dither engines (`hybrid_ostro`, `hybrid`, `ostromoukhov`, `floyd`, `atkinson`) supporting both 1-bit and 2-bit 4-level output. Hybrid modes keep speech-bubble text clean while dithering screentones and shading smoothly, with optional 4-level panel reflectance calibration (`--xth-levels L0,L1,L2,L3`).
-- **Device Presets & Bezel Safe Areas:** Built-in geometry and hardware bezel insets for EEGO A4, Xteink X4 / X4 Pro / X3, Kindle, and Kobo, plus optional top/bottom CrossPoint status-bar reserves (`--status-bar-top`, `--status-bar-bottom`).
-- **Multi-Format Inputs & Outputs:**
-  - **Inputs:** CBZ/ZIP, image-based EPUB comics, image folders, single images, plus optional PDF (`pip install 'komapress[pdf]'`) and CBR/RAR (`pip install 'komapress[cbr]'`). Reads `ComicInfo.xml`, EPUB OPF, and PDF metadata (`--auto-direction`).
-  - **Outputs (`--format xtc|cbz|epub`):** CrossPoint `.xtc`/`.xtch` (with optional `--embed-thumbnail`, `--progress-bar`, and `--page-numbers`), `.cbz`, and Fixed-Layout EPUB 3.0.
-- **Fast Native C11 & WebAssembly Core:** Core image preprocessing, panel detection, layout packing, and dithering are written in portable C11 with AVX2, ARM64 NEON, and WebAssembly SIMD128 acceleration — powering both the Python CLI/API and the browser Web Studio. Custom panel detectors can also be plugged in via `komapress.detectors` (`--detector <name>`).
+  - **Page-Relative Photometry & Substrate Polarity:** Affine-invariant ink/paper canonicalization and Lambertian illumination flattening handle yellowed newsprint, lifted-black night pages, gray flashback gutters, and flatbed scanner shadows without hardcoded gray-level thresholds.
+  - **Screentone Moiré Suppression (`--no-descreen`):** Removes periodic halftone Moiré before scaling while leaving line art, cross-hatching, and speech-bubble text sharp.
+  - **Spine-Shadow Flat-Fielding (`--no-flat-field`):** Flattens dark binding shadows on physical scans without altering clean digital pages.
+  - **Contrast-Preserving Grayscale (`--no-contrast-color`):** Preserves readability on isoluminant color art (such as colored titles on similarly bright backgrounds).
+  - **Page Cleanup:** Automatic small-angle deskew, margin folio/page-number pruning, blank flyleaf skipping (`--skip-blank`), and optional typography-aware zoom floors (`--typography-pack`).
+- **1-Bit `.xtc` & 2-Bit `.xtch` Dithering:** Five C11 SIMD dither engines (`hybrid_ostro`, `hybrid`, `ostromoukhov`, `floyd`, `atkinson`) supporting both 1-bit XTG and 2-bit 4-level XTH output, with optional 4-level panel reflectance calibration (`--xth-levels L0,L1,L2,L3`).
+- **Device Presets & Bezel Safe Areas:** Built-in geometry and physical bezel safe insets for EEGO A4, Xteink X4 / X4 Pro / X3, Kindle, and Kobo, plus top/bottom CrossPoint status-bar reserves.
+- **Single-Source Freestanding C11 Core:** All photometry, preprocessing, variational quotient-graph segmentation, reading order, DP packing, resizing, dithering, overlays, and XTC serialization live in 12 strictly acyclic C11 units across 5 architectural layers compiled for x86-64 AVX2, ARM64 NEON, and WebAssembly SIMD128.
 
 ---
 
@@ -35,14 +36,14 @@ Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full mang
 
 ```mermaid
 flowchart LR
-    A["CBZ / EPUB / PDF / CBR / Folder"] --> B["Decode & Grayscale<br/>EXIF + Contrast-Preserving Color"]
+    A["CBZ / ZIP / EPUB / Folder"] --> B["Decode & Grayscale<br/>Contrast-Preserving Color"]
     B --> C["Spread Handling<br/>Bubble-Safe Split or Auto-Rotate"]
-    C --> D["Page Cleanup<br/>Deskew, Folio Pruning & Spine Flat-Field"]
-    D --> E["Panel Detection<br/>XY-Cut, Bubble Vetoes & Diagonal Masks"]
-    E --> F["Reading Order & Packing<br/>RTL/LTR Order + Upright DP Layout"]
+    C --> D["Page Cleanup<br/>Photometry, Deskew, Folio Pruning & Spine Flat-Field"]
+    D --> E["Neuro-Symbolic Segmentation<br/>RTMDet-Ins-960 + C11 Variational TV-L1 & 10-Axis Arbiter"]
+    E --> F["Reading Order & Packing<br/>RTL/LTR DAG Order + Upright DP Layout"]
     F --> G["Resize & Descreen<br/>Halftone Suppression + Lanczos-3 + Safe Insets"]
     G --> H["E-Ink Dithering<br/>1-Bit XTG & 2-Bit XTH (C11 SIMD)"]
-    H --> I["Export<br/>.xtc/.xtch, .cbz, or Fixed-Layout EPUB 3.0"]
+    H --> I["Export<br/>.xtc / .xtch (CLI) · .xtc/.xtch/.cbz/.epub (Web Studio)"]
 ```
 
 ---
@@ -58,33 +59,48 @@ flowchart LR
 | `kindle-basic` | `1072 × 1448` | 300 | `none` | Kindle 6" 300 PPI |
 | `kobo-clara` | `1072 × 1448` | 300 | `none` | Kobo Clara 6" 300 PPI |
 
-Custom dimensions (`--width W --height H`) reset preset bezel insets to `0,0,0,0` unless explicitly provided via `--bezel-insets T,R,B,L`.
-
 ---
 
 ## Performance
 
-Typical single-thread timings on x86-64 (AVX2) and browser WebAssembly (SIMD128), without requiring a GPU or ML models:
+Measured on x86-64 (AVX2) and browser WebAssembly (SIMD128):
 
 | Operation | Measured | Notes |
 | :--- | ---: | :--- |
-| 1-bit Hybrid Ostromoukhov (`552×768`) | **~1.5 ms / screen** | Native C11/AVX2 (~5.5 ms in browser WASM SIMD128) |
+| 1-bit Hybrid Ostromoukhov (`552×768`) | **~2.3 ms / screen** | Native C11 AVX2 (~5.0 ms in browser WASM SIMD128) |
 | 1-bit Floyd-Steinberg (`552×768`) | **~1.5 ms / screen** | Serpentine error diffusion + bit-packing |
-| Lanczos-3 downscale (`1000×1400 → 552×768`) | **~1.3 ms / screen** | Native AVX2 / ARM64 NEON (~1.5 ms in WASM SIMD128) |
-| End-to-end 1-bit Smart-Panel page (`1000×1400`) | **~18 ms / page** | ~7.4 MB peak Python heap |
+| Lanczos-3 downscale (`1000×1400 → 552×768`) | **~1.3 ms / screen** | Native AVX2 / ARM64 NEON (~1.25 ms in WASM SIMD128) |
+| Variational TV-L1 Partition (`6-panel 1000×1400`) | **~45 ms / page** | Global Top-2 Geodesic + Atomic Quotient-Graph PDHG |
+| Clean-Gutter 1-bit Smart-Panel (`1000×1400`) | **~20 ms / page** | End-to-end C11 pipeline (~85 MB peak RSS incl. HiDPI) |
+| HiDPI Descreen + Smart-Panel (`2400×3600`) | **~210 ms / page** | Banded 2D-lattice descreening + Lanczos-3 + Hybrid Ostromoukhov |
+| Neuro-Symbolic Hybrid (`1000×1400`, Intel NPU) | **~290 ms / page** | OpenVINO Fast-120 NPU (~165 ms) + Variational TV-L1 (~125 ms) |
 
 ---
 
-## Installation
+## Building & Installing
 
-Prebuilt wheels for Linux (`x86_64`, `aarch64`), macOS (`arm64`, `x86_64`), and Windows (`AMD64`) are attached to [GitHub Releases](https://github.com/LWZearfoss/komapress/releases).
-
-To install from source (requires a C11 compiler such as `gcc`, `clang`, or MSVC):
+Requires a C11 compiler (`gcc` or `clang`), `libpng`, `zlib`, and optionally `libjpeg` and `libwebp`:
 
 ```bash
-pip install .
-# Optional PDF and CBR/RAR support:
-pip install ".[pdf,cbr]"
+# Build static core (libkomapress_core.a), shared library (libkomapress.so), and CLI (komapress)
+make
+
+# Optional: build native OpenVINO NPU/iGPU/CPU backend (libkomapress_ov.so)
+make openvino OV_ROOT=/opt/intel/openvino/runtime
+
+# Install headers, libraries, and CLI to /usr/local
+sudo make install
+```
+
+### Neural Model Weights (Apache-2.0)
+
+Download and SHA-256 verify the official `RTMDet-Ins-960` weights once for native hybrid acceleration (or let the Web Studio download and cache them automatically in your browser):
+
+```bash
+mkdir -p ~/.cache/komapress/models
+curl -fsSL -o ~/.cache/komapress/models/rtmdet-manga-layout-960.onnx \
+  https://huggingface.co/fumetodev/rtmdet-manga-layout-onnx/resolve/main/rtmdet-manga-layout-960.onnx
+echo "5b3135c6b038926d7291629e4dca6fbeeec68e4710537f2a65b20d695942d60e  $HOME/.cache/komapress/models/rtmdet-manga-layout-960.onnx" | sha256sum -c -
 ```
 
 ---
@@ -92,74 +108,63 @@ pip install ".[pdf,cbr]"
 ## CLI Usage
 
 ```bash
-# List built-in device presets and native accelerator status
+# Show version and list built-in device presets
+komapress version
 komapress devices
 
-# Convert chapters to 1-bit XTC for EEGO A4 with hybrid Ostromoukhov dithering, progress bar & page numbers
-komapress convert ch01.cbz ch02.cbz -o volume01.xtc \
-  --device eego-a4 --dither hybrid_ostro --auto-direction --progress-bar --page-numbers
+# Encode chapters (CBZ / ZIP / EPUB / image folders) into 1-bit XTC for EEGO A4
+komapress encode ch01.cbz ch02.cbz -o volume01.xtc \
+  --device eego-a4 --dither hybrid_ostro --progress-bar --page-numbers
 
-# Reserve bottom space for CrossPoint's native status bar and auto-rotate continuous double-page splashes
-komapress convert ch01.cbz -o volume01.xtc \
-  --device eego-a4 --status-bar-bottom 24 --spread-mode auto_rotate --keep-cover-upright
+# Encode 2-bit 4-level grayscale .xtch with Intel NPU acceleration
+KOMAPRESS_DEVICE=NPU komapress encode ./chapter_dir -o volume01.xtch \
+  --device eego-a4 --bit-depth 2 --workers 4
 
-# Export 2-bit 4-level grayscale .xtch with custom panel reflectance levels and PNG previews
-komapress convert book.epub -o book.xtch \
-  --bit-depth 2 --dither hybrid_ostro --xth-levels 0,65,185,255 --preview-dir ./previews --preview-limit 10
-
-# Export Fixed-Layout EPUB 3.0 (Kindle / Kobo / Boox / KOReader) or CBZ
-komapress convert ch01.cbz ch02.cbz -o volume01.epub --device kobo-clara
-komapress convert ch01.cbz ch02.cbz -o volume01.cbz --image-format webp --split-wide-panels
-
-# Inspect an .xtc / .xtch file
+# Inspect an .xtc / .xtch volume
 komapress inspect volume01.xtc
 ```
 
 ---
 
-## Python API
+## C11 Library API
 
-```python
-from pathlib import Path
-from komapress import (
-    build_xtc_volume,
-    encode_chapter_source,
-    get_device_preset,
-    inspect_xtc,
-)
+```c
+#include "komapress.h"
 
-cfg = get_device_preset("eego-a4").to_config(
-    rtl=True,
-    bit_depth=1,
-    layout_mode="smart_panels",
-    dither_mode="hybrid_ostro",
-    status_bar_reserve_bottom=24,
-)
+kp_config_t cfg;
+kp_config_default(&cfg);
+cfg.dither_mode = 4; /* hybrid_ostro */
+cfg.progress_bar = 1;
+cfg.page_numbers = 1;
 
-pages = encode_chapter_source(Path("chapter_01.cbz"), cfg)
-build_xtc_volume(
-    Path("volume_01.xtc"),
-    title="Volume 01",
-    author="Author",
-    chapters=[("Chapter 1", pages)],
-    config=cfg,
-)
+/* Optional OpenVINO NPU/iGPU/CPU RTMDet-Ins-960 detector (NULL uses clean-gutter prior) */
+kp_rtmdet_t *det = kp_rtmdet_create(NULL, "AUTO", NULL, 4, 1);
 
-meta = inspect_xtc(Path("volume_01.xtc"))
-print(f"{meta.title}: {meta.page_count} screens @ {meta.width}x{meta.height}")
+kp_blob_list_t blobs = {0};
+kp_encode_chapter_cached("chapter_01.cbz", "./cache", &cfg, det, 4, 1, &blobs);
+
+/* Serialize blobs to .xtc via kp_xtc_build_file(...) */
+kp_blob_list_free(&blobs);
+kp_rtmdet_destroy(det);
 ```
 
 ---
 
-## Development
+## Verification & Development
+
+`komapress` ships with an 8-layer formal verification, static analysis, sanitizer, and benchmark suite:
 
 ```bash
-pip install -e ".[dev]"
-make test-san   # C11 ASan + UBSan test suite & fuzzer
-make test       # Python pytest suite
-make wasm       # Rebuild WebAssembly SIMD128 binary (requires clang + wasm-ld)
-make bench      # Performance & memory benchmark checks
-make lint       # Ruff linter
+make test       # All 11 native C11 core, host runtime & CLI test suites
+make test-san   # ASan + UBSan + float-cast-overflow (AVX2 + scalar) + fuzz smoke
+make test-neon  # ARM64 NEON freestanding cross-compilation check
+make wasm       # Rebuild WebAssembly SIMD128 binary (web/wasm/komapress.wasm)
+make formal     # Lean 4 + Dual Z3/cvc5 SMT + CBMC + Lean<->C11 diff + 100%-kill mutation audit
+make analyze    # GCC -fanalyzer + cppcheck + Clang --analyze
+make bench      # Performance, complexity-scaling & peak-RSS benchmark budgets
+make arch       # Acyclic 5-layer DAG, freestanding purity, Lean purity & hygiene gate
+node tests/test_wasm_parity.mjs          # Browser WASM SIMD128 & heap leak verification
+node tests/e2e/test_web_studio.spec.mjs  # Headless Chromium Playwright E2E
 ```
 
 ---

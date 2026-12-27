@@ -1,15 +1,12 @@
 /** Browser image decoding boundary + thin C11-WASM preprocessing wrappers. */
 
 import {
-  colSlicesBubbleU8Wasm,
   decolorizeRgbaToGrayWasm,
-  estimateSkewAngleU8Wasm,
   inferCanvasBgU8Wasm,
   isBlankPageU8Wasm,
   isWasmReady,
   normalizeLevelsU8Wasm,
   prunePageNumbersU8Wasm,
-  rasterizePolyU8Wasm,
   resizeU8Wasm,
   rotateU890Wasm,
   splitSpreadBoxesU8Wasm,
@@ -104,31 +101,9 @@ export function resizeGray(gray, sw, sh, dw, dh, { useWasm = true } = {}) {
   return out;
 }
 
-/** Apply polygon mask in box-local coordinates via C11-WASM exact scanline rasterizer. */
-export function maskGrayWithPolygon(gray, w, h, box, polygon, bg) {
-  if (!polygon || polygon.length < 3) return gray;
-  const mask = rasterizePolyU8Wasm(polygon, box[0], box[1], w, h);
-  return maskGrayWithBinaryMask(gray, mask, bg);
-}
-
-/** Apply a box-local 0/255 binary keep mask, painting excluded pixels (mask < 128) to `bg`. */
-export function maskGrayWithBinaryMask(gray, mask, bg) {
-  if (!mask || mask.length !== gray.length) return gray;
-  const out = new Uint8Array(gray);
-  for (let i = 0; i < out.length; i++) {
-    if (mask[i] < 128) out[i] = bg;
-  }
-  return out;
-}
-
 /** Infer optimal canvas background (0 for dark bleed, 255 for bright/paper) via single-source C11-WASM. */
 export function inferCanvasBg(gray, w, h) {
   return inferCanvasBgU8Wasm(gray, w, h);
-}
-
-/** Detect speech bubbles straddling vertical fold column `x` via single-source C11-WASM. */
-export function colSlicesBubble(gray, w, h, x) {
-  return colSlicesBubbleU8Wasm(gray, w, h, x);
 }
 
 /** Split landscape double-page (or 3-page foldout) spreads via single-source C11-WASM. */
@@ -137,11 +112,6 @@ export function splitSpreadSmart(gray, w, h, rtl = true, autoRotate = false) {
   const boxes = splitSpreadBoxesU8Wasm(gray, w, h, rtl, autoRotate);
   if (boxes.length === 1) return [{ gray, w, h }];
   return boxes.map((b) => cropGray(gray, w, h, b));
-}
-
-/** Estimate small-angle scan skew (±0.6..±3.8 deg) via single-source C11-WASM. */
-export function estimateSkewAngle(gray, w, h) {
-  return estimateSkewAngleU8Wasm(gray, w, h);
 }
 
 /** Clear physical-edge-contiguous detached scanner/spine lines & specks in-place via single-source C11-WASM. */

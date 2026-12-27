@@ -1,4 +1,4 @@
-/** Bit-exact verification that web/wasm/eink_fast.wasm matches native C11 and emits valid XTC/XTCH volumes. */
+/** Bit-exact verification that web/wasm/komapress.wasm matches native C11 and emits valid XTC/XTCH volumes. */
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -18,26 +18,41 @@ import {
 import { processSourceImageToCanvases } from "../web/src/packer.js";
 import {
   _resetWasmForTest,
+  boxProjectU8Wasm,
+  ccFindBboxesSubboxDsWasm,
   ccLabelU8Wasm,
+  composeScreenWasm,
   descreenHalftoneU8Wasm,
-  detectPanelRegionsWasm as detectPanelRegions,
+  estimatePanelMinScalesWasm,
   flatFieldSpineU8Wasm,
   floodFillExteriorU8Wasm,
   folioClusterBboxesWasm,
   gammaLut,
   getWasmInfo,
+  hybridArbitrateWasm,
   initWasm,
   orderPanelBoxesWasm,
   orderRegionsWasm as orderRegions,
   packUprightDpWasm,
+  rasterizePolyU8Wasm,
   renderCanvasToPageWasm,
   resizeU8Wasm,
+  rotateInsetsForLandscapeWasm,
   rotateSmallAngleU8Wasm,
+  segmentMlMasksWasm,
+  splitCleanGuttersWasm,
 } from "../web/src/wasm.js";
+import {
+  getActiveMlProvider,
+  letterboxRtmdetD1,
+  probeBrowserAccelerators,
+  resetMlSession,
+  sha256PureJsHex,
+} from "../web/src/hybrid_detector.js";
 import { buildZip, openZip } from "../web/src/zip.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const wasmBytes = fs.readFileSync(path.join(root, "web/wasm/eink_fast.wasm"));
+const wasmBytes = fs.readFileSync(path.join(root, "web/wasm/komapress.wasm"));
 globalThis.fetch = async () => ({
   ok: true,
   arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength),
@@ -58,12 +73,12 @@ drawPanel(420, 30, 770, 580, 150);
 drawPanel(30, 620, 380, 1170, 130);
 drawPanel(420, 620, 770, 1170, 160);
 
-const { regions, bg } = detectPanelRegions(gray, W, H, { rtl: true, diagonalPanels: true });
+const { regions, bg } = splitCleanGuttersWasm(gray, W, H, { rtl: true });
 assert.equal(bg, 255);
 assert.equal(regions.length, 4);
 assert.ok(regions[0].box[0] > regions[1].box[0], "RTL order puts right panel first");
 
-// 2. Verify all 6 dither modes & XTC/XTCH container assembly
+// 2. Verify all 5 dither modes & XTC/XTCH container assembly
 const cw = 113, ch = 71;
 const canvas = new Uint8Array(cw * ch);
 for (let i = 0; i < canvas.length; i++) canvas[i] = (i * 37) & 255;
@@ -88,7 +103,7 @@ const zr = openZip(z.buffer);
 assert.equal(new TextDecoder().decode(await zr.get("mimetype").readBytes()), "application/epub+zip");
 assert.ok(new TextDecoder().decode(await zr.get("note.txt").readBytes()).startsWith("komapress-wasm-ok "));
 
-// 4. Verify v1.4.1 blank-page (scanned flyleaf vs embossed cover) and detached scanner edge trim
+// 4. Verify blank-page detection (scanned flyleaf vs embossed cover) and detached scanner edge trim
 const bw = 400, bh = 600;
 const flyleaf = new Uint8Array(bw * bh);
 for (let i = 0; i < flyleaf.length; i++) flyleaf[i] = 249 + ((i * 13) % 5);
@@ -192,7 +207,7 @@ const pResWhole = processSourceImageToCanvases(blkG, 400, 600, {
 assert.equal(pResWhole.debugPages[0].bg, 0, "JS packer whole mode must infer bg=0 for black-gutter page");
 assert.equal(pResWhole.screens.length, 1);
 
-// 9. Verify v2.0.0 C11-WASM ccLabelU8Wasm & floodFillExteriorU8Wasm kernels
+// 9. Verify C11-WASM ccLabelU8Wasm & floodFillExteriorU8Wasm kernels
 {
   const m = new Uint8Array(64 * 48);
   for (let y = 5; y < 18; y++) m.fill(1, y * 64 + 6, y * 64 + 20);
@@ -212,7 +227,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(filled[0], 0, "Exterior pixel must be 0");
 }
 
-// 10. Verify v2.0.0 normalizeLevels (vintage stretch + lifted-black shadow-floor taper)
+// 10. Verify normalizeLevels (vintage stretch + lifted-black shadow-floor taper)
 {
   const vw = 200, vh = 200;
   const vintage = new Uint8Array(vw * vh).fill(210);
@@ -228,7 +243,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(normN[25 * vw + 25], 250, "Bright moon/title must stay untouched by lifted-black taper");
 }
 
-// 11. Verify v2.0.0 orderRegions (3x2 standard manga = row-first, 4x2 yonkoma = column-first)
+// 11. Verify orderRegions (3x2 standard manga = row-first, 4x2 yonkoma = column-first)
 {
   const makeBox = (x0, y0, x1, y1) => ({ box: [x0, y0, x1, y1], polygon: null, mask: null });
   const grid3x2 = [
@@ -261,7 +276,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(orderRegions(coin, true).length, 3, "JS orderRegions must terminate on coincident boxes");
 }
 
-// 12. Verify v2.0.0 stripScannerEdgeLines (3px gap + k=2 isolated speck) & trimMargins opposite-polarity white bar + 2D dust locality
+// 12. Verify stripScannerEdgeLines (3px gap + k=2 isolated speck) & trimMargins opposite-polarity white bar + 2D dust locality
 {
   const sw = 500, sh = 700;
   const ink = new Uint8Array(sw * sh);
@@ -293,7 +308,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.ok(dsTr.h <= 840, `Scattered bottom margin dust should be trimmed, got h=${dsTr.h}`);
 }
 
-// 13. Verify v2.0.0 2D CC folio isolation beside protruding speech bubble
+// 13. Verify 2D CC folio isolation beside protruding speech bubble
 {
   const w = 700, h = 1000;
   const img = new Uint8Array(w * h).fill(255);
@@ -325,38 +340,49 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(pr[953 * w + 170], 15, "Protruding speech bubble beside folio must remain intact");
 }
 
-// 14. Verify v2.0.0 exact Jordan-curve overlap exclusion masking on interlocking pinwheel panels
+// 14. Verify variational quotient-graph overlap exclusion masking on interlocking pinwheel panels + protruding balloon
 {
-  const w = 700, h = 900;
+  const w = 420, h = 540;
   const img = new Uint8Array(w * h).fill(255);
-  // Draw two non-XY-separable overlapping L/stepped panel frames (caught by 8-CC pinwheel splitter)
-  // Top-right tall panel + protruding bubble overlapping top-left / bottom-left panels
   const drawRect = (x0, y0, x1, y1, fill) => {
     for (let y = y0; y < y1; y++) img.fill(15, y * w + x0, y * w + x1);
-    for (let y = y0 + 5; y < y1 - 5; y++) img.fill(fill, y * w + x0 + 5, y * w + x1 - 5);
+    for (let y = y0 + 4; y < y1 - 4; y++) img.fill(fill, y * w + x0 + 4, y * w + x1 - 4);
   };
-  // 4-panel pinwheel (no full-width H cut and no full-height V cut!) + protruding right-panel bubble into left bbox
-  drawRect(30, 30, 420, 390, 180);   // top-left wide
-  drawRect(450, 30, 670, 560, 165);  // right tall
-  drawRect(30, 420, 260, 870, 150);  // bottom-left tall
-  drawRect(290, 590, 670, 870, 170); // bottom-right wide
-  // Attach a closed speech bubble protruding left from the right-tall panel into x=370..455, y=420..520
-  for (let y = 420; y < 520; y++) {
-    for (let x = 370; x < 456; x++) {
-      const edge = y < 424 || y >= 516 || x < 374 || x >= 452;
+  const fillM = (buf, x0, y0, x1, y1, val) => {
+    for (let y = y0; y < y1; y++) buf.fill(val, y * w + x0, y * w + x1);
+  };
+  drawRect(20, 20, 250, 234, 180);   // top-left wide
+  drawRect(270, 20, 400, 336, 165);  // right tall
+  drawRect(20, 254, 156, 520, 150);  // bottom-left tall
+  drawRect(176, 356, 400, 520, 170); // bottom-right wide
+  // Closed speech balloon protruding left from the right-tall panel into x=220..274, y=254..314
+  for (let y = 254; y < 314; y++) {
+    for (let x = 220; x < 274; x++) {
+      const edge = y < 258 || y >= 310 || x < 224 || x >= 270;
       img[y * w + x] = edge ? 15 : 255;
     }
   }
-  const { regions: pinRegs } = detectPanelRegions(img, w, h, { rtl: true, diagonalPanels: false });
+  const np = w * h;
+  const pm = new Uint8Array(4 * np);
+  fillM(pm.subarray(0 * np, 1 * np), 20, 20, 250, 234, 240);
+  fillM(pm.subarray(1 * np, 2 * np), 270, 20, 400, 336, 240);
+  fillM(pm.subarray(2 * np, 3 * np), 20, 254, 156, 520, 240);
+  fillM(pm.subarray(3 * np, 4 * np), 176, 356, 400, 520, 240);
+  const bm = new Uint8Array(np);
+  fillM(bm, 220, 254, 274, 314, 240);
+  const pinRegs = segmentMlMasksWasm(img, w, h, {
+    panelMasks: pm, panelConfs: new Float32Array([0.94, 0.95, 0.93, 0.92]),
+    balloonMasks: bm, balloonConfs: new Float32Array([0.93]),
+    maskW: w, maskH: h, bgVal: 255, rtl: true,
+  });
   assert.equal(pinRegs.length, 4, `Pinwheel layout should detect 4 panels, got ${pinRegs.length}`);
-  assert.ok(pinRegs.some((r) => r.mask !== null), "Overlapping pinwheel + protruding bubble must attach exact 2D CC exclusion mask!");
+  assert.ok(pinRegs.some((r) => r.mask !== null), "Overlapping pinwheel + protruding balloon must attach exact variational mask!");
 }
 
-// 15. Verify v2.0.0 Pass-1 unbroken perpendicular frame wall veto (wide >800px panel with interior beams)
+// 15. Verify clean-gutter structural prior preserves unbroken perpendicular frame walls
 {
   const w = 900, h = 1000;
   const img = new Uint8Array(w * h).fill(255);
-  // Single tall bordered panel with 4px unbroken left & right frame walls + horizontal white gap inside
   for (let y = 30; y < 970; y++) {
     img.fill(15, y * w + 30, y * w + 34);
     img.fill(15, y * w + 866, y * w + 870);
@@ -364,10 +390,9 @@ assert.equal(pResWhole.screens.length, 1);
   for (let y = 30; y < 34; y++) img.fill(15, y * w + 30, y * w + 870);
   for (let y = 966; y < 970; y++) img.fill(15, y * w + 30, y * w + 870);
   for (let y = 34; y < 220; y++) img.fill(165, y * w + 34, y * w + 866);
-  // 14px pure-white horizontal strip inside panel (only 8px/840px < 1% dark -> would pass Pass 1!)
   for (let y = 234; y < 966; y++) img.fill(170, y * w + 34, y * w + 866);
-  const { regions: beamRegs } = detectPanelRegions(img, w, h, { rtl: true, diagonalPanels: false });
-  assert.equal(beamRegs.length, 1, `Unbroken perpendicular frame wall sliced in Pass 1: got ${beamRegs.length}`);
+  const { regions: beamRegs } = splitCleanGuttersWasm(img, w, h, { rtl: true });
+  assert.equal(beamRegs.length, 1, `Unbroken perpendicular frame wall sliced by clean-gutter split: got ${beamRegs.length}`);
 }
 
 // 16. WASM performance regression check (552x768 hybrid_ostro <= 45 ms/screen)
@@ -385,7 +410,7 @@ assert.equal(pResWhole.screens.length, 1);
   console.log(`[BENCH] WASM hybrid_ostro 552x768 median: ${medMs.toFixed(2)} ms (budget <= 45 ms)`);
 }
 
-// 17. Verify v2.0.0 Python<->JS reading-order parity on overlapping cycles & 5-panel vertical stacks
+// 17. Verify reading-order symmetry on overlapping cycles & 5-panel vertical stacks
 {
   // Overlapping 4-panel cyclic cluster with tied 0-distance cycle edges: deterministic (w, u, v) tie-break
   const cycBoxes = [
@@ -442,7 +467,7 @@ assert.equal(pResWhole.screens.length, 1);
     img.fill(15, y * w + 1320, y * w + 1334);
     img.fill(15, y * w + 1342, y * w + 1356);
   }
-  // 2x2 (= 4px!) dust speck in outer side pad (previously failed fixed `> 3` threshold!)
+  // 2x2 (= 4px) dust speck in outer side pad must not suppress high-DPI folio pruning
   for (let y = 2068; y < 2070; y++) img.fill(15, y * w + 1278, y * w + 1280);
   const pruned = prunePageNumbers(img, w, h);
   let rem = 0;
@@ -454,7 +479,7 @@ assert.equal(pResWhole.screens.length, 1);
 
 // 19. Verify 2-bit XTH 4-tone LUT parity ([255, 85, 170, 0]) in decode + overlay + gamma direction + WASM cache-bust
 {
-  // (a) Gamma direction matches Python dither.py: gamma=1.06 darkens 128 -> 123 (never 133!)
+  // (a) Gamma direction matches C11 dither kernel: gamma=1.06 darkens 128 -> 123 (never 133!)
   assert.equal(gammaLut(1.06)[128], 123, `Gamma curve inverted: got ${gammaLut(1.06)[128]} instead of 123`);
   assert.equal(gammaLut(1.0)[128], 128);
 
@@ -488,12 +513,12 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(decOv.gray[barY * 120 + 6], 0, "Filled progress bar pixel should be Black (0)");
   assert.equal(decOv.gray[barY * 120 + 100], 170, "Unfilled 2-bit progress bar pixel should be LightGrey (170)!");
 
-  // (d) Cache-bust query string on single SIMD128 eink_fast.wasm
+  // (d) Cache-bust query string on single SIMD128 komapress.wasm
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "3.0.0"'), "web/src/wasm.js missing WASM_CACHE_VER = 3.0.0!");
-  assert.ok(wasmJsSrc.includes("eink_fast.wasm?v="), "web/src/wasm.js missing cache-busted eink_fast.wasm URL!");
+  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.0"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.0!");
+  assert.ok(wasmJsSrc.includes("komapress.wasm?v="), "web/src/wasm.js missing cache-busted komapress.wasm URL!");
 
-  // (e) v2.2.0 hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
+  // (e) Hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
   const { getPreset } = await import(path.join(root, "web/src/presets.js"));
   const { composeScreen, footerReservePx, rotateInsetsForLandscape } = await import(path.join(root, "web/src/packer.js"));
   const eego = getPreset("eego-a4");
@@ -538,7 +563,7 @@ assert.equal(pResWhole.screens.length, 1);
   }
   assert.ok(footerInk > 200, "Expected visible stamped bar & counter inside EEGO A4 safe footer band");
 
-  // (e2) Square-screen landscape_halves MUST NOT rotate artwork or overlay (Python <-> JS parity)
+  // (e2) Square-screen landscape_halves MUST NOT rotate artwork or overlay
   const { processSourceImageToCanvases } = await import(path.join(root, "web/src/packer.js"));
   const { buildXtcVolume } = await import(path.join(root, "web/src/formats.js"));
   const { stampOverlayOnGray } = await import(path.join(root, "web/src/overlay.js"));
@@ -547,7 +572,13 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(getPresetDefaults("xteink-x4-pro").bezelSafeArea, true);
   assert.equal(getPresetDefaults("xteink-x3").bezelSafeArea, false);
   const sqSrc = new Uint8Array(600 * 900).fill(255);
-  for (let y = 20; y < 880; y++) sqSrc.fill(20, y * 600 + 20, y * 600 + 580);
+  for (let y = 20; y < 880; y++) {
+    sqSrc.fill(20, y * 600 + 20, y * 600 + 24);
+    sqSrc.fill(20, y * 600 + 576, y * 600 + 580);
+  }
+  for (let y = 20; y < 24; y++) sqSrc.fill(20, y * 600 + 20, y * 600 + 580);
+  for (let y = 876; y < 880; y++) sqSrc.fill(20, y * 600 + 20, y * 600 + 580);
+  for (let y = 60; y < 840; y++) sqSrc.fill(20, y * 600 + 60, y * 600 + 540);
   const sqCfg = {
     width: 500, height: 500, bitDepth: 1, layoutMode: "landscape_halves", landscapeRotation: "cw",
     ditherMode: "floyd", gamma: 1.0, ditherStrength: 0.0, rtl: true,
@@ -630,7 +661,7 @@ assert.equal(pResWhole.screens.length, 1);
   }
 }
 
-// 20. Verify v2.3.0 WASM Lanczos-3/Bicubic resizer, C11 sweep-line folio clustering, and JS O(N log N) halftone-margin guard
+// 20. Verify WASM Lanczos-3/Bicubic resizer, C11 sweep-line folio clustering, and O(N log N) halftone-margin guard
 {
   // (a) WASM resize_u8_separable partition-of-unity & gradient check
   const cSrc = new Uint8Array(97 * 83).fill(173);
@@ -709,7 +740,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.ok(fs.existsSync(path.join(root, "web/src/page_worker.js")), "Missing web/src/page_worker.js");
 }
 
-// 21. Verify v3.0.0 single SIMD128 WASM binary exports, layout/DP kernels, and performance!
+// 21. Verify single SIMD128 WASM binary exports, layout/DP kernels, and performance!
 {
   assert.equal(getWasmInfo().simd, true, "Single SIMD128 WASM module must report simd=true!");
 
@@ -755,7 +786,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(dpNoMin.length, 1);
   assert.equal(dpHighMin.length, 2, "WASM pack_upright_dp_c did not split panels under typography minScales!");
 
-  // O4-5: wasm32 32-bit size_t wraparound guard on 65536x65536 target dimensions (must stay finite, never wrap to 0!)
+  // wasm32 32-bit size_t wraparound guard on 65536x65536 target dimensions (must stay finite, never wrap to 0!)
   const dpOverflow = packUprightDpWasm(dpRegs, 1400, 2000, { width: 65536, height: 65536, panelGap: 12, targetZoom: 1.48 });
   assert.ok(dpOverflow.length >= 1 && dpOverflow.length <= 2, `WASM pack_upright_dp_c 65536x65536 bad screen count: ${dpOverflow.length}`);
   for (const scr of dpOverflow) {
@@ -785,7 +816,7 @@ assert.equal(pResWhole.screens.length, 1);
   console.log(`[BENCH] WASM SIMD128 Lanczos-3 800x1100->480x660: ${dtSimd.toFixed(2)} ms (${(wasmBytes.byteLength / 1024).toFixed(1)} KB)`);
 }
 
-// 22. Verify Web Studio Security & Domain Regressions (H-PAR-03/05/06, D-05/06/07/08/19/25)
+// 22. Verify Web Studio Security & Domain Boundary Guards
 {
   const { decodePageBlobToGrayWasm } = await import(path.join(root, "web/src/wasm.js"));
   const { splitSpreadSmart } = await import(path.join(root, "web/src/image_ops.js"));
@@ -802,7 +833,7 @@ assert.equal(pResWhole.screens.length, 1);
   };
   const XTG = [0x58, 0x54, 0x47, 0x00];
 
-  // H-PAR-05: truncated / corrupt blobs throw BEFORE touching WASM linear memory (0 corrupted canary bytes)
+  // Truncated / corrupt blobs throw BEFORE touching WASM linear memory (0 corrupted canary bytes)
   const guard = ex.wasm_alloc(4096);
   new Uint8Array(ex.memory.buffer, guard, 4096).fill(0xA5);
   assert.throws(() => stampOverlayOnBlob(mkHdr(XTG, 552, 768, 69 * 768, 16), 2, 10, [0], { showProgressBar: true }));
@@ -811,9 +842,9 @@ assert.equal(pResWhole.screens.length, 1);
   assert.throws(() => renderCanvasToPageWasm(new Uint8Array(16), 552, 768, { bitDepth: 1, ditherMode: "floyd" }));
   const corrupt = new Uint8Array(ex.memory.buffer, guard, 4096).filter((v) => v !== 0xA5).length;
   ex.wasm_free(guard);
-  assert.equal(corrupt, 0, `H-PAR-05: WASM canary corrupted (${corrupt} bytes)!`);
+  assert.equal(corrupt, 0, `WASM canary corrupted (${corrupt} bytes)!`);
 
-  // H-PAR-06 & H-PAR-03: XTG rejected in XTCH volume; progressBarSkipCover=false stamps cover
+  // XTG rejected in XTCH volume; progressBarSkipCover=false stamps cover
   const b1 = renderCanvasToPageWasm(new Uint8Array(32 * 32).fill(200), 32, 32, { bitDepth: 1, ditherMode: "floyd" }).blob;
   assert.throws(() => buildXtcVolume({
     title: "T", author: "", publisher: "", language: "en",
@@ -827,9 +858,9 @@ assert.equal(pResWhole.screens.length, 1);
   });
   const p0Off = Number(new DataView(volNoSkip.buffer).getBigUint64(56 + 256 + 96, true));
   const p0Bytes = volNoSkip.subarray(p0Off, p0Off + b1.length);
-  assert.ok(p0Bytes.some((v, i) => v !== b1[i]), "H-PAR-03: cover page 0 was not stamped when progressBarSkipCover=false");
+  assert.ok(p0Bytes.some((v, i) => v !== b1[i]), "cover page 0 was not stamped when progressBarSkipCover=false");
 
-  // D-19: decodePageBlobToGrayWasm rejects truncated/mismatched blobs & zip.js unescapes XML entities
+  // decodePageBlobToGrayWasm rejects truncated/mismatched blobs & zip.js unescapes XML entities
   assert.throws(() => decodePageBlobToGrayWasm(new Uint8Array(10)), /Truncated/);
   const badBlob = new Uint8Array(30);
   badBlob.set(XTG, 0);
@@ -845,7 +876,7 @@ assert.equal(pResWhole.screens.length, 1);
   const parsedZip = await extractArchivePages(zBytes.buffer.slice(zBytes.byteOffset, zBytes.byteOffset + zBytes.byteLength), "test.cbz");
   assert.equal(parsedZip.meta.title, "Cat & Mouse <Vol 1>");
 
-  // D-05: upright visualGray (768x552) with landscapeRotation=null stamps along bottom edge
+  // Upright visualGray (768x552) with landscapeRotation=null stamps along bottom edge
   const vis = new Uint8Array(768 * 552).fill(255);
   const stVis = stampOverlayOnGray(vis, 768, 552, 1, 5, [0], {
     showProgressBar: true, showPageNumbers: false, barHeight: 4, bitDepth: 1, skipCover: true, landscapeRotation: null,
@@ -853,31 +884,39 @@ assert.equal(pResWhole.screens.length, 1);
   let botBlack = 0, leftBlack = 0;
   for (let x = 0; x < 768; x++) if (stVis[550 * 768 + x] === 0) botBlack++;
   for (let y = 0; y < 500; y++) if (stVis[y * 768 + 1] === 0) leftBlack++;
-  assert.ok(botBlack > 100 && leftBlack === 0, `D-05: bar misplaced (bot=${botBlack}, left=${leftBlack})`);
+  assert.ok(botBlack > 100 && leftBlack === 0, `overlay bar misplaced (bot=${botBlack}, left=${leftBlack})`);
 
-  // D-06 & D-07: diagonal split emits 2 panels; identical boxes preserve [0, 1]
-  const dw = 600, dh = 800;
+  // Diagonal neural masks emit 2 cleanly separated masked panels; identical boxes preserve [0, 1]
+  const dw = 360, dh = 480;
   const diagGray = new Uint8Array(dw * dh).fill(255);
-  for (let y = 30; y < 770; y++) {
-    for (let x = 30; x < 570; x++) {
-      const border = y < 36 || y >= 764 || x < 36 || x >= 564;
-      const diagLine = Math.abs((x - 300) - (y - 400) * 0.25);
-      diagGray[y * dw + x] = diagLine < 8 ? 255 : (diagLine < 13 || border ? 10 : 140);
+  const diagPm = new Uint8Array(2 * dw * dh);
+  for (let y = 20; y < 460; y++) {
+    for (let x = 20; x < 340; x++) {
+      const border = y < 24 || y >= 456 || x < 24 || x >= 336;
+      const signed = (x - 180) - (y - 240) * 0.25;
+      const diagLine = Math.abs(signed);
+      diagGray[y * dw + x] = diagLine < 6 ? 255 : (diagLine < 10 || border ? 10 : 150);
+      if (signed <= -6) diagPm[y * dw + x] = 240;
+      else if (signed >= 6) diagPm[dw * dh + y * dw + x] = 240;
     }
   }
-  const detDiag = detectPanelRegions(diagGray, dw, dh, { rtl: true, diagonalPanels: true });
-  assert.equal(detDiag.regions.length, 2, `D-06: expected 2 diagonal panels, got ${detDiag.regions.length}`);
+  const detDiag = segmentMlMasksWasm(diagGray, dw, dh, {
+    panelMasks: diagPm, panelConfs: new Float32Array([0.94, 0.94]),
+    maskW: dw, maskH: dh, bgVal: 255, rtl: true,
+  });
+  assert.equal(detDiag.length, 2, `expected 2 diagonal panels, got ${detDiag.length}`);
+  assert.ok(detDiag.some((r) => r.mask !== null), "diagonal panels must carry pixel-exact variational masks");
   assert.deepEqual(Array.from(orderPanelBoxesWasm([[100, 100, 300, 300], [100, 100, 300, 300]], true, 12)), [0, 1]);
 
-  // D-08: unbordered multi-line speech bubble not sliced on 6px inter-line gaps
+  // Unbordered multi-line speech bubble not sliced on 6px inter-line gaps
   const bub = new Uint8Array(600 * 800).fill(255);
   for (let row = 0; row < 12; row++) {
     const y0 = 120 + row * 48;
     for (let y = y0; y < y0 + 40; y++) for (let x = 80; x < 520; x++) if ((x % 10) < 3) bub[y * 600 + x] = 20;
   }
-  assert.equal(detectPanelRegions(bub, 600, 800, { rtl: true, diagonalPanels: false }).regions.length, 1);
+  assert.equal(splitCleanGuttersWasm(bub, 600, 800, { rtl: true }).regions.length, 1);
 
-  // D-25: 1.135 cover stays 1; 3-page foldout splits into 3; gammaLut matches round-half-even across all 256 entries
+  // 1.135 cover stays 1; 3-page foldout splits into 3; gammaLut matches round-half-even across all 256 entries
   assert.equal(splitSpreadSmart(new Uint8Array(1135 * 1000).fill(200), 1135, 1000, true).length, 1);
   assert.equal(splitSpreadSmart(new Uint8Array(2400 * 900).fill(255), 2400, 900, true).length, 3);
   const lut106 = gammaLut(1.06);
@@ -885,7 +924,7 @@ assert.equal(pResWhole.screens.length, 1);
     const exact = Math.pow(i / 255, 1.06) * 255;
     const f = Math.floor(exact), d = exact - f;
     const expected = d > 0.5 ? f + 1 : d < 0.5 ? f : ((f & 1) === 0 ? f : f + 1);
-    assert.equal(lut106[i], Math.max(0, Math.min(255, expected)), `D-25: gammaLut mismatch at ${i}`);
+    assert.equal(lut106[i], Math.max(0, Math.min(255, expected)), `gammaLut mismatch at ${i}`);
   }
 }
 
@@ -932,7 +971,7 @@ assert.equal(pResWhole.screens.length, 1);
   assert.ok(finalHeap <= heapAt10 + 4 * 1024 * 1024, `WASM heap grew monotonically from page 10 (${heapAt10}) to page 50 (${finalHeap})`);
   console.log(`[HEAP] 50-page WASM stress: active=${finalActive} B, heap=${(finalHeap / (1024 * 1024)).toFixed(2)} MiB (page10=${(heapAt10 / (1024 * 1024)).toFixed(2)} MiB)`);
 
-  // 24. Critic R2 C-1 & C-2 WASM memory-safety guards (dirty arena + invalid barHeight; 32-bit wrap count)
+  // 24. WASM memory-safety guards (dirty arena + invalid barHeight; 32-bit wrap count)
   const poison = ex.wasm_alloc(64);
   new Uint32Array(ex.memory.buffer, poison, 16).fill(0xdeadbeef);
   ex.wasm_free(poison);
@@ -953,36 +992,422 @@ assert.equal(pResWhole.screens.length, 1);
   ex.wasm_free(pRegs);
   ex.wasm_free(pList);
 
-  // 25. Critic R3-C1 & R3-M1 WASM guards (kp_postprocess_regions_u8 poly_count wrap & kp_audit_reading_order_u8 cap)
+  // 25. WASM poly_xy_len cap & kp_audit_reading_order_u8 cap guards
   {
-    const pImg = ex.wasm_alloc(64 * 64);
-    new Uint8Array(ex.memory.buffer, pImg, 64 * 64).fill(255);
-    const pIn = ex.wasm_alloc(ex.kp_region_list_size());
-    const pOut = ex.wasm_alloc(ex.kp_region_list_size());
+    const pList2 = ex.wasm_alloc(ex.kp_region_list_size());
     const pReg = ex.wasm_alloc(36);
     const pPoly = ex.wasm_alloc(48);
     new Int32Array(ex.memory.buffer, pReg, 9).set([0, 0, 32, 32, 0, 0x10000001, -1, 0, 0]);
-    // Write crafted kp_region_list_t {regions, count=1, poly_xy, poly_xy_len=0x20000002, masks_u8=0, masks_len=0}
-    new Int32Array(ex.memory.buffer, pIn, 6).set([pReg, 1, pPoly, 0x20000002, 0, 0]);
-    const rcWrapPp = ex.kp_postprocess_regions_u8(pImg, 64, 64, 255, 1, pIn, pOut);
-    assert.equal(rcWrapPp, -1, "R3-C1: kp_postprocess_regions_u8 must reject 32-bit wrap poly_count");
-    ex.kp_region_list_free(pOut);
+    const rcWrapPoly = ex.kp_region_list_build(pList2, pReg, 1, pPoly, 0x20000002, 0, 0);
+    assert.equal(rcWrapPoly, -1, "kp_region_list_build must reject 32-bit wrap poly_xy_len");
+    ex.kp_region_list_free(pList2);
     ex.wasm_free(pPoly);
     ex.wasm_free(pReg);
-    ex.wasm_free(pOut);
-    ex.wasm_free(pIn);
-    ex.wasm_free(pImg);
+    ex.wasm_free(pList2);
 
     const pBox = ex.wasm_alloc(16);
     const pInv = ex.wasm_alloc(4);
     const pMir = ex.wasm_alloc(4);
     const rcOrdCap = ex.kp_audit_reading_order_u8(pBox, 5000, 64, 64, 1, pInv, pMir);
-    assert.equal(rcOrdCap, -1, "R3-M1: kp_audit_reading_order_u8 must reject n_boxes > 4096");
+    assert.equal(rcOrdCap, -1, "kp_audit_reading_order_u8 must reject n_boxes > 4096");
     ex.wasm_free(pMir);
     ex.wasm_free(pInv);
     ex.wasm_free(pBox);
   }
-  assert.equal(ex.wasm_active_bytes(), 0, "R3: WASM active bytes non-zero after R3 security guards");
+  assert.equal(ex.wasm_active_bytes(), 0, "WASM active bytes non-zero after security guards");
+
+  // 26. WebNN/WebGPU/WASM Variational Neuro-Symbolic Engine (`segmentMlMasksWasm`, `hybridArbitrateWasm`, `letterboxRtmdetD1`)
+  {
+    const caps = probeBrowserAccelerators();
+    assert.equal(typeof caps.webnn, "boolean");
+    assert.equal(typeof caps.webgpu, "boolean");
+    assert.equal(caps.wasmSimd, true);
+
+    const mw = 400, mh = 600;
+    const img = new Uint8Array(mw * mh).fill(255);
+    const fillRect = (buf, bw, x0, y0, x1, y1, val) => {
+      for (let y = y0; y < y1; y++) buf.fill(val, y * bw + x0, y * bw + x1);
+    };
+    const drawFrame = (x0, y0, x1, y1, fill) => {
+      fillRect(img, mw, x0, y0, x1, y1, 15);
+      fillRect(img, mw, x0 + 4, y0 + 4, x1 - 4, y1 - 4, fill);
+    };
+    drawFrame(24, 24, 376, 280, 175);
+    drawFrame(24, 320, 376, 576, 165);
+    // Protruding speech balloon owned by top panel overlapping bottom panel
+    fillRect(img, mw, 70, 240, 160, 345, 12);
+    fillRect(img, mw, 73, 243, 157, 342, 255);
+    fillRect(img, mw, 92, 265, 138, 318, 18);
+    // Wide gutter caption bar between the two rows
+    fillRect(img, mw, 48, 290, 340, 306, 20);
+
+    // Mirror image horizontally for bit-exact D1 verification
+    const imgM = new Uint8Array(mw * mh);
+    for (let y = 0; y < mh; y++) {
+      for (let x = 0; x < mw; x++) imgM[y * mw + (mw - 1 - x)] = img[y * mw + x];
+    }
+
+    // 26a. Exact D1 symmetry of letterboxRtmdetD1 across all 3 BGR channels
+    const lb1 = letterboxRtmdetD1(img, mw, mh);
+    const lb2 = letterboxRtmdetD1(imgM, mw, mh);
+    assert.equal(lb1.nw, lb2.nw);
+    assert.equal(lb1.nh, lb2.nh);
+    assert.equal(lb1.px, lb2.px);
+    assert.equal(lb1.py, lb2.py);
+    const plane = 960 * 960;
+    for (let c = 0; c < 3; c++) {
+      const off = c * plane;
+      for (let y = lb1.py; y < lb1.py + lb1.nh; y += 7) {
+        for (let x = lb1.px; x < lb1.px + lb1.nw; x += 5) {
+          const mx = 959 - x;
+          assert.equal(lb1.tensor[off + y * 960 + x], lb2.tensor[off + y * 960 + mx], `letterboxRtmdetD1 D1 mismatch c=${c} (${x},${y})`);
+        }
+      }
+    }
+
+    // 26b. segmentMlMasksWasm + hybridArbitrateWasm exact D1 & 0-defect arbitration
+    const pm = new Uint8Array(2 * mw * mh);
+    fillRect(pm.subarray(0, mw * mh), mw, 24, 24, 376, 282, 240);
+    fillRect(pm.subarray(mw * mh, 2 * mw * mh), mw, 24, 318, 376, 576, 240);
+    const bm = new Uint8Array(mw * mh);
+    fillRect(bm, mw, 70, 240, 160, 345, 240);
+    const tb = new Int32Array([48, 290, 340, 306]);
+
+    const pmM = new Uint8Array(2 * mw * mh);
+    fillRect(pmM.subarray(0, mw * mh), mw, mw - 376, 24, mw - 24, 282, 240);
+    fillRect(pmM.subarray(mw * mh, 2 * mw * mh), mw, mw - 376, 318, mw - 24, 576, 240);
+    const bmM = new Uint8Array(mw * mh);
+    fillRect(bmM, mw, mw - 160, 240, mw - 70, 345, 240);
+    const tbM = new Int32Array([mw - 340, 290, mw - 48, 306]);
+
+    const r1 = segmentMlMasksWasm(img, mw, mh, {
+      panelMasks: pm, panelConfs: new Float32Array([0.94, 0.92]),
+      balloonMasks: bm, balloonConfs: new Float32Array([0.91]),
+      textBoxes: tb, maskW: mw, maskH: mh, bgVal: 255, rtl: true,
+    });
+    const r2 = segmentMlMasksWasm(imgM, mw, mh, {
+      panelMasks: pmM, panelConfs: new Float32Array([0.94, 0.92]),
+      balloonMasks: bmM, balloonConfs: new Float32Array([0.91]),
+      textBoxes: tbM, maskW: mw, maskH: mh, bgVal: 255, rtl: false,
+    });
+    assert.equal(r1.length, 2, `segmentMlMasksWasm expected 2 panels, got ${r1.length}`);
+    assert.equal(r2.length, 2);
+    for (let i = 0; i < 2; i++) {
+      assert.equal(r2[i].box[0], mw - r1[i].box[2], `D1 x0 mismatch panel ${i}`);
+      assert.equal(r2[i].box[2], mw - r1[i].box[0], `D1 x1 mismatch panel ${i}`);
+      assert.equal(r2[i].box[1], r1[i].box[1], `D1 y0 mismatch panel ${i}`);
+      assert.equal(r2[i].box[3], r1[i].box[3], `D1 y1 mismatch panel ${i}`);
+      assert.equal(Boolean(r1[i].mask), Boolean(r2[i].mask));
+      if (r1[i].mask && r2[i].mask) {
+        const bw = r1[i].box[2] - r1[i].box[0], bh = r1[i].box[3] - r1[i].box[1];
+        for (let y = 0; y < bh; y++) {
+          for (let x = 0; x < bw; x++) {
+            assert.equal(r1[i].mask[y * bw + x], r2[i].mask[y * bw + (bw - 1 - x)], `D1 mask mismatch p=${i} (${x},${y})`);
+          }
+        }
+      }
+    }
+    const arbClean = hybridArbitrateWasm(img, mw, mh, r1, 255, { rtl: true, targetW: 552, targetH: 768 });
+    assert.equal(arbClean.regions.length, 2, `hybridArbitrateWasm should keep clean 2-panel ML output, got ${arbClean.regions.length}`);
+    // On balloon+caption-blocked gutter without ML masks, clean-gutter prior safely abstains (1 whole region, 0 bubble bisection!)
+    const arbBlocked = hybridArbitrateWasm(img, mw, mh, [], 255, { rtl: true, targetW: 552, targetH: 768 });
+    assert.equal(arbBlocked.regions.length, 1, `hybridArbitrateWasm must abstain safely on balloon-blocked gutter without ML masks, got ${arbBlocked.regions.length}`);
+    // On an unobstructed clean-gutter 2-panel page without ML masks, clean-gutter prior rescues BOTH panels!
+    const clean2 = new Uint8Array(mw * mh).fill(255);
+    fillRect(clean2, mw, 24, 24, 376, 280, 15);
+    fillRect(clean2, mw, 28, 28, 372, 276, 175);
+    fillRect(clean2, mw, 24, 320, 376, 576, 15);
+    fillRect(clean2, mw, 28, 324, 372, 572, 165);
+    const arbRescue = hybridArbitrateWasm(clean2, mw, mh, [], 255, { rtl: true, targetW: 552, targetH: 768 });
+    assert.equal(arbRescue.regions.length, 2, `hybridArbitrateWasm should rescue clean-gutter 2-panel page, got ${arbRescue.regions.length}`);
+    assert.equal(ex.wasm_active_bytes(), 0, "Hybrid WASM wrappers leaked memory!");
+  }
+
+  // 27. Non-dyadic letterbox exact C11/JS parity, pure-JS SHA-256 NIST vector, resetMlSession,
+  //     truncated WASM buffer RangeError guards, and ZIP64 archive round-trip safety
+  {
+    const dims = [
+      [800, 1150],
+      [1000, 1400],
+      [600, 900],
+      [400, 600],
+      [1200, 800],
+    ];
+    for (const [dw, dh] of dims) {
+      const g = new Uint8Array(dw * dh);
+      const gm = new Uint8Array(dw * dh);
+      for (let y = 0; y < dh; y++) {
+        for (let x = 0; x < dw; x++) {
+          const v = ((x * 7 + y * 13) ^ (x >> 2)) & 255;
+          g[y * dw + x] = v;
+          gm[y * dw + (dw - 1 - x)] = v;
+        }
+      }
+      const a = letterboxRtmdetD1(g, dw, dh);
+      const b = letterboxRtmdetD1(gm, dw, dh);
+      // Native C11 parity: 16-px floor after round-half-to-even scaling
+      const scale = Math.min(960 / dw, 960 / dh);
+      const roundEven = (v) => {
+        const f = Math.floor(v), d = v - f;
+        if (d > 0.5) return f + 1;
+        if (d < 0.5) return f;
+        return (f & 1) ? f + 1 : f;
+      };
+      const expNw = Math.max(16, Math.floor(roundEven(dw * scale) / 16) * 16);
+      const expNh = Math.max(16, Math.floor(roundEven(dh * scale) / 16) * 16);
+      assert.equal(a.nw, expNw, `letterbox nw mismatch on ${dw}x${dh}: got ${a.nw} exp ${expNw}`);
+      assert.equal(a.nh, expNh, `letterbox nh mismatch on ${dw}x${dh}: got ${a.nh} exp ${expNh}`);
+      assert.equal(a.nw % 16, 0);
+      assert.equal(a.nh % 16, 0);
+      assert.equal(a.px, Math.floor((960 - expNw) / 2));
+      assert.equal(a.py, Math.floor((960 - expNh) / 2));
+      // Bit-exact D1 horizontal mirror symmetry on every non-dyadic size!
+      for (let y = a.py; y < a.py + a.nh; y += 11) {
+        for (let x = a.px; x < a.px + a.nw; x += 9) {
+          assert.equal(a.tensor[y * 960 + x], b.tensor[y * 960 + (959 - x)], `non-dyadic D1 drift ${dw}x${dh} (${x},${y})`);
+        }
+      }
+    }
+
+    // Pure-JS FIPS-180-4 SHA-256 NIST vector ("abc")
+    assert.equal(
+      sha256PureJsHex(new TextEncoder().encode("abc")),
+      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    );
+    resetMlSession();
+    assert.equal(getActiveMlProvider(), null);
+
+    // Truncated TypedArray must throw RangeError across wasm.js wrappers (never OOB read/leak!)
+    const tiny = new Uint8Array(10);
+    assert.throws(() => splitCleanGuttersWasm(tiny, 64, 64), RangeError);
+    assert.throws(() => resizeU8Wasm(tiny, 64, 64, 32, 32), RangeError);
+    assert.throws(() => ccLabelU8Wasm(tiny, 64, 64, 16), RangeError);
+    assert.throws(() => descreenHalftoneU8Wasm(tiny, 64, 64), RangeError);
+    assert.throws(() => flatFieldSpineU8Wasm(tiny, 64, 64), RangeError);
+    assert.throws(() => rotateSmallAngleU8Wasm(tiny, 64, 64, 1.0, 255), RangeError);
+    assert.throws(() => renderCanvasToPageWasm(tiny, 64, 64, { width: 64, height: 64, bitDepth: 1 }), RangeError);
+    assert.throws(() => boxProjectU8Wasm(tiny, tiny, 64, 64, 0, 0, 64, 64), RangeError);
+    assert.throws(() => ccFindBboxesSubboxDsWasm(tiny, 64, 64, 0, 0, 64, 64, 1, 2, 4, 8), RangeError);
+    assert.throws(() => estimatePanelMinScalesWasm(tiny, 64, 64, [[0, 0, 64, 64]], 1.0, 2.0, 9.5), RangeError);
+    assert.throws(() => composeScreenWasm(tiny, 64, 64, [{ box: [0, 0, 64, 64], poly: null, mask: null }], 0, 1, [1.0], 1, true, 64, 64, 4, 255, 0, [0, 0, 0, 0], false), RangeError);
+    assert.equal(ex.wasm_active_bytes(), 0, "Truncated buffer RangeError leaked WASM memory!");
+
+    // 28. Per-slice background inference in landscape_halves (matching native C11) & page_worker rotation parity
+    {
+      const lw = 600, lh = 1200;
+      const dual = new Uint8Array(lw * lh).fill(255);
+      // Top half bright white with dark frame; bottom half dark-bg flashback with dark outer surround
+      for (let y = 30; y < 520; y++) {
+        for (let x = 30; x < 570; x++) {
+          if (x < 34 || x >= 566 || y < 34 || y >= 516) dual[y * lw + x] = 15;
+          else if (x > 120 && x < 480 && y > 120 && y < 440) dual[y * lw + x] = 180;
+        }
+      }
+      for (let y = 560; y < 1200; y++) dual.fill(10, y * lw, (y + 1) * lw);
+      // Corner pins inside the dark half keep the dark outer surround inside the trimmed bottom slice
+      for (let y = 575; y < 595; y++) dual.fill(230, y * lw + 16, y * lw + 36);
+      for (let y = 1165; y < 1185; y++) dual.fill(230, y * lw + 564, y * lw + 584);
+      for (let y = 640; y < 860; y++) dual.fill(160, y * lw + 80, y * lw + 520);
+      for (let y = 900; y < 1120; y++) dual.fill(160, y * lw + 80, y * lw + 520);
+      const lres = processSourceImageToCanvases(dual, lw, lh, {
+        width: 480, height: 800, bitDepth: 1, layoutMode: "landscape_halves",
+        rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+        marginPad: 4, bezelInsets: [0, 0, 0, 0], progressBar: false, pageNumbers: false,
+      });
+      assert.ok(lres.screens.length >= 2, `landscape_halves expected >=2 screens, got ${lres.screens.length}`);
+      // Top half corner filled with white (255), bottom half corner filled with black (0)
+      assert.equal(lres.screens[0].gray[0], 255, "top half canvas corner should use white slice bg");
+      assert.equal(lres.screens[lres.screens.length - 1].gray[0], 0, "bottom half canvas corner should use dark slice bg");
+
+      // Verify page_worker.js mirrors worker.js post-dither landscape rotation contract
+      const pwSrc = fs.readFileSync(path.join(root, "web/src/page_worker.js"), "utf8");
+      assert.ok(pwSrc.includes("scr.visualGray") && pwSrc.includes("landRot"), "page_worker.js must mirror worker.js post-dither landscape rotation");
+    }
+
+    // ZIP64 archive parsing: synthesize valid stored entry with ZIP64 extra field (tag 0x0001)
+    const payload = new TextEncoder().encode("zip64-hello-komapress");
+    const nameBytes = new TextEncoder().encode("001.txt");
+    const lfhLen = 30 + nameBytes.length;
+    const z64Extra = new Uint8Array(4 + 24);
+    const z64dv = new DataView(z64Extra.buffer);
+    z64dv.setUint16(0, 0x0001, true);
+    z64dv.setUint16(2, 24, true);
+    z64dv.setBigUint64(4, BigInt(payload.length), true);
+    z64dv.setBigUint64(12, BigInt(payload.length), true);
+    z64dv.setBigUint64(20, 0n, true);
+    const cdOff = lfhLen + payload.length;
+    const cdLen = 46 + nameBytes.length + z64Extra.length;
+    const z64EocdOff = cdOff + cdLen;
+    const z64LocOff = z64EocdOff + 56;
+    const eocdOff = z64LocOff + 20;
+    const z64Buf = new Uint8Array(eocdOff + 22);
+    const dv = new DataView(z64Buf.buffer);
+    // LFH
+    dv.setUint32(0, 0x04034b50, true);
+    dv.setUint16(4, 45, true);
+    dv.setUint32(18, payload.length, true);
+    dv.setUint32(22, payload.length, true);
+    dv.setUint16(26, nameBytes.length, true);
+    z64Buf.set(nameBytes, 30);
+    z64Buf.set(payload, lfhLen);
+    // CDH with 0xFFFFFFFF sentinels resolved via ZIP64 extra field
+    dv.setUint32(cdOff + 0, 0x02014b50, true);
+    dv.setUint16(cdOff + 4, 45, true);
+    dv.setUint16(cdOff + 6, 45, true);
+    dv.setUint32(cdOff + 20, 0xFFFFFFFF, true);
+    dv.setUint32(cdOff + 24, 0xFFFFFFFF, true);
+    dv.setUint16(cdOff + 28, nameBytes.length, true);
+    dv.setUint16(cdOff + 30, z64Extra.length, true);
+    dv.setUint32(cdOff + 42, 0xFFFFFFFF, true);
+    z64Buf.set(nameBytes, cdOff + 46);
+    z64Buf.set(z64Extra, cdOff + 46 + nameBytes.length);
+    // ZIP64 EOCD
+    dv.setUint32(z64EocdOff + 0, 0x06064b50, true);
+    dv.setBigUint64(z64EocdOff + 4, 44n, true);
+    dv.setBigUint64(z64EocdOff + 24, 1n, true);
+    dv.setBigUint64(z64EocdOff + 32, 1n, true);
+    dv.setBigUint64(z64EocdOff + 40, BigInt(cdLen), true);
+    dv.setBigUint64(z64EocdOff + 48, BigInt(cdOff), true);
+    // ZIP64 EOCD Locator
+    dv.setUint32(z64LocOff + 0, 0x07064b50, true);
+    dv.setBigUint64(z64LocOff + 8, BigInt(z64EocdOff), true);
+    dv.setUint32(z64LocOff + 16, 1, true);
+    // Standard EOCD with 0xFFFF / 0xFFFFFFFF sentinels
+    dv.setUint32(eocdOff + 0, 0x06054b50, true);
+    dv.setUint16(eocdOff + 8, 0xFFFF, true);
+    dv.setUint16(eocdOff + 10, 0xFFFF, true);
+    dv.setUint32(eocdOff + 12, 0xFFFFFFFF, true);
+    dv.setUint32(eocdOff + 16, 0xFFFFFFFF, true);
+    const z64Read = openZip(z64Buf.buffer);
+    assert.equal(new TextDecoder().decode(await z64Read.get("001.txt").readBytes()), "zip64-hello-komapress");
+
+    // 29. rasterizePolyU8Wasm integer/vertex validation, 4px borderRingMedian parity,
+    //     exact double polygon vertex preservation, & orderRegionsWasm roundHalfEven parity
+    {
+      assert.throws(() => rasterizePolyU8Wasm([[0, 0], [10, 0], [10, 10]], 0, 0, 1.5, 10), RangeError);
+      assert.throws(() => rasterizePolyU8Wasm([[0, 0], [10, 0]], 0, 0, 10, 10), RangeError);
+      assert.throws(() => rasterizePolyU8Wasm([[0, 0], [10, 0], [10, 10]], 0, 0, 0, 10), RangeError);
+
+      // 1px black scanner rim on a 400x600 white page -> 4px borderRingMedian MUST infer white (255), matching C11!
+      const rw = 400, rh = 600;
+      const rim = new Uint8Array(rw * rh).fill(255);
+      for (let x = 0; x < rw; x++) { rim[x] = 0; rim[(rh - 1) * rw + x] = 0; }
+      for (let y = 0; y < rh; y++) { rim[y * rw] = 0; rim[y * rw + rw - 1] = 0; }
+      for (let y = 40; y < 560; y++) {
+        for (let x = 40; x < 360; x++) {
+          if (x < 44 || x >= 356 || y < 44 || y >= 556) rim[y * rw + x] = 15;
+          else rim[y * rw + x] = 175;
+        }
+      }
+      const rimRes = processSourceImageToCanvases(rim, rw, rh, {
+        width: 480, height: 800, bitDepth: 1, layoutMode: "whole",
+        rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+        marginPad: 4, bezelInsets: [0, 0, 0, 0], progressBar: false, pageNumbers: false,
+      });
+      assert.equal(rimRes.screens[0].gray[0], 255, "borderRingMedian 4px ring must classify 1px black rim page as white");
+
+      // Fractional double polygon coordinates rasterize deterministically without truncation
+      const fracPoly = [[2.25, 2.5], [29.75, 2.5], [25.5, 29.25], [6.25, 29.25]];
+      const fracMask = rasterizePolyU8Wasm(fracPoly, 0, 0, 32, 32);
+      assert.equal(fracMask[16 * 32 + 16], 255, "Interior of fractional polygon must be rasterized=255");
+      assert.equal(fracMask[0], 0, "Exterior of fractional polygon must be rasterized=0");
+
+      // Top-seam straddling inset precedes bottom full-bleed panel in WASM orderRegions parity with C11
+      const ordSeam = orderRegions([
+        { box: [0, 850, 998, 1600] },
+        { box: [254, 846, 466, 1086] },
+      ], true);
+      assert.equal(ordSeam[0].box[1], 846, "WASM orderRegions must put top-seam inset before bottom full-bleed");
+
+      // 30. Exact numeric gammaLut keying, orderRegions page-dim tolerance, bezel overflow reset & Float32 letterbox parity
+      const lutA = gammaLut(1.1001);
+      const lutB = gammaLut(1.1004);
+      assert.notStrictEqual(lutA, lutB, "gammaLut must key exact numeric gamma without rounding collision");
+      const ordCol = orderRegions([
+        { box: [800, 0, 2000, 1500] },
+        { box: [0, 0, 824, 1000] },
+        { box: [800, 1300, 865, 1900] },
+      ], true, 2000, 2000);
+      assert.deepEqual(ordCol.map((r) => r.box[0]), [800, 0, 800], "orderRegions(pageW, pageH) must preserve tolerance overlap guard");
+
+      // Overflowing bezel inset pair resets to full target width (no 1px horizontal smudge)
+      const bzSrc = new Uint8Array(600 * 800).fill(255);
+      for (let y = 40; y < 760; y++) bzSrc.fill(100, y * 600 + 40, y * 600 + 560);
+      const bzRes = processSourceImageToCanvases(bzSrc, 600, 800, {
+        width: 480, height: 800, bitDepth: 1, layoutMode: "whole",
+        rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+        marginPad: 4, bezelSafeArea: true, bezelInsets: [0, 300, 0, 300],
+        progressBar: false, pageNumbers: false,
+      });
+      let bzDarkCols = 0;
+      for (let x = 80; x < 400; x++) {
+        let cd = 0;
+        for (let y = 40; y < 760; y++) if (bzRes.screens[0].gray[y * 480 + x] < 200) cd++;
+        if (cd >= 20) bzDarkCols++;
+      }
+      assert.ok(bzDarkCols >= 200, `Overflowing bezel inset pair collapsed horizontal layout (${bzDarkCols} dark cols)`);
+
+      // Float32 RTMDet letterbox tensor parity against exact IEEE-754 float32 formula
+      const lbGray = new Uint8Array(120 * 160);
+      for (let i = 0; i < lbGray.length; i++) lbGray[i] = (i * 37 + 13) & 255;
+      const lb = letterboxRtmdetD1(lbGray, 120, 160);
+      const mean0 = Math.fround(103.53), inv0 = Math.fround(1.0 / 57.375);
+      const padExpected = Math.fround((Math.fround(114.0) - mean0) * inv0);
+      assert.equal(lb.tensor[0], padExpected, "letterboxRtmdetD1 padding value must match exact C11 Float32");
+
+      // 31. D1 mirror-invariant default orderRegions, strict gammaLut validation + cache reset,
+      //     non-wrapping 32-bit bezel insets, and post-folio-prune blank page skip parity
+      const asymW = 1000;
+      const asymBoxes = [
+        { box: [40, 20, 260, 420] },
+        { box: [280, 20, 500, 420] },
+        { box: [40, 440, 500, 820] },
+      ];
+      const asymMirror = asymBoxes.map((r) => ({ box: [asymW - r.box[2], r.box[1], asymW - r.box[0], r.box[3]] }));
+      const oRtl = orderRegions(asymBoxes, true);
+      const oLtr = orderRegions(asymMirror, false);
+      assert.deepEqual(
+        oRtl.map((r) => [asymW - r.box[2], r.box[1], asymW - r.box[0], r.box[3]]),
+        oLtr.map((r) => r.box),
+        "orderRegions with default pageW=0,pageH=0 must be exact D1 mirror-invariant"
+      );
+
+      for (const badG of [0, -0, -1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        assert.throws(() => gammaLut(badG), RangeError, `gammaLut(${badG}) must throw RangeError`);
+      }
+      const rotHuge = rotateInsetsForLandscapeWasm([0x100000064, 0, 0, 0], "cw");
+      assert.equal(rotHuge[3], 0x7fffffff, "Huge bezel inset must saturate instead of wrapping 32-bit bitwise");
+      const wrapRes = processSourceImageToCanvases(bzSrc, 600, 800, {
+        width: 480, height: 800, bitDepth: 1, layoutMode: "whole",
+        rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+        marginPad: 4, bezelSafeArea: true, bezelInsets: [0, 0x100000064, 0, 0],
+        progressBar: false, pageNumbers: false,
+      });
+      let wrapDarkCols = 0;
+      for (let x = 80; x < 400; x++) {
+        let cd = 0;
+        for (let y = 40; y < 760; y++) if (wrapRes.screens[0].gray[y * 480 + x] < 200) cd++;
+        if (cd >= 20) wrapDarkCols++;
+      }
+      assert.ok(wrapDarkCols >= 200, "Huge bezel inset > 2^31 must reset safely rather than wrapping to 100px");
+
+      // Post-folio-prune blank page skip parity with C11 kp_pipeline.c
+      const folioOnly = new Uint8Array(600 * 800).fill(255);
+      for (let y = 770; y < 786; y++) {
+        folioOnly.fill(15, y * 600 + 290, y * 600 + 295);
+        folioOnly.fill(15, y * 600 + 302, y * 600 + 310);
+      }
+      const folioRes = processSourceImageToCanvases(folioOnly, 600, 800, {
+        width: 480, height: 800, bitDepth: 1, layoutMode: "whole",
+        rtl: true, splitSpreads: false, prunePageNumbers: true, skipBlankPages: true,
+        flatFieldIllumination: false, marginPad: 4, progressBar: false, pageNumbers: false,
+      });
+      assert.equal(folioRes.blanksPruned, 1, "Page made blank by folio pruning must be skipped");
+      assert.equal(folioRes.screens.length, 0, "Blank page must emit 0 screens");
+
+      assert.equal(ex.wasm_active_bytes(), 0, "New WASM guards leaked memory!");
+    }
+  }
 }
 
-console.log("[PASS] komapress v3.0.0 WebAssembly SIMD128 & web modules verified!");
+console.log("[PASS] komapress WebAssembly SIMD128 & web modules verified!");

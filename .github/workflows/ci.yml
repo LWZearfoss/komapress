@@ -7,135 +7,88 @@ on:
     branches: [main]
 
 jobs:
-  c-sanitizers:
-    name: C11 Strict (-Wconversion) + ASan + UBSan + ARM64 NEON
+  c-native-and-sanitizers:
+    name: C11 Strict Build, Unit Suites, ASan/UBSan & ARM64 NEON
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Compile strict C11 shared library (12-unit AVX2 + Forced Scalar -DKP_DISABLE_AVX2)
+      - name: Install C11 toolchain & native image codecs
         run: |
-          SRCS="csrc/kp_audit.c csrc/kp_dither.c csrc/kp_geom.c csrc/kp_image.c csrc/kp_masking.c csrc/kp_pack.c csrc/kp_panels.c csrc/kp_pipeline.c csrc/kp_preprocess.c csrc/kp_veto.c csrc/kp_vision.c csrc/kp_xtc.c"
-          gcc -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Icsrc -Icsrc/include -fPIC -shared $SRCS -lm -o src/komapress/_eink_fast.so
-          gcc -O3 -std=c11 -ffp-contract=off -DKP_DISABLE_AVX2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -Icsrc -Icsrc/include -fPIC -shared $SRCS -lm -o /tmp/_eink_fast_scalar.so
-      - name: Run 10 native C11 ASan/UBSan test suites & 17-op fuzzer (AVX2 + Forced Scalar)
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc clang libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
+      - name: Build static core, shared library & CLI (strict -Wconversion -Wshadow)
+        run: make build
+      - name: Run all 11 native C11 core, host runtime & CLI tests
+        run: make test
+      - name: Run ASan + UBSan + float-cast-overflow across AVX2 & scalar + fuzz smoke
         run: make test-san
-      - name: Cross-compile ARM64 NEON C11 path (-Wconversion -Wshadow)
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang
-          make test-neon
+      - name: Cross-compile ARM64 NEON freestanding C11 core
+        run: make test-neon
 
-  architecture:
-    name: Code Architecture, Anti-Entropy & Hygiene Gate
+  architecture-and-static-analysis:
+    name: Architecture DAG, Purity & Layer 7 Static Analysis
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Install ruff & mypy
-        run: python -m pip install --upgrade pip ruff mypy numpy Pillow
-      - name: Lint with ruff
-        run: ruff check src tests benchmarks scripts
-      - name: Static type check all source modules with mypy
-        run: mypy src
-      - name: Run AST architecture, DAG & hygiene gate
-        run: python scripts/check_architecture.py
+      - name: Install static analyzers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc clang cppcheck
+      - name: Run pure C11 architecture, 5-layer DAG, Lean purity & hygiene gate
+        run: make arch
+      - name: Run GCC -fanalyzer, cppcheck & Clang --analyze
+        run: make analyze
 
-  packaging:
-    name: sdist & Wheel Integrity
+  formal-verification:
+    name: Formal Verification (Lean 4, Z3 + cvc5 SMT-LIB2, CBMC & Oracle)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Build sdist and wheel with mandatory native C11 extension
+      - name: Install Z3, cvc5, CBMC & Lean 4
         run: |
-          python -m pip install --upgrade pip build setuptools wheel
-          python -m build
-          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/include/komapress.h"
-          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/kp_internal.h"
-          tar -tzf dist/komapress-*.tar.gz | grep -q "csrc/kp_pipeline.c"
-          python -m zipfile -l dist/komapress-*.whl | grep -q "_eink_fast"
-      - name: Verify clean install directly from sdist
-        run: |
-          python -m pip install dist/komapress-*.tar.gz
-          python -c "import komapress; assert komapress.is_native_available()"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc z3 cvc5 cbmc curl
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:stable
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Layer 1 Lean 4 proofs
+        run: make formal-lean
+      - name: Layer 2 Dual Z3 + cvc5 SMT-LIB2 proofs & certified L_inf margins
+        run: make formal-smt
+      - name: Layer 3 CBMC bit-exact C11 symbolic model checking
+        run: make formal-cbmc
+      - name: Layer 4 Lean 4 <-> C11 22,000-vector differential oracle
+        run: make formal-diff
+      - name: Layer 8 Parallel mutation-testing audit (100% kill rate)
+        run: make formal-mutate
 
-  python-tests:
-    name: Python ${{ matrix.python-version }} (Native C11)
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13"]
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install komapress (mandatory C11 extension + dev deps)
-        run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install ".[dev]"
-      - name: Verify native C11 accelerator loaded
-        run: python -c "import komapress; assert komapress.is_native_available()"
-      - name: Run pytest suite
-        run: pytest -v
-      - name: Lint with ruff
-        run: ruff check src tests benchmarks scripts
-      - name: Smoke-test CLI
-        run: komapress devices
-
-  wasm-web:
-    name: WebAssembly SIMD128 (C11 wasm32) & Browser Modules
+  wasm-web-and-e2e:
+    name: WebAssembly SIMD128, Parity & Playwright Chromium E2E
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Verify reproducible C11 -> wasm32 SIMD128 build, browser parity & Python<->JS differential parity
+      - name: Rebuild freestanding C11 -> wasm32 SIMD128 binary & verify parity
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends clang lld
           make wasm
           node tests/test_wasm_parity.mjs
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install ".[dev]"
-          pytest -v tests/test_py_js_parity.py
-
-  benchmarks:
-    name: Performance, Complexity & Memory Gate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Install komapress with native C11 accelerator
+      - name: Run live Headless Chromium Playwright E2E on Web Studio
         run: |
-          python -m pip install --upgrade pip setuptools wheel
-          python -m pip install .
-      - name: Run deterministic performance, complexity & peak-memory gate
-        run: |
-          python benchmarks/bench_ci.py --check
-          python benchmarks/ocr_eval.py
-
-  playwright-e2e:
-    name: Web Studio Playwright Chromium E2E
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Build single SIMD128 WASM and run Chromium Playwright E2E
-        run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang lld
-          make wasm
           npm install --no-save playwright
           npx playwright install chromium
           node tests/e2e/test_web_studio.spec.mjs
+
+  benchmarks:
+    name: Pure C11 Performance, Complexity & Peak-RSS Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build deps & run deterministic C11 benchmarks
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends gcc libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
+          make build
+          make bench
