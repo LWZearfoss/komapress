@@ -314,7 +314,7 @@ int main(void) {
     fclose(fle);
 
     snprintf(cmd_buf, sizeof(cmd_buf), "rm -rf '%s'", tmp_dir);
-    (void)system(cmd_buf);
+    if (system(cmd_buf) != 0) {}
 
     int rc = 0;
     if (idx != cmds.len || mismatches > 0) {

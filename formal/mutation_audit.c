@@ -456,7 +456,7 @@ int main(void) {
                 FILE *rf = fopen(rpath, "w");
                 if (rf) { fprintf(rf, "%d %.3f\n", res, dt); fclose(rf); }
                 snprintf(wcmd, sizeof(wcmd), "rm -rf '%s'", wdir);
-                (void)system(wcmd);
+                if (system(wcmd) != 0) {}
                 _exit(0);
             } else if (pid > 0) {
                 pids[active] = pid;
@@ -477,7 +477,9 @@ int main(void) {
                     snprintf(rpath, sizeof(rpath), "%s/res_%zu.txt", tmp_dir, idx);
                     FILE *rf = fopen(rpath, "r");
                     if (rf) {
-                        (void)fscanf(rf, "%d %lf", &results[idx], &dts[idx]);
+                        if (fscanf(rf, "%d %lf", &results[idx], &dts[idx]) != 2) {
+                            results[idx] = -1;
+                        }
                         fclose(rf);
                     }
                     pids[a] = pids[active - 1];
@@ -505,7 +507,7 @@ int main(void) {
     }
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", tmp_dir);
-    (void)system(cmd);
+    if (system(cmd) != 0) {}
 
     printf("Mutation Kill Rate: %zu/%zu (%.1f%%) in %.1fs\n",
            killed, n_mut, 100.0 * (double)killed / (double)n_mut, now_sec() - t0);

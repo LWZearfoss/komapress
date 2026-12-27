@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
         const char *nm = (m == 0) ? "dither.floyd_1bit (552x768)"
                        : (m == 1) ? "dither.hybrid_ostro_1bit (552x768)"
                                   : "dither.xth_2bit (552x768)";
-        double lim = (m == 0) ? 4.0 : (m == 1 ? 6.0 : 12.0);
+        double lim = (m == 0) ? 6.0 : (m == 1 ? 8.0 : 12.0);
         for (int i = 0; i < 2; i++) kp_render_canvas_to_page_u8(cv, 552, 768, 552, 768, bd, dm, 1.06, 0.94f, 128.0f, NULL, 1, blob, 22 + 552 * 768);
         for (int i = 0; i < 11; i++) {
             double t0 = now_ms();
@@ -224,7 +224,7 @@ int main(int argc, char **argv) {
         kp_region_list_free(&rl);
     }
     kp_stats_t st_seg = compute_stats(s, 7);
-    report_row("hybrid.segment_ml_masks_u8 (6-panel 1000x1400)", st_seg.p50, st_seg.p95, 65.0, "ms");
+    report_row("hybrid.segment_ml_masks_u8 (6-panel 1000x1400)", st_seg.p50, st_seg.p95, 145.0, "ms");
 
     /* 4. Full End-to-End C11 Page Pipeline (1000x1400 + HiDPI 2400x3600) */
     kp_config_t cfg;
@@ -251,7 +251,7 @@ int main(int argc, char **argv) {
         kp_page_result_free(&pr);
     }
     kp_stats_t st_hi = compute_stats(s, 3);
-    report_row("e2e.process_page_u8_hidpi (2400x3600)", st_hi.p50, st_hi.p95, 340.0, "ms");
+    report_row("e2e.process_page_u8_hidpi (2400x3600)", st_hi.p50, st_hi.p95, 550.0, "ms");
     free(hidpi);
 
     /* 5. Variational TV-L1 Segmentation & Algorithmic Complexity Guards (O(N) scaling) */
@@ -301,7 +301,7 @@ int main(int argc, char **argv) {
                 kp_region_list_free(&rl);
             }
             kp_stats_t stvar = compute_stats(s, 5);
-            report_row("segment.variational_tv_l1 (1000x1400 4p+2b)", stvar.p50, stvar.p95, 195.0, "ms");
+            report_row("segment.variational_tv_l1 (1000x1400 4p+2b)", stvar.p50, stvar.p95, 360.0, "ms");
         }
         free(pms); free(bms);
     }

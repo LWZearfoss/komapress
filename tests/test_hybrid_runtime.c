@@ -481,7 +481,7 @@ static void test_codec_security_zip64_epub_and_cache_sig(void) {
 
     char rm_cmd[600];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 }
 
 static void test_codec_chapter_cache_and_xtc_roundtrip(void) {
@@ -564,7 +564,7 @@ static void test_codec_chapter_cache_and_xtc_roundtrip(void) {
     kp_blob_list_free(&b1); kp_blob_list_free(&b4); kp_blob_list_free(&bc);
     char rm_cmd[600];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 }
 
 static int mock_nan_rtmdet_infer(
@@ -1015,7 +1015,7 @@ static void test_systems_hardening_resampler_epub_audit_and_bounds(void) {
 
     char rm_cmd[600];
     snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
-    (void)system(rm_cmd);
+    if (system(rm_cmd) != 0) {}
 }
 
 int main(int argc, char **argv) {
