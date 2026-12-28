@@ -529,7 +529,7 @@ KP_API int pack_upright_dp_c(
         int j_max = (i + KP_DP_MAX_K < n) ? (i + KP_DP_MAX_K) : n;
         for (int j = i + 1; j <= j_max; j++) {
             int k = j - i;
-            int ws[KP_DP_MAX_K], hs[KP_DP_MAX_K];
+            int ws[KP_DP_MAX_K] = {0}, hs[KP_DP_MAX_K] = {0};
             for (int m = 0; m < k; m++) {
                 const int *b = boxes4 + (size_t)(i + m) * 4u;
                 ws[m] = (b[2] - b[0] > 1) ? (b[2] - b[0]) : 1;
