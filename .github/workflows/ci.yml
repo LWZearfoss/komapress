@@ -30,10 +30,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - name: Install static analyzers
+      - name: Install static analyzers & codec headers
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gcc clang cppcheck
+          sudo apt-get install -y -qq --no-install-recommends gcc clang cppcheck libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
       - name: Run pure C11 architecture, 5-layer DAG, Lean purity & hygiene gate
         run: make arch
       - name: Run GCC -fanalyzer, cppcheck & Clang --analyze
@@ -73,10 +73,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Rebuild freestanding C11 -> wasm32 SIMD128 binary & verify parity
+      - name: Rebuild freestanding C11 -> wasm32 SIMD128 binary & verify Native vs WASM parity
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends clang lld
+          sudo apt-get install -y -qq --no-install-recommends gcc clang lld libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
+          make build
           make wasm
           node tests/test_wasm_parity.mjs
       - name: Run live Headless Chromium Playwright E2E on Web Studio

@@ -1,12 +1,14 @@
 /** Bit-exact verification that web/wasm/komapress.wasm matches native C11 and emits valid XTC/XTCH volumes. */
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { buildXtcVolume, decodePageBlobToGray } from "../web/src/formats.js";
-import { stampOverlayOnBlob } from "../web/src/overlay.js";
+import { buildPreviewRegionOverlay, stampOverlayOnBlob } from "../web/src/overlay.js";
 import {
   inferCanvasBg,
   isBlankPage,
@@ -517,7 +519,7 @@ assert.equal(pResWhole.screens.length, 1);
 
   // (d) Cache-bust query string on single SIMD128 komapress.wasm
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.0"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.0!");
+  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.1"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.1!");
   assert.ok(wasmJsSrc.includes("komapress.wasm?v="), "web/src/wasm.js missing cache-busted komapress.wasm URL!");
 
   // (e) Hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
@@ -1314,8 +1316,17 @@ assert.equal(pResWhole.screens.length, 1);
       assert.ok(pwSrc.includes("scr.visualGray") && pwSrc.includes("landRot"), "page_worker.js must mirror worker.js post-dither landscape rotation");
     }
 
-    // ZIP64 archive parsing: synthesize valid stored entry with ZIP64 extra field (tag 0x0001)
+    // ZIP64 archive parsing: synthesize valid stored entry with ZIP64 extra field (tag 0x0001) + real CRC-32
+    const calcCrc32 = (u8) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < u8.length; i++) {
+        c ^= u8[i];
+        for (let b = 0; b < 8; b++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+      }
+      return (c ^ 0xffffffff) >>> 0;
+    };
     const payload = new TextEncoder().encode("zip64-hello-komapress");
+    const payloadCrc = calcCrc32(payload);
     const nameBytes = new TextEncoder().encode("001.txt");
     const lfhLen = 30 + nameBytes.length;
     const z64Extra = new Uint8Array(4 + 24);
@@ -1335,6 +1346,7 @@ assert.equal(pResWhole.screens.length, 1);
     // LFH
     dv.setUint32(0, 0x04034b50, true);
     dv.setUint16(4, 45, true);
+    dv.setUint32(14, payloadCrc, true);
     dv.setUint32(18, payload.length, true);
     dv.setUint32(22, payload.length, true);
     dv.setUint16(26, nameBytes.length, true);
@@ -1344,6 +1356,7 @@ assert.equal(pResWhole.screens.length, 1);
     dv.setUint32(cdOff + 0, 0x02014b50, true);
     dv.setUint16(cdOff + 4, 45, true);
     dv.setUint16(cdOff + 6, 45, true);
+    dv.setUint32(cdOff + 16, payloadCrc, true);
     dv.setUint32(cdOff + 20, 0xFFFFFFFF, true);
     dv.setUint32(cdOff + 24, 0xFFFFFFFF, true);
     dv.setUint16(cdOff + 28, nameBytes.length, true);
@@ -1370,6 +1383,14 @@ assert.equal(pResWhole.screens.length, 1);
     dv.setUint32(eocdOff + 16, 0xFFFFFFFF, true);
     const z64Read = openZip(z64Buf.buffer);
     assert.equal(new TextDecoder().decode(await z64Read.get("001.txt").readBytes()), "zip64-hello-komapress");
+
+    // ZIP CRC-32 mismatch rejection + encrypted entry skipping + method-0 size mismatch guard
+    const zBadCrc = z64Buf.slice();
+    new DataView(zBadCrc.buffer).setUint32(cdOff + 16, (payloadCrc ^ 0xdeadbeef) >>> 0, true);
+    await assert.rejects(() => openZip(zBadCrc.buffer).get("001.txt").readBytes(), /CRC-32/i);
+    const zEnc = z64Buf.slice();
+    new DataView(zEnc.buffer).setUint16(cdOff + 8, 1, true); // bit 0 = encrypted
+    assert.equal(openZip(zEnc.buffer).size, 0, "Encrypted ZIP entries must be skipped safely");
 
     // 29. rasterizePolyU8Wasm integer/vertex validation, 4px borderRingMedian parity,
     //     exact double polygon vertex preservation, & orderRegionsWasm roundHalfEven parity
@@ -1544,6 +1565,224 @@ assert.equal(pResWhole.screens.length, 1);
           progressBar: true, pageNumbers: true,
         });
         assert.ok(e2eNote.screens.length >= 2, `Expected panel screen(s) + note card, got ${e2eNote.screens.length}`);
+
+        // Tiny-viewport margin-note composition must never trap / OOB inside WASM linear memory
+        const tinySrc = new Uint8Array(200 * 200).fill(255);
+        for (let y = 20; y < 180; y++) tinySrc.fill(20, y * 200 + 20, y * 200 + 180);
+        const tinyCard = composeMarginNoteScreenWasm(tinySrc, 200, 200, { x0: 20, y0: 20, x1: 180, y1: 180, rotDir: 0 }, 20, 20, 255, 0, [0, 0, 0, 0]);
+        assert.equal(tinyCard.length, 400);
+        const insetCard = composeMarginNoteScreenWasm(tinySrc, 200, 200, { x0: 20, y0: 20, x1: 180, y1: 180, rotDir: 1 }, 40, 40, 255, 0, [12, 12, 12, 12]);
+        assert.equal(insetCard.length, 1600);
+        assert.equal(insetCard[0], 255);
+      }
+
+      // 33. Bit-exact Native C11 CLI vs WebAssembly SIMD128 page-rendering parity check (when ./build/komapress exists)
+      const cliBin = path.join(root, "build/komapress");
+      if (fs.existsSync(cliBin)) {
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "kp_wasm_cli_parity_"));
+        try {
+          const pw = 600, ph = 840;
+          const pGray = new Uint8Array(pw * ph).fill(255);
+          for (let y = 40; y < 380; y++) {
+            for (let x = 40; x < 560; x++) {
+              pGray[y * pw + x] = (x < 44 || x >= 556 || y < 44 || y >= 376) ? 15 : ((x + y) & 127) + 80;
+            }
+          }
+          for (let y = 440; y < 800; y++) {
+            for (let x = 40; x < 560; x++) {
+              pGray[y * pw + x] = (x < 44 || x >= 556 || y < 444 || y >= 796) ? 15 : 165;
+            }
+          }
+          const pgmPath = path.join(tmpDir, "001.pgm");
+          const outXtc = path.join(tmpDir, "native.xtc");
+          const hdr = Buffer.from(`P5\n${pw} ${ph}\n255\n`, "ascii");
+          fs.writeFileSync(pgmPath, Buffer.concat([hdr, Buffer.from(pGray)]));
+          execFileSync(cliBin, [
+            "encode", tmpDir, "-o", outXtc,
+            "--width", "480", "--height", "800",
+            "--bit-depth", "1", "--dither", "hybrid_ostro", "--layout", "whole",
+            "--no-descreen", "--no-flat-field", "--no-contrast-color",
+            "--workers", "1",
+          ], { stdio: "ignore" });
+          const xtcBytes = fs.readFileSync(outXtc);
+          const xdv = new DataView(xtcBytes.buffer, xtcBytes.byteOffset, xtcBytes.byteLength);
+          const idxOff = Number(xdv.getBigUint64(24, true));
+          const pageOff = Number(xdv.getBigUint64(idxOff, true));
+          const pageSz = xdv.getUint32(idxOff + 8, true);
+          const nativeBlob = new Uint8Array(xtcBytes.buffer, xtcBytes.byteOffset + pageOff, pageSz);
+
+          const wasmRes = processSourceImageToCanvases(pGray, pw, ph, {
+            width: 480, height: 800, bitDepth: 1, ditherMode: "hybrid_ostro", layoutMode: "whole",
+            rtl: true, splitSpreads: true, spreadMode: "split",
+            prunePageNumbers: true, skipBlankPages: false, deskew: true,
+            descreenHalftones: false, flatFieldIllumination: false, contrastPreservingColor: false,
+            marginPad: 2, bezelSafeArea: false, bezelInsets: [0, 0, 0, 0],
+            progressBar: false, pageNumbers: false,
+          });
+          assert.equal(wasmRes.screens.length, 1);
+          const { blob: wasmBlob } = renderCanvasToPageWasm(wasmRes.screens[0].gray, 480, 800, {
+            width: 480, height: 800, bitDepth: 1, ditherMode: "hybrid_ostro", gamma: 1.06, ditherStrength: 0.94,
+          });
+          assert.equal(Buffer.compare(Buffer.from(nativeBlob), Buffer.from(wasmBlob)), 0,
+            "Native C11 CLI and WebAssembly SIMD128 MUST emit bit-for-bit identical XTG page blobs!");
+        } finally {
+          fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
+      }
+
+      // 34. Universal 2D composite (layout=4) & grid_top2/grid_bot2 (layout=5/6) WASM packing + composition parity
+      {
+        const diagRegs = [
+          { box: [540, 520, 1000, 1380], polygon: null, mask: null },
+          { box: [0, 520, 520, 910], polygon: null, mask: null },
+          { box: [0, 825, 520, 1380], polygon: null, mask: null },
+        ];
+        const packedDiag = packUprightDpWasm(diagRegs, 1000, 1400, {
+          width: 552, height: 768, rtl: true, panelGap: 12, targetZoom: 1.48, maxZoom: 2.45, minSoloRatio: 0.61,
+        });
+        assert.equal(packedDiag.length, 2);
+        assert.equal(packedDiag[1].layout, "composite");
+        assert.equal(packedDiag[1].regions.length, 2);
+
+        const row3Regs = [
+          { box: [680, 20, 980, 470], polygon: null, mask: null },
+          { box: [350, 20, 650, 470], polygon: null, mask: null },
+          { box: [20, 20, 320, 470], polygon: null, mask: null },
+          { box: [20, 520, 980, 1380], polygon: null, mask: null },
+        ];
+        const packedPw = packUprightDpWasm(row3Regs, 1000, 1400, {
+          width: 1236, height: 1648, rtl: true, panelGap: 10, targetZoom: 1.32, maxZoom: 2.15, minSoloRatio: 0.56,
+        });
+        assert.equal(packedPw.length, 2);
+        assert.equal(packedPw[0].layout, "grid_top2");
+        assert.equal(packedPw[0].regions.length, 3);
+
+        const gSrc = new Uint8Array(1000 * 500).fill(255);
+        for (let y = 20; y < 470; y++) {
+          gSrc.fill(30, y * 1000 + 680, y * 1000 + 980);
+          gSrc.fill(110, y * 1000 + 350, y * 1000 + 650);
+          gSrc.fill(190, y * 1000 + 20, y * 1000 + 320);
+        }
+        const gScreen = {
+          regions: row3Regs.slice(0, 3),
+          layout: "grid_top2",
+          scales: [0.8, 0.8, 0.8],
+        };
+        const gCv = composeScreenWasm(gSrc, 1000, 500, gScreen, 552, 768, 255, 12, true, 0, [24, 8, 16, 8], false);
+        assert.ok(gCv[160 * 552 + 150] >= 100 && gCv[160 * 552 + 150] <= 120, "WASM grid_top2 RTL top-left must be P1");
+        assert.ok(gCv[160 * 552 + 400] <= 40, "WASM grid_top2 RTL top-right must be P0");
+        assert.ok(gCv[550 * 552 + 276] >= 180 && gCv[550 * 552 + 276] <= 200, "WASM grid_top2 RTL bottom must be P2");
+      }
+
+      // 35. trimMargins().box + vertical footnote placement with large top margin (C11 <-> WASM parity)
+      {
+        const tmW = 840, tmH = 2000;
+        const tmImg = new Uint8Array(tmW * tmH).fill(255);
+        // Large 460px blank top margin (trimY0 ~ 458):
+        //   Panel 0 [240..780, 460..1160] (540x700, trimmed y=[2..702], dark fill 85)
+        //   Panel 1 [240..780, 1240..1940] (540x700, trimmed y=[782..1482], light fill 175)
+        // Without subtracting trimY0, a footnote at raw y=[800..1080] (strictly beside Panel 0!)
+        // falsely overlaps Panel 1 [782..1482] and is misplaced at Screen 2 instead of Screen 1!
+        for (let y = 460; y < 1160; y++) {
+          for (let x = 240; x < 780; x++) {
+            tmImg[y * tmW + x] = (x < 246 || x >= 774 || y < 466 || y >= 1154) ? 15 : 85;
+          }
+        }
+        for (let y = 1240; y < 1940; y++) {
+          for (let x = 240; x < 780; x++) {
+            tmImg[y * tmW + x] = (x < 246 || x >= 774 || y < 1246 || y >= 1934) ? 15 : 175;
+          }
+        }
+        // Place a 90-CCW rotated vertical footnote (>=16 glyphs, >=280px tall, >=65% vertical occupancy)
+        // strictly inside outer_w (0..118) and strictly beside Panel 0 (raw y in [700..1060], x in [40..66])
+        const hw = 360, hh = 26;
+        const hb = new Uint8Array(hw * hh).fill(255);
+        for (let ci = 0; ci < 24; ci++) {
+          const gx = 8 + ci * 14, gy = 5;
+          for (let y = 0; y < 16; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 2);
+          for (let y = 0; y < 2; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 11);
+          for (let y = 7; y < 9; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 10);
+          for (let y = 14; y < 16; y++) hb.fill(15, (gy + y) * hw + gx, (gy + y) * hw + gx + 11);
+        }
+        for (let y = 0; y < hh; y++) {
+          for (let x = 0; x < hw; x++) {
+            const v = hb[y * hw + x];
+            if (v < 250) tmImg[(700 + (hw - 1 - x)) * tmW + (40 + y)] = v;
+          }
+        }
+        const tr = trimMargins(tmImg, tmW, tmH, 2);
+        assert.ok(Array.isArray(tr.box) && tr.box.length === 4, "trimMargins MUST return .box!");
+        assert.ok(tr.box[1] >= 450, `Expected trimY0 >= 450, got ${tr.box[1]}`);
+        const tmRes = processSourceImageToCanvases(tmImg, tmW, tmH, {
+          width: 480, height: 800, bitDepth: 1, layoutMode: "smart_panels",
+          rtl: true, splitSpreads: false, prunePageNumbers: false, skipBlankPages: false,
+          flatFieldIllumination: false, marginPad: 2, bezelSafeArea: false, bezelInsets: [0, 0, 0, 0],
+          progressBar: false, pageNumbers: false, targetZoom: 1.55, maxZoom: 2.5,
+        });
+        assert.equal(tmRes.screens.length, 3, `Expected 2 panel screens + 1 footnote card, got ${tmRes.screens.length}`);
+        // Screen 0 = Panel 0 (dark fill ~85), Screen 1 = Footnote card (mostly bright white > 220!), Screen 2 = Panel 1 (fill ~175)
+        const mean = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+        const m0 = mean(tmRes.screens[0].gray);
+        const m1 = mean(tmRes.screens[1].gray);
+        const m2 = mean(tmRes.screens[2].gray);
+        assert.ok(m1 > m2 + 20 && m1 > 220,
+          `Footnote card MUST follow Panel 0 at index 1 (not index 2): means=[${m0.toFixed(1)}, ${m1.toFixed(1)}, ${m2.toFixed(1)}]`);
+      }
+
+      // 36. buildPreviewRegionOverlay with real flat Uint8Array variational masks from segmentMlMasksWasm
+      {
+        const ovW = 400, ovH = 400;
+        const ovGray = new Uint8Array(ovW * ovH).fill(255);
+        const ovMasks = new Uint8Array(2 * ovW * ovH);
+        // Slanted diagonal 2-panel page: Panel 0 above y_div(x) = 260 - 0.35 * (x - 20), Panel 1 below
+        for (let y = 20; y < 380; y++) {
+          for (let x = 20; x < 380; x++) {
+            const onOuter = (x < 24 || x >= 376 || y < 24 || y >= 376);
+            const yDiv = Math.round(260 - 0.35 * (x - 20));
+            const onDiag = Math.abs(y - yDiv) <= 2;
+            ovGray[y * ovW + x] = (onOuter || onDiag) ? 15 : 185;
+            if (y < yDiv) ovMasks[y * ovW + x] = 240;
+            else ovMasks[ovW * ovH + y * ovW + x] = 240;
+          }
+        }
+        const segRegs = segmentMlMasksWasm(ovGray, ovW, ovH, {
+          panelMasks: ovMasks,
+          panelConfs: new Float32Array([0.95, 0.95]),
+          maskW: ovW,
+          maskH: ovH,
+          bgVal: 255,
+          rtl: true,
+        });
+        assert.equal(segRegs.length, 2, `Expected 2 diagonal variational regions, got ${segRegs.length}`);
+        assert.ok(segRegs[0].mask instanceof Uint8Array && segRegs[1].mask instanceof Uint8Array,
+          "segmentMlMasksWasm must return flat Uint8Array masks");
+
+        const ovRes = buildPreviewRegionOverlay({ w: ovW, h: ovH, regions: segRegs }, 300, 300);
+        assert.ok(ovRes.srcLabels instanceof Uint8Array && ovRes.srcLabels.length === 300 * 300,
+          "buildPreviewRegionOverlay must populate srcLabels for flat Uint8Array masks!");
+        let c1 = 0, c2 = 0;
+        for (let i = 0; i < ovRes.srcLabels.length; i++) {
+          if (ovRes.srcLabels[i] === 1) c1++;
+          else if (ovRes.srcLabels[i] === 2) c2++;
+        }
+        assert.ok(c1 > 10000 && c2 > 10000, `Both diagonal panels must populate srcLabels (c1=${c1}, c2=${c2})`);
+        assert.equal(ovRes.regions[0].hasMask, true, "Region 0 hasMask must be true");
+        assert.equal(ovRes.regions[1].hasMask, true, "Region 1 hasMask must be true");
+        assert.equal(ovRes.regions[0].isOverlapMasked, true, "Slanted overlapping Region 0 must be overlap-masked");
+        assert.equal(ovRes.regions[1].isOverlapMasked, true, "Slanted overlapping Region 1 must be overlap-masked");
+        // Bottom panel's badgeAnchor Y must drop down below top-left diagonal corner into Panel 2's actual mask!
+        const b1BoxY0 = ovRes.regions[1].box[1];
+        const b1AncY = ovRes.regions[1].badgeAnchor[1];
+        assert.ok(b1AncY > b1BoxY0 + 30,
+          `Bottom diagonal badgeAnchor Y (${b1AncY}) must shift below Panel 1 corner (${b1BoxY0.toFixed(1)})!`);
+
+        // Negative control: degenerate 0-width box must never throw or index negatively
+        const deg = buildPreviewRegionOverlay(
+          { w: 100, h: 100, regions: [{ box: [10, 10, 10, 10], polygon: null, mask: new Uint8Array(0) }] },
+          100, 100
+        );
+        assert.equal(deg.srcLabels, null);
+        assert.equal(deg.regions[0].hasMask, false);
       }
 
       assert.equal(ex.wasm_active_bytes(), 0, "New WASM guards leaked memory!");

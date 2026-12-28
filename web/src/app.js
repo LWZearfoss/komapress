@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v4.0.0 static WebAssembly studio. */
+/** Main UI controller for komapress v4.0.1 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,
@@ -78,10 +78,15 @@ const els = {
   exportBtn: document.getElementById("exportBtn"),
 
   tabs: Array.from(document.querySelectorAll(".tab")),
+  stageActions: document.getElementById("stageActions"),
+  pixelZoomWrap: document.getElementById("pixelZoomWrap"),
   pixelZoomToggle: document.getElementById("pixelZoomToggle"),
+  pagerWrap: document.getElementById("pagerWrap"),
   prevBtn: document.getElementById("prevBtn"),
   nextBtn: document.getElementById("nextBtn"),
   pageCounter: document.getElementById("pageCounter"),
+  kbdHint: document.getElementById("kbdHint"),
+  stageViewport: document.querySelector(".stage-viewport"),
 
   progressBarWrap: document.getElementById("progressBarWrap"),
   progressFill: document.getElementById("progressFill"),
@@ -113,6 +118,18 @@ const els = {
 };
 
 const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
+worker.onerror = (err) => {
+  setBusy(false);
+  pendingRerender = false;
+  pendingExport = false;
+  els.wasmBadge.textContent = "Worker error";
+  els.wasmBadge.className = "status-chip status-err";
+  showBanner(`Background engine error: ${err?.message || "worker crashed (reload page to recover)"}`, "error");
+};
+worker.onmessageerror = () => {
+  setBusy(false);
+  showBanner("Background worker message deserialization error.", "error");
+};
 
 let hasLoadedInput = false;
 let isBusy = false;
@@ -122,8 +139,13 @@ let loadedDefaultTitle = "Loaded Manga";
 let currentView = "output"; // "output" | "compare" | "panels"
 let readingRtl = DEFAULT_CONFIG.rtl;
 let totalScreens = 0;
+let totalDebugPages = 0;
 let currentIdx = 0;
+let currentDebugPageIdx = 0;
 let desiredIdx = 0;
+let debugPageFirstScreen = [];
+let screenDebugPageIdx = [];
+let lastPreview = null;
 let lastEstBytes = 0;
 let rerenderTimer = null;
 let dragDepth = 0;
@@ -285,7 +307,12 @@ function updateDeviceAndControlStates() {
   els.exportBtn.textContent = `Download ${ext}${sizeSuffix}`;
 }
 
+let activeMinSoloRatio = DEFAULT_CONFIG.minSoloRatio;
+
 function applyControlsFromConfig(cfg) {
+  if (typeof cfg.minSoloRatio === "number" && Number.isFinite(cfg.minSoloRatio)) {
+    activeMinSoloRatio = cfg.minSoloRatio;
+  }
   els.widthInput.value = String(cfg.width);
   els.heightInput.value = String(cfg.height);
   setCustomInsetInputs(cfg.bezelInsets, cfg.footerCornerPad);
@@ -362,6 +389,7 @@ function readConfig() {
     marginPad: clampInt(els.marginPadInput.value, 0, 16, DEFAULT_CONFIG.marginPad),
     targetZoom,
     maxZoom,
+    minSoloRatio: preset.defaults?.minSoloRatio ?? activeMinSoloRatio,
     title: els.metaTitle.value.trim(),
     author: els.metaAuthor.value.trim(),
     publisher: els.metaPublisher.value.trim(),
@@ -387,22 +415,54 @@ function setView(view) {
     tab.classList.toggle("active", active);
     tab.setAttribute("aria-selected", String(active));
   });
+  updatePager();
   updateViewVisibility();
+  if (lastPreview && (view === "panels" || view === "compare")) {
+    renderSourceOverlay(lastPreview);
+  }
 }
 
 function updateViewVisibility() {
+  const isPanels = currentView === "panels";
+  if (els.pixelZoomWrap) els.pixelZoomWrap.classList.toggle("hidden", isPanels);
+
+  const showPager = isPanels ? totalDebugPages > 1 : totalScreens > 1;
+  if (els.pagerWrap) els.pagerWrap.classList.toggle("hidden", !showPager);
+  if (els.stageActions) {
+    const anyAction = !isPanels || showPager;
+    els.stageActions.classList.toggle("hidden", !anyAction);
+    els.stageActions.classList.toggle("pager-only", isPanels && showPager);
+  }
+  if (els.kbdHint) {
+    els.kbdHint.innerHTML = isPanels
+      ? (totalDebugPages > 1
+          ? "<kbd>&larr;</kbd> <kbd>&rarr;</kbd> pages &middot; <kbd>1</kbd>&ndash;<kbd>3</kbd> view"
+          : "<kbd>1</kbd>&ndash;<kbd>3</kbd> view")
+      : "<kbd>&larr;</kbd> <kbd>&rarr;</kbd> screens &middot; <kbd>1</kbd>&ndash;<kbd>3</kbd> view";
+  }
+
   if (totalScreens === 0) return;
   els.emptyState.classList.add("hidden");
   els.previewContainer.classList.remove("hidden");
   els.srcFigure.classList.toggle("hidden", currentView === "output");
   els.outFigure.classList.toggle("hidden", currentView === "panels");
-  els.previewContainer.classList.toggle("native-zoom", els.pixelZoomToggle.checked);
+  els.previewContainer.classList.toggle("native-zoom", !isPanels && els.pixelZoomToggle.checked);
 }
 
 function updatePager() {
-  els.pageCounter.textContent = totalScreens > 0 ? `${currentIdx + 1} / ${totalScreens}` : "0 / 0";
-  els.prevBtn.disabled = currentIdx <= 0;
-  els.nextBtn.disabled = currentIdx >= totalScreens - 1;
+  if (currentView === "panels") {
+    els.pageCounter.textContent = totalDebugPages > 0 ? `Page ${currentDebugPageIdx + 1} / ${totalDebugPages}` : "0 / 0";
+    els.prevBtn.disabled = currentDebugPageIdx <= 0;
+    els.nextBtn.disabled = currentDebugPageIdx >= totalDebugPages - 1;
+    els.prevBtn.setAttribute("aria-label", "Previous source page");
+    els.nextBtn.setAttribute("aria-label", "Next source page");
+  } else {
+    els.pageCounter.textContent = totalScreens > 0 ? `${currentIdx + 1} / ${totalScreens}` : "0 / 0";
+    els.prevBtn.disabled = currentIdx <= 0;
+    els.nextBtn.disabled = currentIdx >= totalScreens - 1;
+    els.prevBtn.setAttribute("aria-label", "Previous screen");
+    els.nextBtn.setAttribute("aria-label", "Next screen");
+  }
 }
 
 function triggerRender() {
@@ -487,6 +547,127 @@ async function loadDemoPage() {
   }
 }
 
+const PANEL_PALETTE = [
+  { hex: "#b88228", rgb: [184, 130, 40] },
+  { hex: "#2563ab", rgb: [37, 99, 171] },
+  { hex: "#1f7a53", rgb: [31, 122, 83] },
+  { hex: "#c03e38", rgb: [192, 62, 56] },
+  { hex: "#7e44a8", rgb: [126, 68, 168] },
+  { hex: "#c96420", rgb: [201, 100, 32] },
+];
+
+const LAYOUT_LABELS = {
+  solo: "Solo",
+  vstack: "V-Stack",
+  hstack: "H-Stack",
+  composite: "Composite",
+  grid_top2: "2D Grid",
+  grid_bot2: "2D Grid",
+  whole: "Whole Page",
+  landscape_half: "Landscape Half",
+  note: "Margin Note",
+};
+
+function renderSourceOverlay(p) {
+  const { srcW, srcH, srcOrigW, srcOrigH, srcRgba, srcLabels, regions, activeRegionIndices } = p;
+  els.srcCanvas.width = srcW;
+  els.srcCanvas.height = srcH;
+  const sctx = els.srcCanvas.getContext("2d");
+
+  const highlightActive = currentView === "compare" && activeRegionIndices && activeRegionIndices.length > 0;
+  const activeSet = highlightActive ? new Set(activeRegionIndices) : null;
+
+  // Composite pixel-exact variational masks & razor-sharp 2px contours directly when available
+  const rgba = new Uint8ClampedArray(srcRgba);
+  if (srcLabels && srcLabels.length === srcW * srcH) {
+    const bw = Math.max(2, Math.round(srcW / 240));
+    for (let y = 0; y < srcH; y++) {
+      const row = y * srcW;
+      for (let x = 0; x < srcW; x++) {
+        const lbl = srcLabels[row + x];
+        if (!lbl) continue;
+        const ri = lbl - 1;
+        const isAct = !activeSet || activeSet.has(ri);
+        // Check if within bw pixels of mask boundary (4-axis probe)
+        let isEdge =
+          x < bw || y < bw || x + bw >= srcW || y + bw >= srcH ||
+          srcLabels[row + x - 1] !== lbl || srcLabels[row + x + 1] !== lbl ||
+          srcLabels[row - srcW + x] !== lbl || srcLabels[row + srcW + x] !== lbl;
+        if (!isEdge && bw >= 2) {
+          isEdge =
+            srcLabels[row + x - bw] !== lbl || srcLabels[row + x + bw] !== lbl ||
+            srcLabels[row - bw * srcW + x] !== lbl || srcLabels[row + bw * srcW + x] !== lbl;
+        }
+        const [cr, cg, cb] = PANEL_PALETTE[ri % PANEL_PALETTE.length].rgb;
+        const alpha = isEdge ? (isAct ? 0.94 : 0.36) : (isAct ? 0.14 : 0.04);
+        const inv = 1 - alpha;
+        const j = (row + x) * 4;
+        rgba[j] = Math.round(rgba[j] * inv + cr * alpha);
+        rgba[j + 1] = Math.round(rgba[j + 1] * inv + cg * alpha);
+        rgba[j + 2] = Math.round(rgba[j + 2] * inv + cb * alpha);
+      }
+    }
+  }
+  sctx.putImageData(new ImageData(rgba, srcW, srcH), 0, 0);
+
+  regions.forEach((r, idx) => {
+    const color = PANEL_PALETTE[idx % PANEL_PALETTE.length].hex;
+    const isAct = !activeSet || activeSet.has(idx);
+    sctx.save();
+    sctx.globalAlpha = isAct ? 1.0 : 0.38;
+
+    // Draw vector polygon or bounding box only for regions not already raster-masked in srcLabels
+    if (!(srcLabels && r.hasMask)) {
+      sctx.lineWidth = Math.max(3, Math.round(srcW / 240));
+      sctx.strokeStyle = color;
+      sctx.fillStyle = `${color}22`;
+      if (r.polygon && r.polygon.length >= 3) {
+        sctx.beginPath();
+        sctx.moveTo(r.polygon[0][0], r.polygon[0][1]);
+        for (let k = 1; k < r.polygon.length; k++) sctx.lineTo(r.polygon[k][0], r.polygon[k][1]);
+        sctx.closePath();
+        sctx.fill();
+        sctx.stroke();
+      } else {
+        const [x0, y0, x1, y1] = r.box;
+        sctx.fillRect(x0, y0, x1 - x0, y1 - y0);
+        sctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
+      }
+    }
+
+    // Reading-order badge anchored inside panel's actual top-left mask corner
+    const [ax, ay] = r.badgeAnchor || r.box;
+    const rad = Math.max(13, Math.round(srcW / 44));
+    const cx = Math.min(srcW - rad - 3, Math.max(rad + 3, ax + rad + 5));
+    const cy = Math.min(srcH - rad - 3, Math.max(rad + 3, ay + rad + 5));
+    sctx.fillStyle = color;
+    sctx.beginPath();
+    sctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    sctx.fill();
+    sctx.lineWidth = 1.5;
+    sctx.strokeStyle = "rgba(255,255,255,0.85)";
+    sctx.stroke();
+    sctx.fillStyle = "#ffffff";
+    sctx.font = `700 ${Math.round(rad * 1.15)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+    sctx.textAlign = "center";
+    sctx.textBaseline = "middle";
+    sctx.fillText(String(idx + 1), cx, cy + 1);
+    sctx.restore();
+  });
+
+  const diagCount = regions.filter((r) => !!r.polygon).length;
+  const overlapMaskCount = regions.filter((r) => !!r.isOverlapMasked).length;
+  const notes = [];
+  if (diagCount) notes.push(`${diagCount} polygon-masked`);
+  if (overlapMaskCount) notes.push(`${overlapMaskCount} overlap-masked`);
+  const pagePrefix = totalDebugPages > 1 ? `Page ${currentDebugPageIdx + 1}/${totalDebugPages} · ` : "";
+  const dispW = srcOrigW || srcW;
+  const dispH = srcOrigH || srcH;
+  els.srcCaption.textContent =
+    `${pagePrefix}Source ${dispW}×${dispH} · ${regions.length} panel${regions.length === 1 ? "" : "s"}` +
+    (notes.length ? ` (${notes.join(", ")})` : "");
+}
+
 function drawPreview(msg) {
   // Draw E-Ink Output Screen
   els.outCanvas.width = msg.outW;
@@ -499,59 +680,25 @@ function drawPreview(msg) {
     fmt === "xtch" ? "2-bit XTCH" :
     fmt === "xtc" ? "1-bit XTC" :
     `${fmt.toUpperCase()} (1-bit preview)`;
+  const layTag = LAYOUT_LABELS[msg.layout] || "";
+  const panelDesc = layTag && msg.panelCount > 1
+    ? `${layTag} (${msg.panelCount} panels)`
+    : `${msg.panelCount} panel${msg.panelCount === 1 ? "" : "s"}${layTag && layTag !== "Solo" ? ` · ${layTag}` : ""}`;
   els.outCaption.textContent =
-    `Screen ${msg.index + 1}/${totalScreens} · ${msg.outW}×${msg.outH} · ${fmtCaption} · ${msg.zoom.toFixed(2)}× · ${msg.panelCount} panel${msg.panelCount === 1 ? "" : "s"}`;
+    `Screen ${msg.index + 1}/${totalScreens} · ${msg.outW}×${msg.outH} · ${fmtCaption} · ${msg.zoom.toFixed(2)}× · ${panelDesc}`;
 
-  // Draw Source Page + Detected Panel Overlays (with polygon outlines & reading order badges)
-  els.srcCanvas.width = msg.srcW;
-  els.srcCanvas.height = msg.srcH;
-  const sctx = els.srcCanvas.getContext("2d");
-  sctx.putImageData(new ImageData(new Uint8ClampedArray(msg.srcRgba), msg.srcW, msg.srcH), 0, 0);
-
-  const palette = ["#b88228", "#2563ab", "#1f7a53", "#c03e38", "#7e44a8", "#c96420"];
-  msg.regions.forEach((r, idx) => {
-    const color = palette[idx % palette.length];
-    sctx.save();
-    sctx.lineWidth = Math.max(3, Math.round(msg.srcW / 240));
-    sctx.strokeStyle = color;
-    sctx.fillStyle = `${color}22`;
-    if (r.polygon && r.polygon.length >= 3) {
-      sctx.beginPath();
-      sctx.moveTo(r.polygon[0][0], r.polygon[0][1]);
-      for (let k = 1; k < r.polygon.length; k++) sctx.lineTo(r.polygon[k][0], r.polygon[k][1]);
-      sctx.closePath();
-      sctx.fill();
-      sctx.stroke();
-    } else {
-      const [x0, y0, x1, y1] = r.box;
-      sctx.fillRect(x0, y0, x1 - x0, y1 - y0);
-      sctx.strokeRect(x0, y0, x1 - x0, y1 - y0);
-    }
-
-    // Reading-order badge
-    const [bx0, by0] = r.box;
-    const rad = Math.max(15, Math.round(msg.srcW / 46));
-    sctx.fillStyle = color;
-    sctx.beginPath();
-    sctx.arc(bx0 + rad + 6, by0 + rad + 6, rad, 0, Math.PI * 2);
-    sctx.fill();
-    sctx.fillStyle = "#ffffff";
-    sctx.font = `700 ${Math.round(rad * 1.15)}px -apple-system, BlinkMacSystemFont, sans-serif`;
-    sctx.textAlign = "center";
-    sctx.textBaseline = "middle";
-    sctx.fillText(String(idx + 1), bx0 + rad + 6, by0 + rad + 7);
-    sctx.restore();
-  });
-
-  const diagCount = msg.regions.filter((r) => !!r.polygon).length;
-  const maskCount = msg.regions.filter((r) => !!r.hasMask).length;
-  const notes = [];
-  if (diagCount) notes.push(`${diagCount} polygon-masked`);
-  if (maskCount) notes.push(`${maskCount} overlap-masked`);
-  els.srcCaption.textContent =
-    `Source ${msg.srcW}×${msg.srcH} · ${msg.regions.length} panel${msg.regions.length === 1 ? "" : "s"}` +
-    (notes.length ? ` (${notes.join(", ")})` : "");
-
+  // Cache source data so switching Compare <-> Detected Panels updates highlights instantly without worker round-trip
+  lastPreview = {
+    srcW: msg.srcW,
+    srcH: msg.srcH,
+    srcOrigW: msg.srcOrigW,
+    srcOrigH: msg.srcOrigH,
+    srcRgba: new Uint8ClampedArray(msg.srcRgba),
+    srcLabels: msg.srcLabels ? new Uint8Array(msg.srcLabels) : null,
+    regions: msg.regions,
+    activeRegionIndices: msg.activeRegionIndices || [],
+  };
+  renderSourceOverlay(lastPreview);
   updateViewVisibility();
 }
 
@@ -561,6 +708,36 @@ function goToScreen(index) {
   if (clamped === currentIdx) return;
   desiredIdx = clamped;
   worker.postMessage({ type: "preview", index: clamped });
+}
+
+function goToDebugPage(pageIdx) {
+  if (totalDebugPages <= 0) return;
+  const clamped = Math.max(0, Math.min(totalDebugPages - 1, pageIdx));
+  if (clamped === currentDebugPageIdx) return;
+  const targetScreen = debugPageFirstScreen[clamped];
+  if (targetScreen !== undefined) {
+    goToScreen(targetScreen);
+  }
+}
+
+function stepPrev() {
+  if (currentView === "panels") goToDebugPage(currentDebugPageIdx - 1);
+  else goToScreen(currentIdx - 1);
+}
+
+function stepNext() {
+  if (currentView === "panels") goToDebugPage(currentDebugPageIdx + 1);
+  else goToScreen(currentIdx + 1);
+}
+
+function stepFirst() {
+  if (currentView === "panels") goToDebugPage(0);
+  else goToScreen(0);
+}
+
+function stepLast() {
+  if (currentView === "panels") goToDebugPage(totalDebugPages - 1);
+  else goToScreen(totalScreens - 1);
 }
 
 worker.onmessage = (ev) => {
@@ -619,8 +796,12 @@ worker.onmessage = (ev) => {
     triggerRender();
   } else if (msg.type === "rendered") {
     totalScreens = msg.totalScreens;
+    totalDebugPages = msg.totalDebugPages || 1;
+    debugPageFirstScreen = Array.isArray(msg.debugPageFirstScreen) ? msg.debugPageFirstScreen : [0];
+    screenDebugPageIdx = Array.isArray(msg.screenDebugPageIdx) ? msg.screenDebugPageIdx : [];
     lastEstBytes = msg.estBytes;
     currentIdx = 0;
+    currentDebugPageIdx = 0;
 
     const totalPanels = (msg.summaries || []).reduce((acc, s) => acc + (s.panelCount || 0), 0);
     const prunedBlanks = msg.blanksPruned || 0;
@@ -636,6 +817,7 @@ worker.onmessage = (ev) => {
 
     updateDeviceAndControlStates();
     updatePager();
+    updateViewVisibility();
     setBusy(false);
 
     if (desiredIdx > 0 && desiredIdx < totalScreens) {
@@ -653,6 +835,11 @@ worker.onmessage = (ev) => {
     }
   } else if (msg.type === "preview") {
     currentIdx = msg.index;
+    currentDebugPageIdx =
+      typeof msg.debugPageIndex === "number"
+        ? msg.debugPageIndex
+        : (screenDebugPageIdx[msg.index] ?? 0);
+    if (typeof msg.totalDebugPages === "number") totalDebugPages = msg.totalDebugPages;
     desiredIdx = msg.index;
     updatePager();
     drawPreview(msg);
@@ -924,8 +1111,34 @@ els.tabs.forEach((tab) => {
 });
 els.pixelZoomToggle.addEventListener("change", updateViewVisibility);
 
-els.prevBtn.addEventListener("click", () => goToScreen(currentIdx - 1));
-els.nextBtn.addEventListener("click", () => goToScreen(currentIdx + 1));
+els.prevBtn.addEventListener("click", stepPrev);
+els.nextBtn.addEventListener("click", stepNext);
+
+// Touch swipe navigation on mobile/tablet preview stage (disabled in 1:1 pixel scroll mode)
+if (els.stageViewport) {
+  let touchX0 = 0;
+  let touchY0 = 0;
+  let trackingSwipe = false;
+  els.stageViewport.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1 || (currentView !== "panels" && els.pixelZoomToggle.checked)) {
+      trackingSwipe = false;
+      return;
+    }
+    touchX0 = e.touches[0].clientX;
+    touchY0 = e.touches[0].clientY;
+    trackingSwipe = true;
+  }, { passive: true });
+  els.stageViewport.addEventListener("touchend", (e) => {
+    if (!trackingSwipe || !e.changedTouches.length) return;
+    trackingSwipe = false;
+    const dx = e.changedTouches[0].clientX - touchX0;
+    const dy = e.changedTouches[0].clientY - touchY0;
+    if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      if (dx < 0) stepNext();
+      else stepPrev();
+    }
+  }, { passive: true });
+}
 
 document.addEventListener("keydown", (e) => {
   const tag = e.target?.tagName;
@@ -935,13 +1148,13 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     clearBanner();
   } else if (e.key === "ArrowLeft") {
-    goToScreen(currentIdx - 1);
+    stepPrev();
   } else if (e.key === "ArrowRight") {
-    goToScreen(currentIdx + 1);
+    stepNext();
   } else if (e.key === "Home") {
-    goToScreen(0);
+    stepFirst();
   } else if (e.key === "End") {
-    goToScreen(totalScreens - 1);
+    stepLast();
   } else if (e.key === "1") {
     setView("output");
   } else if (e.key === "2") {
@@ -952,6 +1165,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 initTheme();
+updateViewVisibility();
 const isMobileWebKitMain =
   /iPhone|iPad|iPod/i.test(navigator.userAgent || "") ||
   (/Macintosh/i.test(navigator.userAgent || "") && (navigator.maxTouchPoints || 0) > 1);

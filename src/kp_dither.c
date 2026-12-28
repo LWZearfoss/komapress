@@ -298,18 +298,26 @@ static int ostromoukhov_serp_core(
     int32_t *ring = (int32_t *)calloc(2u * buf_stride, sizeof(int32_t));
     if (!ring) return -1;
 
-    /* 256-entry symmetric Q16 weight table with strength pre-folded (zero mirror branch or float mul!) */
+    /* 256-entry symmetric Q16 weight table with exact sum conservation (w0+w1+w2 == w_tot <= 65536) */
     int32_t w_tbl[256][4];
     double s_q16 = (double)strength * 65536.0;
+    int32_t w_tot = (int32_t)(s_q16 + 0.5);
+    if (w_tot < 0) w_tot = 0;
+    if (w_tot > 65536) w_tot = 65536;
     for (int i = 0; i < 256; i++) {
         int ti = (i <= 127) ? i : (255 - i);
-        double scale = s_q16 / (double)OSTRO_COEFF[ti][3];
-        double v0 = (double)OSTRO_COEFF[ti][0] * scale;
-        double v1 = (double)OSTRO_COEFF[ti][1] * scale;
-        double v2 = (double)OSTRO_COEFF[ti][2] * scale;
-        w_tbl[i][0] = (int32_t)(v0 >= 0.0 ? (v0 + 0.5) : (v0 - 0.5));
-        w_tbl[i][1] = (int32_t)(v1 >= 0.0 ? (v1 + 0.5) : (v1 - 0.5));
-        w_tbl[i][2] = (int32_t)(v2 >= 0.0 ? (v2 + 0.5) : (v2 - 0.5));
+        double scale = (double)w_tot / (double)OSTRO_COEFF[ti][3];
+        int32_t w1 = (int32_t)((double)OSTRO_COEFF[ti][1] * scale + 0.5);
+        int32_t w2 = (int32_t)((double)OSTRO_COEFF[ti][2] * scale + 0.5);
+        if (w1 < 0) w1 = 0;
+        if (w2 < 0) w2 = 0;
+        if (w1 + w2 > w_tot) {
+            w2 = (w_tot > w1) ? (w_tot - w1) : 0;
+        }
+        int32_t w0 = w_tot - w1 - w2;
+        w_tbl[i][0] = w0;
+        w_tbl[i][1] = w1;
+        w_tbl[i][2] = w2;
         w_tbl[i][3] = 0;
     }
 
@@ -529,7 +537,8 @@ ATTR static int FN_NAME( \
     size_t i32_off = (u16_off + u16_bytes + 15u) & ~(size_t)15u; \
     size_t i32_elems = 2u * w1; \
     if (i32_elems > (SIZE_MAX - i32_off - 64u) / sizeof(int)) return -1; \
-    uint8_t *arena = (uint8_t *)malloc(i32_off + i32_elems * sizeof(int)); \
+    size_t alloc_sz = (i32_off + i32_elems * sizeof(int) + 31u) & ~(size_t)31u; \
+    uint8_t *arena = (uint8_t *)malloc(alloc_sz); \
     if (!arena) return -1; \
     uint8_t *restrict hmax_ring = arena; \
     uint8_t *restrict hmin_ring = hmax_ring + 9u * sw; \
@@ -806,7 +815,8 @@ KP_TARGET_AVX2 static int apply_bubble_clean_avx2(
     size_t i32_off = (u16_off + u16_bytes + 31u) & ~(size_t)31u;
     size_t i32_elems = 2u * w1;
     if (i32_elems > (SIZE_MAX - i32_off - 64u) / sizeof(int)) return -1;
-    uint8_t *arena = (uint8_t *)malloc(i32_off + i32_elems * sizeof(int));
+    size_t alloc_sz = (i32_off + i32_elems * sizeof(int) + 31u) & ~(size_t)31u;
+    uint8_t *arena = (uint8_t *)malloc(alloc_sz);
     if (!arena) return -1;
 
     uint8_t *restrict hmax_ring = arena;
@@ -1810,11 +1820,11 @@ KP_API int stamp_overlay_c(
 
     if (!show_progress_bar && !show_page_numbers) return 0;
     if (total_pages <= 0) return 0;
+    if (page_index < 0 || page_index >= total_pages) return -1;
     if (show_progress_bar && bar_height <= 0) {
         if (!show_page_numbers) return 0;
         show_progress_bar = 0;
     }
-    if (page_index < 0 || page_index >= total_pages) return -1;
     if (skip_cover && page_index == 0 && total_pages > 1) return 0;
 
     int lw = (rot_mode != 0) ? h : w;
@@ -1843,8 +1853,14 @@ KP_API int stamp_overlay_c(
     int y_bot = (int)y_bot64;
     int avail_lh = (int)avail_lh64;
 
-    /* Guard bar_height in int64_t so bar_height == INT_MAX never wraps negative or overflows allocation */
+    /* Guard bar_height in int64_t and stay within kp_footer_reserve_px (avail_lh / 4) on small screens */
     int64_t bar_total_h64 = (int64_t)bar_height + 1LL;
+    int64_t max_footer_h64 = (int64_t)(avail_lh / 4);
+    int64_t bar_limit_h64 = (max_footer_h64 > 4LL) ? max_footer_h64 : 4LL;
+    if (show_progress_bar && (bar_total_h64 <= 0LL || bar_total_h64 > bar_limit_h64)) {
+        if (!show_page_numbers) return 0;
+        show_progress_bar = 0;
+    }
 
     /* Case 1: Progress bar only */
     if (show_progress_bar && !show_page_numbers) {

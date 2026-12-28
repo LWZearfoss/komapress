@@ -1664,7 +1664,7 @@ static int kp_seg_global_geodesic_top2(
     /* Single-pass `q.px` init strictly inside [gx0, gx1) x [gy0, gy1) + eroded panel core seeding
      * at d = 0, tracking `rem_act_d1` over the EXACT set R of pixels whose unary potentials depend on geo:
      *   R = { p : atom_id[p] > 0 || (dirichlet[p] < 0 && (ink[p] != 0 || feat[p].b1v > 0)) }
-     * Once rem_act_d1 == 0 and cur_d >= max_act_d1 + 3840 (exp(-12) == 0.0f!), every pixel in R
+     * Once rem_act_d1 == 0 and cur_d >= max_act_d1 + 6400 (exp(-20) == 0.0f!), every pixel in R
      * has its 0-ULP bit-exact global `kp_geo_gate_at` value determined! */
     int32_t rem_act_d1 = 0;
     int32_t max_act_d1 = 0;
@@ -1914,7 +1914,7 @@ static int kp_seg_global_geodesic_top2(
     int32_t d_limit = KP_GEO_MAX_DIST;
     for (int32_t cur_d = 0; cur_d < d_limit && q.active_in_q > 0 && !q.oom; cur_d++) {
         if (rem_act_d1 == 0) {
-            int32_t dl = max_act_d1 + 3840;
+            int32_t dl = max_act_d1 + 6400;
             if (dl < d_limit) d_limit = dl;
             if (cur_d >= d_limit) break;
         }
@@ -1942,7 +1942,7 @@ static int kp_seg_global_geodesic_top2(
                     rem_act_d1--;
                     max_act_d1 = cur_d;
                     if (rem_act_d1 == 0) {
-                        int32_t dl = max_act_d1 + 3840;
+                        int32_t dl = max_act_d1 + 6400;
                         if (dl < d_limit) d_limit = dl;
                     }
                 }
@@ -2065,14 +2065,29 @@ static int kp_seg_global_geodesic_top2(
     return 0;
 }
 
-static inline float kp_geo_gate_at(
+/* Upper-bound geodesic gate for neural probability modulation (safe at 3-way T-junctions
+ * where d(k3) >= d2, harmless on distant panels because p_arr[k3].pm[p] == 0). */
+static inline float kp_geo_gate_ml_at(
+    int32_t d1, int8_t k1, int32_t d2, int k
+) {
+    if (d1 >= KP_GEO_MAX_DIST) return 1.0f;
+    if (k == (int)k1) return 1.0f;
+    if (d2 >= KP_GEO_MAX_DIST) return 0.0f;
+    return kp_seg_exp_neg_f((float)(d2 - d1) * (1.0f / 320.0f));
+}
+
+/* Exact Top-2 geodesic reachability gate for pure geodesic affinity terms (gr[k], geo_term):
+ * strictly grants reachability ONLY to the verified closest (k1) and runner-up (k2) panels so
+ * distant panels k3..kK never receive phantom geodesic ink rewards at a k1/k2 seam! */
+static inline float kp_geo_gate_reach_at(
     int32_t d1, int8_t k1, int32_t d2, int8_t k2, int k
 ) {
     if (d1 >= KP_GEO_MAX_DIST) return 1.0f;
     if (k == (int)k1) return 1.0f;
-    int32_t dk = (k == (int)k2) ? d2 : ((d2 < KP_GEO_MAX_DIST) ? d2 : KP_GEO_INF);
-    if (dk >= KP_GEO_MAX_DIST) return 0.0f;
-    return kp_seg_exp_neg_f((float)(dk - d1) * (1.0f / 320.0f));
+    if (k == (int)k2 && d2 < KP_GEO_MAX_DIST) {
+        return kp_seg_exp_neg_f((float)(d2 - d1) * (1.0f / 320.0f));
+    }
+    return 0.0f;
 }
 
 /* Compute exact-D1 box-distance proximity score in [0, 1] for an unowned box/pixel
@@ -2114,6 +2129,327 @@ static float kp_seg_noncolliding_prox(
  * Public Entry Point: Unified Variational Neuro-Symbolic Segmentation
  * ========================================================================= */
 
+/* Exact-D1 Stage 5 Cleanup + tight ink-box extraction:
+ * (1) Prune disconnected zero-ink blank-paper mask islands per panel;
+ * (2) Reassign tiny (<256px, <2% area, non-atom) gutter-disconnected ink chips that physically
+ *     abut a unique sibling panel's ink (makes detached corner chips topologically impossible!);
+ * (3) Extract final tight ink boxes `boxes_k` & counts `ink_cnt_k` in exact D1 order! */
+static void kp_seg_stage5_cleanup_and_boxes(
+    int8_t *owner,
+    const uint8_t *ink,
+    const int32_t *atom_id,
+    int K,
+    int w,
+    int h,
+    uint8_t *scratch_u8_a,
+    int32_t *scratch_i32,
+    kp_sbox_t *boxes_k,
+    int64_t *ink_cnt_k
+) {
+    size_t np = (size_t)w * (size_t)h;
+    kp_sbox_t obox[KP_SEG_MAX_PANELS];
+    int64_t ocnt[KP_SEG_MAX_PANELS];
+    for (int k = 0; k < K; k++) {
+        obox[k] = kp_sbox_mk(w, h, -1, -1);
+        boxes_k[k] = kp_sbox_mk(w, h, -1, -1);
+        ocnt[k] = 0;
+        ink_cnt_k[k] = 0;
+    }
+    for (int y = 0; y < h; y++) {
+        const int8_t *orow = owner + (size_t)y * (size_t)w;
+        const uint8_t *irow = ink + (size_t)y * (size_t)w;
+        for (int x = 0; x < w; x++) {
+            int o = (int)orow[x];
+            if (o >= 0 && o < K) {
+                ocnt[o]++;
+                if (x < obox[o].x0) obox[o].x0 = x;
+                if (x + 1 > obox[o].x1) obox[o].x1 = x + 1;
+                if (y < obox[o].y0) obox[o].y0 = y;
+                if (y + 1 > obox[o].y1) obox[o].y1 = y + 1;
+                if (irow[x]) {
+                    ink_cnt_k[o]++;
+                    if (x < boxes_k[o].x0) boxes_k[o].x0 = x;
+                    if (x + 1 > boxes_k[o].x1) boxes_k[o].x1 = x + 1;
+                    if (y < boxes_k[o].y0) boxes_k[o].y0 = y;
+                    if (y + 1 > boxes_k[o].y1) boxes_k[o].y1 = y + 1;
+                }
+            }
+        }
+    }
+    uint8_t *kmask = scratch_u8_a;
+    int32_t *klbl = scratch_i32;
+    int any_reassigned = 0;
+    int8_t *owner_snap = NULL;
+    for (int k = 0; k < K; k++) {
+        if (ocnt[k] <= 0) continue;
+        int ox0 = obox[k].x0, oy0 = obox[k].y0;
+        int bw = obox[k].x1 - ox0, bh = obox[k].y1 - oy0;
+        if (ocnt[k] == (int64_t)bw * (int64_t)bh) continue; /* solid rectangle -> 1 CC! */
+        for (int y = 0; y < bh; y++) {
+            const int8_t *orow = (owner_snap ? owner_snap : owner) + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
+            uint8_t *mr = kmask + (size_t)y * (size_t)bw;
+            for (int x = 0; x < bw; x++) mr[x] = (orow[x] == (int8_t)k) ? 1u : 0u;
+        }
+        int ncc = 0;
+        int *cbox = kp_seg_cc_label_dyn(kmask, bw, bh, klbl, 256, 16384, &ncc);
+        if (cbox && ncc > 1) {
+            uint8_t *has_ink_cc = (uint8_t *)calloc((size_t)ncc, 1u);
+            uint8_t *has_atom_cc = (uint8_t *)calloc((size_t)ncc, 1u);
+            int8_t *chip_dst = (int8_t *)malloc((size_t)ncc);
+            if (has_ink_cc && has_atom_cc && chip_dst) {
+                memset(chip_dst, -2, (size_t)ncc);
+                int max_cc_area = cbox[4];
+                for (int ci = 1; ci < ncc; ci++) {
+                    if (cbox[ci * 5 + 4] > max_cc_area) max_cc_area = cbox[ci * 5 + 4];
+                }
+                for (int y = 0; y < bh; y++) {
+                    const int32_t *lr = klbl + (size_t)y * (size_t)bw;
+                    const uint8_t *ir = ink + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
+                    const int32_t *ar = atom_id ? (atom_id + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0) : NULL;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t c = lr[x];
+                        if (c > 0 && c <= ncc) {
+                            if (ir[x]) has_ink_cc[c - 1] = 1u;
+                            if (ar && ar[x] != 0) has_atom_cc[c - 1] = 1u;
+                        }
+                    }
+                }
+                int any_chip_cand = 0;
+                for (int ci = 0; ci < ncc; ci++) {
+                    if (!has_ink_cc[ci]) {
+                        chip_dst[ci] = -1;
+                    } else if (cbox[ci * 5 + 4] < max_cc_area && !has_atom_cc[ci]) {
+                        int ca = cbox[ci * 5 + 4];
+                        if (ca < 256 && (int64_t)ca * 100LL < 2LL * ocnt[k]) {
+                            any_chip_cand = 1;
+                        }
+                    }
+                }
+                if (any_chip_cand) {
+                    if (!owner_snap) {
+                        owner_snap = (int8_t *)malloc(np);
+                        if (owner_snap) memcpy(owner_snap, owner, np);
+                    }
+                    const int8_t *oref = owner_snap ? owner_snap : owner;
+                    for (int ci = 0; ci < ncc; ci++) {
+                        if (chip_dst[ci] != -2 || cbox[ci * 5 + 4] >= max_cc_area || has_atom_cc[ci]) continue;
+                        int ca = cbox[ci * 5 + 4];
+                        if (ca >= 256 || (int64_t)ca * 100LL >= 2LL * ocnt[k]) continue;
+                        int32_t cid = (int32_t)(ci + 1);
+                        int cx0 = cbox[ci * 5 + 0], cy0 = cbox[ci * 5 + 1];
+                        int cx1 = cbox[ci * 5 + 2], cy1 = cbox[ci * 5 + 3];
+                        int nbr_ink[KP_SEG_MAX_PANELS];
+                        memset(nbr_ink, 0, (size_t)K * sizeof(int));
+                        for (int y = cy0; y < cy1; y++) {
+                            const int32_t *lr = klbl + (size_t)y * (size_t)bw;
+                            int gy = oy0 + y;
+                            for (int x = cx0; x < cx1; x++) {
+                                if (lr[x] != cid) continue;
+                                int gx = ox0 + x;
+                                if (!ink[(size_t)gy * (size_t)w + (size_t)gx]) continue;
+                                for (int dy = -1; dy <= 1; dy++) {
+                                    int ny = gy + dy;
+                                    if (ny < 0 || ny >= h) continue;
+                                    for (int dx = -1; dx <= 1; dx++) {
+                                        if (dx == 0 && dy == 0) continue;
+                                        int nx = gx + dx;
+                                        if (nx < 0 || nx >= w) continue;
+                                        size_t ni = (size_t)ny * (size_t)w + (size_t)nx;
+                                        int nm = (int)oref[ni];
+                                        if (nm >= 0 && nm < K && nm != k && ink[ni]) {
+                                            nbr_ink[nm]++;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        int best_m = -1, best_c = 0, sec_c = 0;
+                        for (int m = 0; m < K; m++) {
+                            if (nbr_ink[m] > best_c) { sec_c = best_c; best_c = nbr_ink[m]; best_m = m; }
+                            else if (nbr_ink[m] > sec_c) { sec_c = nbr_ink[m]; }
+                        }
+                        if (best_m >= 0 && best_c >= 2 && best_c > sec_c) {
+                            chip_dst[ci] = (int8_t)best_m;
+                            any_reassigned = 1;
+                        }
+                    }
+                }
+                for (int y = 0; y < bh; y++) {
+                    const int32_t *lr = klbl + (size_t)y * (size_t)bw;
+                    int8_t *orow = owner + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
+                    for (int x = 0; x < bw; x++) {
+                        int32_t c = lr[x];
+                        if (c > 0 && c <= ncc && chip_dst[c - 1] != -2) {
+                            orow[x] = chip_dst[c - 1];
+                        }
+                    }
+                }
+            }
+            free(has_ink_cc); free(has_atom_cc); free(chip_dst);
+        }
+        free(cbox);
+    }
+
+    /* Pass 2: Shared-border thin hairline whisker reassignment (100% D1-symmetric via owner_snap).
+     * When two panels abut along a shared outer border, a <=8px border hairline of sibling m can
+     * stay 8-connected to panel k and drag k's bbox off-center; reassign flat elongated whiskers
+     * backed exclusively by background on one side and a deep sibling panel m on the other. */
+    if (!owner_snap) {
+        owner_snap = (int8_t *)malloc(np);
+    }
+    if (owner_snap) {
+        memcpy(owner_snap, owner, np);
+        /* Recompute exact post-Pass-1 bounding boxes & pixel counts from owner_snap so
+         * Pass-1 blank-island pruning can never leave stale bounds for Pass 2! */
+        for (int k = 0; k < K; k++) {
+            obox[k] = kp_sbox_mk(w, h, -1, -1);
+            ocnt[k] = 0;
+        }
+        for (int y = 0; y < h; y++) {
+            const int8_t *orow = owner_snap + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                int o = (int)orow[x];
+                if (o >= 0 && o < K) {
+                    if (x < obox[o].x0) obox[o].x0 = x;
+                    if (y < obox[o].y0) obox[o].y0 = y;
+                    if (x + 1 > obox[o].x1) obox[o].x1 = x + 1;
+                    if (y + 1 > obox[o].y1) obox[o].y1 = y + 1;
+                    ocnt[o]++;
+                }
+            }
+        }
+        for (int k = 0; k < K; k++) {
+            if (ocnt[k] <= 0) continue;
+            /* Axis-parameterized Pass 2 (is_vert=0: L/R horizontal whiskers; is_vert=1: T/B vertical whiskers).
+             * 100% D1-symmetric via read-only owner_snap, bounded sibling scans, and 6px wall-step guard. */
+            for (int is_vert = 0; is_vert <= 1; is_vert++) {
+                int a0 = is_vert ? obox[k].y0 : obox[k].x0;
+                int a1 = is_vert ? obox[k].y1 : obox[k].x1;
+                int b0 = is_vert ? obox[k].x0 : obox[k].y0;
+                int b1 = is_vert ? obox[k].x1 : obox[k].y1;
+                int len_a = a1 - a0, len_b = b1 - b0;
+                int lim_b = is_vert ? w : h;
+                if (len_a < 24 || len_b < 48) continue;
+
+                for (int dir = -1; dir <= 1; dir += 2) {
+                    int a_start = (dir > 0) ? a0 : (a1 - 1);
+                    int max_steps = len_a / 2;
+                    int run_len = 0, band_b0 = lim_b, band_b1 = -1, sib_m = -1;
+                    for (int step = 0; step < max_steps; step++) {
+                        int a = a_start + dir * step;
+                        int cnt = 0, bmin = lim_b, bmax = -1, has_atom = 0;
+                        for (int b = b0; b < b1; b++) {
+                            size_t pi = is_vert ? ((size_t)a * (size_t)w + (size_t)b)
+                                                : ((size_t)b * (size_t)w + (size_t)a);
+                            if (owner_snap[pi] == (int8_t)k) {
+                                cnt++;
+                                if (b < bmin) bmin = b;
+                                if (b > bmax) bmax = b;
+                                if (atom_id && atom_id[pi] != 0) has_atom = 1;
+                            }
+                        }
+                        if (cnt == 0 || has_atom || (bmax - bmin + 1) > 8 || cnt * 20 > len_b) break;
+                        int nb0 = (bmin < band_b0) ? bmin : band_b0;
+                        int nb1 = (bmax > band_b1) ? bmax : band_b1;
+                        if (nb1 - nb0 + 1 > 8) break;
+                        int o_lo = (bmin > 0)
+                            ? (int)owner_snap[is_vert ? ((size_t)a * (size_t)w + (size_t)(bmin - 1))
+                                                      : ((size_t)(bmin - 1) * (size_t)w + (size_t)a)]
+                            : -1;
+                        int o_hi = (bmax + 1 < lim_b)
+                            ? (int)owner_snap[is_vert ? ((size_t)a * (size_t)w + (size_t)(bmax + 1))
+                                                      : ((size_t)(bmax + 1) * (size_t)w + (size_t)a)]
+                            : -1;
+                        int cand_m = -1;
+                        if (o_lo >= 0 && o_lo < K && o_lo != k && o_hi < 0) cand_m = o_lo;
+                        else if (o_hi >= 0 && o_hi < K && o_hi != k && o_lo < 0) cand_m = o_hi;
+                        else break;
+                        if (sib_m >= 0 && cand_m != sib_m) break;
+
+                        int mb0 = is_vert ? obox[cand_m].x0 : obox[cand_m].y0;
+                        int mb1 = is_vert ? obox[cand_m].x1 : obox[cand_m].y1;
+                        int need_m = kp_max_i(24, 4 * cnt);
+                        int m_cnt = 0;
+                        for (int b = mb0; b < mb1 && m_cnt < need_m; b++) {
+                            size_t pi = is_vert ? ((size_t)a * (size_t)w + (size_t)b)
+                                                : ((size_t)b * (size_t)w + (size_t)a);
+                            if (owner_snap[pi] == (int8_t)cand_m) m_cnt++;
+                        }
+                        if (m_cnt < need_m) break;
+                        sib_m = cand_m;
+                        band_b0 = nb0;
+                        band_b1 = nb1;
+                        run_len++;
+                    }
+                    int band_t = (band_b1 >= band_b0) ? (band_b1 - band_b0 + 1) : 9;
+                    if (sib_m >= 0 && run_len >= 12 && run_len >= 3 * band_t) {
+                        /* Require a discontinuous wall jump right past the whisker end so acute
+                         * slanted diagonal panel wedges (growing smoothly <= 8 -> 10) are preserved! */
+                        int body_cnt = 0;
+                        for (int d = 0; d < 6; d++) {
+                            int a_aft = a_start + dir * (run_len + d);
+                            if (a_aft >= a0 && a_aft < a1) {
+                                int c = 0;
+                                for (int b = b0; b < b1; b++) {
+                                    size_t pi = is_vert ? ((size_t)a_aft * (size_t)w + (size_t)b)
+                                                        : ((size_t)b * (size_t)w + (size_t)a_aft);
+                                    if (owner_snap[pi] == (int8_t)k) c++;
+                                }
+                                if (c > body_cnt) body_cnt = c;
+                            }
+                        }
+                        if (body_cnt >= kp_max_i(24, 3 * band_t)) {
+                            for (int step = 0; step < run_len; step++) {
+                                int a = a_start + dir * step;
+                                for (int b = band_b0; b <= band_b1; b++) {
+                                    size_t pi = is_vert ? ((size_t)a * (size_t)w + (size_t)b)
+                                                        : ((size_t)b * (size_t)w + (size_t)a);
+                                    if (owner_snap[pi] == (int8_t)k) owner[pi] = (int8_t)sib_m;
+                                }
+                            }
+                            any_reassigned = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    free(owner_snap);
+    if (any_reassigned) {
+        for (int k = 0; k < K; k++) {
+            boxes_k[k] = kp_sbox_mk(w, h, -1, -1);
+            ink_cnt_k[k] = 0;
+        }
+        for (int y = 0; y < h; y++) {
+            const int8_t *orow = owner + (size_t)y * (size_t)w;
+            const uint8_t *irow = ink + (size_t)y * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                int o = (int)orow[x];
+                if (o >= 0 && o < K && irow[x]) {
+                    ink_cnt_k[o]++;
+                    if (x < boxes_k[o].x0) boxes_k[o].x0 = x;
+                    if (x + 1 > boxes_k[o].x1) boxes_k[o].x1 = x + 1;
+                    if (y < boxes_k[o].y0) boxes_k[o].y0 = y;
+                    if (y + 1 > boxes_k[o].y1) boxes_k[o].y1 = y + 1;
+                }
+            }
+        }
+    }
+}
+
+typedef struct {
+    float q;
+    int32_t fq;
+} kp_pdhg_qf_t;
+
+typedef struct {
+    int32_t u;
+    int32_t v;
+    float hw;
+    float sw;
+    uint64_t qmask;
+} kp_pdhg_fast_edge_t;
+
 KP_API int kp_segment_ml_masks_u8(
     const uint8_t *gray,
     int w,
@@ -2134,61 +2470,93 @@ KP_API int kp_segment_ml_masks_u8(
 ) {
     if (!gray || !out_list || !valid_dims(w, h)) return -1;
     memset(out_list, 0, sizeof(*out_list));
-    if (n_panels <= 0 || !panel_masks || !panel_confs || mask_w <= 0 || mask_h <= 0
-        || mask_w > KOMAPRESS_MAX_DIM || mask_h > KOMAPRESS_MAX_DIM) {
-        return 0;
-    }
+    if (n_panels <= 0 || !panel_masks || !panel_confs) return 0;
+    if (!valid_dims(mask_w, mask_h)) return -1;
     if (n_panels > 512) n_panels = 512;
     if (n_balloons < 0 || !balloon_masks || !balloon_confs) n_balloons = 0;
     if (n_balloons > 512) n_balloons = 512;
     if (n_text_boxes < 0 || !text_boxes_xyxy) n_text_boxes = 0;
     if (n_text_boxes > 1024) n_text_boxes = 1024;
 
-    size_t np = 0;
+    size_t np = 0, m_stride = 0, m_tot_check = 0;
     if (!kp_mul_size((size_t)w, (size_t)h, &np) || np == 0u) return -1;
+    if (!kp_mul_size((size_t)mask_w, (size_t)mask_h, &m_stride) || m_stride == 0u) return -1;
+    if (!kp_mul_size((size_t)kp_max_i(n_panels, n_balloons), m_stride, &m_tot_check)) return -1;
     int64_t page_area = (int64_t)np;
     int is_dark = (bg_val == 0) ? 1 : 0;
 
+    /* Centralized owned resources (freed early when dead to cap peak RSS, and safely cleaned on any error) */
+    int ret = -1;
+    uint8_t *canon_owned = NULL;
+    uint8_t *ink = NULL;
+    kp_spmask_t p_arr[KP_SEG_MAX_PANELS];
+    memset(p_arr, 0, sizeof(p_arr));
+    int K = 0;
+    kp_resample_plan_t rplan;
+    memset(&rplan, 0, sizeof(rplan));
+    int rplan_init = 0;
+    int32_t *scratch_i32 = NULL;
+    uint8_t *scratch_u8_a = NULL;
+    uint8_t *scratch_u8_b = NULL;
+    int32_t *atom_id = NULL;
+    uint8_t *atom_kind = NULL;
+    kp_geo_feat_t *feat = NULL;
+    kp_geo_px_t *geo = NULL;
+    int32_t *node_of_px = NULL;
+    int32_t *atom_remap = NULL;
+    uint8_t *act_atom_kind = NULL;
+    int32_t *act_px_idx = NULL;
+    kp_seg_edge_t *edges = NULL;
+    int64_t *deg_q20 = NULL;
+    uint8_t *cc_flags = NULL;
+    float *u_cur = NULL;
+    float *u_bar = NULL;
+    float *unary = NULL;
+    float *tau = NULL;
+    uint8_t *forbid_bg = NULL;
+    kp_pdhg_qf_t *dual_qf = NULL;
+    int64_t *div_q20 = NULL;
+    kp_pdhg_fast_edge_t *fe = NULL;
+    uint64_t *act_mask = NULL;
+    int32_t *adj_off = NULL;
+    int32_t *adj_edge = NULL;
+    int32_t *adj_cur = NULL;
+    uint64_t *edge_bits = NULL;
+    uint64_t *nxt_edge_bits = NULL;
+    uint64_t *node_bits = NULL;
+    uint64_t *nxt_node_bits = NULL;
+    int8_t *act_lbl = NULL;
+    uint8_t *m_scratch = NULL;
+    kp_seg_builder_t hb;
+    memset(&hb, 0, sizeof(hb));
+
     /* Stage 0: Photometric Canonicalization & Ink Field */
     const uint8_t *g_eff = gray;
-    uint8_t *canon_owned = NULL;
     {
         kp_photometry_t ph;
         if (kp_analyze_photometry_u8(gray, w, h, &ph) == 0 && (ph.plane_valid || ph.needs_lut)) {
             canon_owned = (uint8_t *)malloc(np);
-            if (!canon_owned) return -1;
+            if (!canon_owned) goto cleanup;
             if (kp_canonicalize_photometry_u8(gray, w, h, &ph, canon_owned) == 1) g_eff = canon_owned;
             else { free(canon_owned); canon_owned = NULL; }
         }
     }
 
-    uint8_t *ink = (uint8_t *)malloc(np);
-    if (!ink) { free(canon_owned); return -1; }
+    ink = (uint8_t *)malloc(np);
+    if (!ink) goto cleanup;
     for (size_t i = 0; i < np; i++) {
         ink[i] = is_dark ? ((g_eff[i] > 35u) ? 1u : 0u) : ((g_eff[i] < 220u) ? 1u : 0u);
     }
 
     /* Stage 1: Neural Panel Proposal Canonicalization, NMS, Wrapper Pruning, Oversplit Merge */
-    kp_spmask_t p_arr[KP_SEG_MAX_PANELS];
-    memset(p_arr, 0, sizeof(p_arr));
-    int K = 0;
     int64_t min_panel_area = kp_max_i64(256, (page_area * 25LL) / 10000LL);
-    size_t m_stride = (size_t)mask_w * (size_t)mask_h;
 
-    kp_resample_plan_t rplan;
-    if (kp_resample_plan_init(&rplan, mask_w, mask_h, w, h, 1) != 0) {
-        free(ink); free(canon_owned);
-        return -1;
-    }
+    if (kp_resample_plan_init(&rplan, mask_w, mask_h, w, h, 1) != 0) goto cleanup;
+    rplan_init = 1;
 
     for (int i = 0; i < n_panels; i++) {
         uint8_t *pm = (uint8_t *)calloc(np, 1u);
-        if (!pm) {
-            kp_resample_plan_free(&rplan);
-            for (int k = 0; k < K; k++) free(p_arr[k].pm);
-            free(ink); free(canon_owned);
-            return -1;
-        }
+        if (!pm) goto cleanup;
         const uint8_t *src_pm = panel_masks + (size_t)i * m_stride;
         int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
         int rrc = kp_resample_mask_roi_u8(&rplan, src_pm, &rx0, &ry0, &rx1, &ry1, NULL, NULL, pm);
@@ -2280,9 +2648,8 @@ KP_API int kp_segment_ml_masks_u8(
     }
 
     if (K <= 0) {
-        kp_resample_plan_free(&rplan);
-        free(ink); free(canon_owned);
-        return 0;
+        ret = 0;
+        goto cleanup;
     }
 
     /* Canonical exact-D1 sort */
@@ -2477,10 +2844,8 @@ KP_API int kp_segment_ml_masks_u8(
     }
 
     if (K <= 1) {
-        kp_resample_plan_free(&rplan);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return 0;
+        ret = 0;
+        goto cleanup;
     }
 
     /* Re-canonicalize K panels after merges/splits so panel indices are strictly D1-canonical! */
@@ -2529,14 +2894,14 @@ KP_API int kp_segment_ml_masks_u8(
     }
 
     /* Allocate shared page-sized scratch arena ONCE and reuse across Stages 3-5 (zero repeated mmap/munmap!) */
-    int32_t *scratch_i32 = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
-    uint8_t *scratch_u8_a = (uint8_t *)malloc(np);
-    uint8_t *scratch_u8_b = (uint8_t *)malloc(np);
+    scratch_i32 = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
+    scratch_u8_a = (uint8_t *)malloc(np);
+    scratch_u8_b = (uint8_t *)malloc(np);
 
     /* Stage 3: Exact-D1 Atomic Quotient Contraction (Balloons, Text, SFX, Compact Glyphs) */
     const int max_atoms = 16384;
-    int32_t *atom_id = (int32_t *)calloc(np, sizeof(int32_t));
-    uint8_t *atom_kind = (uint8_t *)calloc((size_t)max_atoms, 1u);
+    atom_id = (int32_t *)calloc(np, sizeof(int32_t));
+    atom_kind = (uint8_t *)calloc((size_t)max_atoms, 1u);
     int n_atoms = 0;
     if (!scratch_i32 || !scratch_u8_a || !scratch_u8_b || !atom_id || !atom_kind
         || kp_seg_contract_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
@@ -2545,14 +2910,10 @@ KP_API int kp_segment_ml_masks_u8(
                                  &rplan,
                                  atom_id, atom_kind, max_atoms, &n_atoms,
                                  scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
-        kp_resample_plan_free(&rplan);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
     kp_resample_plan_free(&rplan);
+    rplan_init = 0;
 
     /* Snap coarse neural mask skirts strictly inside verified unbroken drawn panel frames,
      * then run Stage 3C outlined cross-seam SFX contraction on the snapped masks! */
@@ -2569,11 +2930,7 @@ KP_API int kp_segment_ml_masks_u8(
     if (kp_seg_contract_outlined_sfx_atoms(g_eff, is_dark, w, h, rtl, p_arr, K,
                                            atom_id, atom_kind, max_atoms, &n_atoms,
                                            scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
     const int32_t *aid_r = (n_atoms > 0) ? atom_id : NULL;
 
@@ -2591,14 +2948,9 @@ KP_API int kp_segment_ml_masks_u8(
     int8_t *geo_seed = s_bytes + 2u * np;
     int8_t *aux_ero = s_bytes + 3u * np;
 
-    kp_geo_feat_t *feat = NULL;
     if (kp_seg_compute_anisotropic_field(g_eff, ink, p_arr, K, aid_r, w, h,
                                          cand_seed, geo_cand, &feat) != 0) {
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
 
     int L = K + 1; /* label 0 = bg/gutter; labels 1..K = panels 0..K-1 */
@@ -2748,32 +3100,21 @@ KP_API int kp_segment_ml_masks_u8(
     }
 
     /* Run Exact-D1 Global Top-2 Anisotropic Geodesic Transform across the full W x H grid */
-    kp_geo_px_t *geo = NULL;
     if (kp_seg_global_geodesic_top2(g_eff, is_dark, feat, p_arr, K, geo_seed, dirichlet, aid_r,
                                     &wall_pos[0][0], &wall_lo[0][0], &wall_hi[0][0], &wall_thick[0][0],
                                     inset_act, w, h, &geo) != 0) {
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind); free(feat);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
 
     /* Allocate `node_of_px` AFTER geodesic frees `q.pool` (reuses freed heap & cuts peak RSS!) */
-    int32_t *node_of_px = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
+    node_of_px = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
     /* Compact active atom IDs [0 .. n_act_atoms - 1], then active band pixels [n_act_atoms .. n_act - 1]
      * (single pass when n_atoms == 0 using exact `max_px_act` upper bound!). */
-    int32_t *atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
-    uint8_t *act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
-    int32_t *act_px_idx = (int32_t *)kp_malloc_n((size_t)kp_max_i(1, max_px_act), sizeof(int32_t));
+    atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
+    act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
+    act_px_idx = (int32_t *)kp_malloc_n((size_t)kp_max_i(1, max_px_act), sizeof(int32_t));
     if (!node_of_px || (aid_r && (!atom_remap || !act_atom_kind)) || !act_px_idx) {
-        free(atom_remap); free(act_atom_kind); free(act_px_idx);
-        free(geo); free(feat);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(node_of_px); free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
     int32_t n_act = 0;
     int32_t n_act_atoms = 0;
@@ -2814,22 +3155,14 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    free(atom_remap);
+    free(atom_remap); atom_remap = NULL;
     /* Both `dirichlet` and `geo_seed` inside `scratch_i32` are now dead -> reuse `scratch_i32` for `ilbl`! */
 
     /* Build compact edge list touching >= 1 active node + accumulate exact-D1 Q20 node degree */
     size_t n_edges = 0, edge_cap = (size_t)kp_max_i(64, n_act) * 2u + 256u;
-    kp_seg_edge_t *edges = (kp_seg_edge_t *)kp_malloc_n(edge_cap, sizeof(kp_seg_edge_t));
-    int64_t *deg_q20 = (int64_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), sizeof(int64_t));
-    if (!edges || !deg_q20) {
-        free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(geo); free(feat);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(act_atom_kind); free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
-    }
+    edges = (kp_seg_edge_t *)kp_malloc_n(edge_cap, sizeof(kp_seg_edge_t));
+    deg_q20 = (int64_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), sizeof(int64_t));
+    if (!edges || !deg_q20) goto cleanup;
 
     int edge_oom = 0;
     for (int y = 0; y < h && !edge_oom; y++) {
@@ -2900,15 +3233,7 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    if (edge_oom) {
-        free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(geo); free(feat);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(act_atom_kind); free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
-    }
+    if (edge_oom) goto cleanup;
 
     /* Single CC pass over `ink` reusing `scratch_i32` before freeing `feat` (cuts peak RSS by 22 MB!):
      * (1) bit 0 = tiny isolated outer gutter dust (< 8px and <= 4px extent strictly outside all panel boxes & masks);
@@ -2916,7 +3241,6 @@ KP_API int kp_segment_ml_masks_u8(
      * (3) bit 2 = local detached stroke CC straddling `max_gap` (atomic non-shearing non-erasure!). */
     int max_gap = kp_max_i(32, kp_round_half_even_d(0.06 * (double)kp_min_i(w, h)));
     int32_t *ilbl = scratch_i32;
-    uint8_t *cc_flags = NULL;
     int n_ic = 0;
     {
         int *ibox = kp_seg_cc_label_dyn(ink, w, h, ilbl, 8192, 131072, &n_ic);
@@ -2972,41 +3296,24 @@ KP_API int kp_segment_ml_masks_u8(
         }
         free(ibox);
     }
-    free(feat);
+    free(feat); feat = NULL;
 
     /* Allocate primal u, u_bar, unary d, forbid_bg, dual q, and Q20 divergence accumulator */
     size_t nl = 0, eq_sz = 0;
     if (!kp_mul_size((size_t)kp_max_i(1, n_act), (size_t)L, &nl)
         || !kp_mul_size(kp_max_i64(1, (int64_t)n_edges) > 0 ? (size_t)(n_edges > 0 ? n_edges : 1u) : 1u, (size_t)L, &eq_sz)) {
-        free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(geo);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(act_atom_kind); free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
-    typedef struct {
-        float q;
-        int32_t fq;
-    } kp_pdhg_qf_t;
-    float *u_cur = (float *)kp_calloc_n(nl, sizeof(float));
-    float *u_bar = (float *)kp_calloc_n(nl, sizeof(float));
-    float *unary = (float *)kp_calloc_n(nl, sizeof(float));
-    float *tau = (float *)kp_malloc_n((size_t)kp_max_i(1, n_act), sizeof(float));
-    uint8_t *forbid_bg = (uint8_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), 1u);
-    kp_pdhg_qf_t *dual_qf = (kp_pdhg_qf_t *)kp_calloc_n(eq_sz, sizeof(kp_pdhg_qf_t));
-    int64_t *div_q20 = (int64_t *)kp_malloc_n(nl, sizeof(int64_t));
+    u_cur = (float *)kp_calloc_n(nl, sizeof(float));
+    u_bar = (float *)kp_calloc_n(nl, sizeof(float));
+    unary = (float *)kp_calloc_n(nl, sizeof(float));
+    tau = (float *)kp_malloc_n((size_t)kp_max_i(1, n_act), sizeof(float));
+    forbid_bg = (uint8_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), 1u);
+    dual_qf = (kp_pdhg_qf_t *)kp_calloc_n(eq_sz, sizeof(kp_pdhg_qf_t));
+    div_q20 = (int64_t *)kp_malloc_n(nl, sizeof(int64_t));
 
     if (!u_cur || !u_bar || !unary || !tau || !forbid_bg || !dual_qf || !div_q20) {
-        free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-        free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(geo);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(act_atom_kind); free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
 
     /* Populate atomic supernode unary potentials in exact int64_t (0-ULP D1!).
@@ -3023,14 +3330,7 @@ KP_API int kp_segment_ml_masks_u8(
         kp_sbox_t *a_box = (kp_sbox_t *)kp_malloc_n((size_t)n_act_atoms, sizeof(kp_sbox_t));
         if (!a_sum || !a_geo || !a_cnt || !a_box) {
             free(a_sum); free(a_geo); free(a_cnt); free(a_box);
-            free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-            free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-            free(geo);
-            free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-            free(act_atom_kind); free(atom_id); free(atom_kind);
-            for (int k = 0; k < K; k++) free(p_arr[k].pm);
-            free(ink); free(canon_owned);
-            return -1;
+            goto cleanup;
         }
         {
             for (int a = 0; a < n_act_atoms; a++) a_box[a] = kp_sbox_mk(w, h, -1, -1);
@@ -3052,9 +3352,10 @@ KP_API int kp_segment_ml_masks_u8(
                     int use_geo = (act_atom_kind[nid] != 1u && (int32_t)gp_at.d1 < KP_GEO_MAX_DIST);
                     for (int k = 0; k < K; k++) {
                         if (use_geo) {
-                            float g = kp_geo_gate_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, gp_at.k2, k);
-                            sr[k] += kp_seg_llround_d((double)p_arr[k].pm[p] * (double)g * 16.0);
-                            gr[k] += kp_seg_llround_d((double)g * 1024.0);
+                            float g_ml = kp_geo_gate_ml_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, k);
+                            float g_rc = kp_geo_gate_reach_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, gp_at.k2, k);
+                            sr[k] += kp_seg_llround_d((double)p_arr[k].pm[p] * (double)g_ml * 16.0);
+                            gr[k] += kp_seg_llround_d((double)g_rc * 1024.0);
                         } else {
                             sr[k] += (int64_t)p_arr[k].pm[p] * 16LL;
                         }
@@ -3109,6 +3410,7 @@ KP_API int kp_segment_ml_masks_u8(
         int32_t d1p = (int32_t)gp_at.d1;
         int32_t d2p = (int32_t)gp_at.d2;
         int8_t k1p = gp_at.k1;
+        int8_t k2p = gp_at.k2;
         uint8_t cf_p = 0u;
         if (cc_flags && ilbl) {
             int32_t c = ilbl[p];
@@ -3116,18 +3418,16 @@ KP_API int kp_segment_ml_masks_u8(
         }
         int is_real_ink = (ink[p] && !(cf_p & 1u)) ? 1 : 0;
 
-        float g_other = (d1p >= KP_GEO_MAX_DIST)
-            ? 1.0f
-            : ((d2p < KP_GEO_MAX_DIST) ? kp_seg_exp_neg_f((float)(d2p - d1p) * (1.0f / 320.0f)) : 0.0f);
         float p_max = 0.0f, p_eff_max = 0.0f;
         for (int k = 0; k < K; k++) {
             float pv = (float)p_arr[k].pm[p] * (1.0f / 255.0f);
             if (pv > p_max) p_max = pv;
-            float gate = (d1p >= KP_GEO_MAX_DIST || k == (int)k1p) ? 1.0f : g_other;
-            float p_eff = pv * gate;
+            float gate_ml = kp_geo_gate_ml_at(d1p, k1p, d2p, k);
+            float p_eff = pv * gate_ml;
             if (p_eff > p_eff_max) p_eff_max = p_eff;
-            /* Pure scale-invariant relative geodesic affinity on ink + geodesic-gated neural fidelity */
-            float geo_term = (is_real_ink && d1p < KP_GEO_MAX_DIST) ? (0.32f * gate) : 0.0f;
+            /* Pure scale-invariant Top-2 geodesic affinity strictly for verified (k1, k2) panels */
+            float gate_reach = kp_geo_gate_reach_at(d1p, k1p, d2p, k2p, k);
+            float geo_term = (is_real_ink && d1p < KP_GEO_MAX_DIST) ? (0.32f * gate_reach) : 0.0f;
             dr[k + 1] = -0.55f * p_eff - geo_term;
         }
         if (is_real_ink) {
@@ -3162,9 +3462,9 @@ KP_API int kp_segment_ml_masks_u8(
             dr[0] = -0.35f * (1.0f - p_eff_max);
         }
     }
-    free(act_atom_kind);
-    free(geo);
-    free(cc_flags);
+    free(act_atom_kind); act_atom_kind = NULL;
+    free(geo); geo = NULL;
+    free(cc_flags); cc_flags = NULL;
 
     /* Precompute Pock-Chambolle diagonal primal step sizes tau_i = 0.98 / deg_w[i] */
     for (int32_t i = 0; i < n_act; i++) {
@@ -3196,13 +3496,6 @@ KP_API int kp_segment_ml_masks_u8(
     const float eps_convex = 1e-3f;
     float tmp_in[KP_SEG_MAX_PANELS + 1];
     float tmp_out[KP_SEG_MAX_PANELS + 1];
-    typedef struct {
-        int32_t u;
-        int32_t v;
-        float hw;
-        float sw;
-        uint64_t qmask;
-    } kp_pdhg_fast_edge_t;
     const uint64_t KP_STEADY_BIT = (1ULL << 63);
     const uint64_t KP_LABEL_MASK = ~KP_STEADY_BIT;
     size_t n_edges_alloc = (n_edges > 0u) ? n_edges : 1u;
@@ -3213,26 +3506,18 @@ KP_API int kp_segment_ml_masks_u8(
     size_t e_words = (n_edges > 0u) ? ((n_edges + 63u) >> 6) : 1u;
     size_t n_words = (n_act > 0) ? (((size_t)n_act + 63u) >> 6) : 1u;
 
-    kp_pdhg_fast_edge_t *fe = (kp_pdhg_fast_edge_t *)kp_malloc_n(n_edges_alloc, sizeof(kp_pdhg_fast_edge_t));
-    uint64_t *act_mask = (uint64_t *)kp_calloc_n(n_act_alloc, sizeof(uint64_t));
-    int32_t *adj_off = (int32_t *)kp_calloc_n((size_t)n_act + 1u, sizeof(int32_t));
-    int32_t *adj_edge = (int32_t *)kp_malloc_n(adj_alloc, sizeof(int32_t));
-    int32_t *adj_cur = (int32_t *)kp_malloc_n(n_act_alloc, sizeof(int32_t));
-    uint64_t *edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
-    uint64_t *nxt_edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
-    uint64_t *node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
-    uint64_t *nxt_node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
+    fe = (kp_pdhg_fast_edge_t *)kp_malloc_n(n_edges_alloc, sizeof(kp_pdhg_fast_edge_t));
+    act_mask = (uint64_t *)kp_calloc_n(n_act_alloc, sizeof(uint64_t));
+    adj_off = (int32_t *)kp_calloc_n((size_t)n_act + 1u, sizeof(int32_t));
+    adj_edge = (int32_t *)kp_malloc_n(adj_alloc, sizeof(int32_t));
+    adj_cur = (int32_t *)kp_malloc_n(n_act_alloc, sizeof(int32_t));
+    edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
+    nxt_edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
+    node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
+    nxt_node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
     if (!fe || !act_mask || !adj_off || !adj_edge || !adj_cur
         || !edge_bits || !nxt_edge_bits || !node_bits || !nxt_node_bits) {
-        free(fe); free(act_mask); free(adj_off); free(adj_edge); free(adj_cur);
-        free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
-        free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-        free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
+        goto cleanup;
     }
 
     /* Populate fast edges and CSR node->edge adjacency in O(n_edges) */
@@ -3257,7 +3542,7 @@ KP_API int kp_segment_ml_masks_u8(
         adj_edge[adj_cur[u]++] = (int32_t)ei;
         if (v >= 0) adj_edge[adj_cur[v]++] = (int32_t)ei;
     }
-    free(adj_cur);
+    free(adj_cur); adj_cur = NULL;
 
     for (int32_t i = 0; i < n_act; i++) {
         const float *ubr = u_bar + (size_t)i * (size_t)L;
@@ -3293,13 +3578,13 @@ KP_API int kp_segment_ml_masks_u8(
                     while (m) {
                         int k = kp_seg_ctz64(m);
                         m &= m - 1ULL;
-                        float qn = kp_clamp_f(sw * (ubu[k] - ubv[k]), -hw, hw);
+                        float qn = 0.0f;
+                        int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(0.0f, ubu[k], ubv[k], hw, sw, &qn);
                         if (qn != 0.0f) {
                             nqm |= (1ULL << (unsigned)k);
                             any_dual_chg = 1;
                             e_chg = 1;
                             qfr[k].q = qn;
-                            int64_t fq_n = kp_seg_llround_d((double)qn * 1048576.0);
                             qfr[k].fq = (int32_t)fq_n;
                             if (fq_n != 0) { du_acc[k] += fq_n; dv_acc[k] -= fq_n; }
                         }
@@ -3321,13 +3606,13 @@ KP_API int kp_segment_ml_masks_u8(
                         int k = kp_seg_ctz64(m);
                         m &= m - 1ULL;
                         float ubv_k = (k == sl) ? 1.0f : 0.0f;
-                        float qn = kp_clamp_f(sw * (ubu[k] - ubv_k), -hw, hw);
+                        float qn = 0.0f;
+                        int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(0.0f, ubu[k], ubv_k, hw, sw, &qn);
                         if (qn != 0.0f) {
                             nqm |= (1ULL << (unsigned)k);
                             any_dual_chg = 1;
                             e_chg = 1;
                             qfr[k].q = qn;
-                            int64_t fq_n = kp_seg_llround_d((double)qn * 1048576.0);
                             qfr[k].fq = (int32_t)fq_n;
                             if (fq_n != 0) du_acc[k] += fq_n;
                         }
@@ -3367,14 +3652,14 @@ KP_API int kp_segment_ml_masks_u8(
                             int k = kp_seg_ctz64(m);
                             m &= m - 1ULL;
                             float qo = qfr[k].q;
-                            float qn = kp_clamp_f(qo + sw * (ubu[k] - ubv[k]), -hw, hw);
+                            float qn = 0.0f;
+                            int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(qo, ubu[k], ubv[k], hw, sw, &qn);
                             if (qn != 0.0f) nqm |= (1ULL << (unsigned)k);
                             if (qn != qo) {
                                 any_dual_chg = 1;
                                 e_chg = 1;
                                 qfr[k].q = qn;
                                 int64_t fq_o = (int64_t)qfr[k].fq;
-                                int64_t fq_n = (qn != 0.0f) ? kp_seg_llround_d((double)qn * 1048576.0) : 0;
                                 qfr[k].fq = (int32_t)fq_n;
                                 int64_t dfq = fq_n - fq_o;
                                 if (dfq != 0) {
@@ -3406,14 +3691,14 @@ KP_API int kp_segment_ml_masks_u8(
                             m &= m - 1ULL;
                             float ubv_k = (k == sl) ? 1.0f : 0.0f;
                             float qo = qfr[k].q;
-                            float qn = kp_clamp_f(qo + sw * (ubu[k] - ubv_k), -hw, hw);
+                            float qn = 0.0f;
+                            int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(qo, ubu[k], ubv_k, hw, sw, &qn);
                             if (qn != 0.0f) nqm |= (1ULL << (unsigned)k);
                             if (qn != qo) {
                                 any_dual_chg = 1;
                                 e_chg = 1;
                                 qfr[k].q = qn;
                                 int64_t fq_o = (int64_t)qfr[k].fq;
-                                int64_t fq_n = (qn != 0.0f) ? kp_seg_llround_d((double)qn * 1048576.0) : 0;
                                 qfr[k].fq = (int32_t)fq_n;
                                 int64_t dfq = fq_n - fq_o;
                                 if (dfq != 0) {
@@ -3565,21 +3850,19 @@ KP_API int kp_segment_ml_masks_u8(
         uint64_t *swp_eb = edge_bits; edge_bits = nxt_edge_bits; nxt_edge_bits = swp_eb;
         uint64_t *swp_nb = node_bits; node_bits = nxt_node_bits; nxt_node_bits = swp_nb;
     }
-    free(fe); free(act_mask); free(adj_off); free(adj_edge);
-    free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
+    free(fe); fe = NULL;
+    free(act_mask); act_mask = NULL;
+    free(adj_off); adj_off = NULL;
+    free(adj_edge); adj_edge = NULL;
+    free(edge_bits); edge_bits = NULL;
+    free(nxt_edge_bits); nxt_edge_bits = NULL;
+    free(node_bits); node_bits = NULL;
+    free(nxt_node_bits); nxt_node_bits = NULL;
 
     /* Decode unique argmax label per active node & materialize final owner map into `scratch_u8_b` */
-    int8_t *act_lbl = (int8_t *)malloc((size_t)kp_max_i(1, n_act));
+    act_lbl = (int8_t *)malloc((size_t)kp_max_i(1, n_act));
     int8_t *owner = (int8_t *)scratch_u8_b;
-    if (!act_lbl) {
-        free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-        free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-        free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
-        free(atom_id); free(atom_kind);
-        for (int k = 0; k < K; k++) free(p_arr[k].pm);
-        free(ink); free(canon_owned);
-        return -1;
-    }
+    if (!act_lbl) goto cleanup;
     for (int32_t i = 0; i < n_act; i++) {
         const float *ur = u_cur + (size_t)i * (size_t)L;
         int start_k = forbid_bg[i] ? 1 : 0;
@@ -3596,189 +3879,30 @@ KP_API int kp_segment_ml_masks_u8(
         else owner[i] = (int8_t)((-nid - 1) - 1); /* -1 = bg, 0..K-1 = panel */
     }
 
-    free(act_lbl);
-    free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-    free(edges); free(deg_q20); free(act_px_idx); free(node_of_px);
-    free(atom_kind);
-    for (int k = 0; k < K; k++) free(p_arr[k].pm);
-    free(canon_owned);
+    free(act_lbl); act_lbl = NULL;
+    free(u_cur); u_cur = NULL;
+    free(u_bar); u_bar = NULL;
+    free(unary); unary = NULL;
+    free(tau); tau = NULL;
+    free(forbid_bg); forbid_bg = NULL;
+    free(dual_qf); dual_qf = NULL;
+    free(div_q20); div_q20 = NULL;
+    free(edges); edges = NULL;
+    free(deg_q20); deg_q20 = NULL;
+    free(act_px_idx); act_px_idx = NULL;
+    free(node_of_px); node_of_px = NULL;
+    free(atom_kind); atom_kind = NULL;
+    for (int k = 0; k < K; k++) { free(p_arr[k].pm); p_arr[k].pm = NULL; }
+    free(canon_owned); canon_owned = NULL;
 
-    /* Exact-D1 Stage 5 Cleanup + tight ink-box extraction:
-     * (1) Prune disconnected zero-ink blank-paper mask islands per panel;
-     * (2) Reassign tiny (<256px, <2% area, non-atom) gutter-disconnected ink chips that physically
-     *     abut a unique sibling panel's ink (makes detached corner chips topologically impossible!);
-     * (3) Extract final tight ink boxes `boxes_k` & counts `ink_cnt_k` in exact D1 order! */
     kp_sbox_t boxes_k[KP_SEG_MAX_PANELS];
     int64_t ink_cnt_k[KP_SEG_MAX_PANELS];
-    {
-        kp_sbox_t obox[KP_SEG_MAX_PANELS];
-        int64_t ocnt[KP_SEG_MAX_PANELS];
-        for (int k = 0; k < K; k++) {
-            obox[k] = kp_sbox_mk(w, h, -1, -1);
-            boxes_k[k] = kp_sbox_mk(w, h, -1, -1);
-            ocnt[k] = 0;
-            ink_cnt_k[k] = 0;
-        }
-        for (int y = 0; y < h; y++) {
-            const int8_t *orow = owner + (size_t)y * (size_t)w;
-            const uint8_t *irow = ink + (size_t)y * (size_t)w;
-            for (int x = 0; x < w; x++) {
-                int o = (int)orow[x];
-                if (o >= 0 && o < K) {
-                    ocnt[o]++;
-                    if (x < obox[o].x0) obox[o].x0 = x;
-                    if (x + 1 > obox[o].x1) obox[o].x1 = x + 1;
-                    if (y < obox[o].y0) obox[o].y0 = y;
-                    if (y + 1 > obox[o].y1) obox[o].y1 = y + 1;
-                    if (irow[x]) {
-                        ink_cnt_k[o]++;
-                        if (x < boxes_k[o].x0) boxes_k[o].x0 = x;
-                        if (x + 1 > boxes_k[o].x1) boxes_k[o].x1 = x + 1;
-                        if (y < boxes_k[o].y0) boxes_k[o].y0 = y;
-                        if (y + 1 > boxes_k[o].y1) boxes_k[o].y1 = y + 1;
-                    }
-                }
-            }
-        }
-        uint8_t *kmask = scratch_u8_a;
-        int32_t *klbl = scratch_i32;
-        int any_reassigned = 0;
-        int8_t *owner_snap = NULL;
-        for (int k = 0; k < K; k++) {
-            if (ocnt[k] <= 0) continue;
-            int ox0 = obox[k].x0, oy0 = obox[k].y0;
-            int bw = obox[k].x1 - ox0, bh = obox[k].y1 - oy0;
-            if (ocnt[k] == (int64_t)bw * (int64_t)bh) continue; /* solid rectangle -> 1 CC! */
-            for (int y = 0; y < bh; y++) {
-                const int8_t *orow = (owner_snap ? owner_snap : owner) + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
-                uint8_t *mr = kmask + (size_t)y * (size_t)bw;
-                for (int x = 0; x < bw; x++) mr[x] = (orow[x] == (int8_t)k) ? 1u : 0u;
-            }
-            int ncc = 0;
-            int *cbox = kp_seg_cc_label_dyn(kmask, bw, bh, klbl, 256, 16384, &ncc);
-            if (cbox && ncc > 1) {
-                uint8_t *has_ink_cc = (uint8_t *)calloc((size_t)ncc, 1u);
-                uint8_t *has_atom_cc = (uint8_t *)calloc((size_t)ncc, 1u);
-                int8_t *chip_dst = (int8_t *)malloc((size_t)ncc);
-                if (has_ink_cc && has_atom_cc && chip_dst) {
-                    memset(chip_dst, -2, (size_t)ncc);
-                    int main_ci = 0;
-                    for (int ci = 1; ci < ncc; ci++) {
-                        if (cbox[ci * 5 + 4] > cbox[main_ci * 5 + 4]) main_ci = ci;
-                    }
-                    for (int y = 0; y < bh; y++) {
-                        const int32_t *lr = klbl + (size_t)y * (size_t)bw;
-                        const uint8_t *ir = ink + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
-                        const int32_t *ar = atom_id ? (atom_id + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0) : NULL;
-                        for (int x = 0; x < bw; x++) {
-                            int32_t c = lr[x];
-                            if (c > 0 && c <= ncc) {
-                                if (ir[x]) has_ink_cc[c - 1] = 1u;
-                                if (ar && ar[x] != 0) has_atom_cc[c - 1] = 1u;
-                            }
-                        }
-                    }
-                    int any_chip_cand = 0;
-                    for (int ci = 0; ci < ncc; ci++) {
-                        if (!has_ink_cc[ci]) {
-                            chip_dst[ci] = -1;
-                        } else if (ci != main_ci && !has_atom_cc[ci]) {
-                            int ca = cbox[ci * 5 + 4];
-                            if (ca < 256 && (int64_t)ca * 100LL < 2LL * ocnt[k]) {
-                                any_chip_cand = 1;
-                            }
-                        }
-                    }
-                    if (any_chip_cand) {
-                        if (!owner_snap) {
-                            owner_snap = (int8_t *)malloc(np);
-                            if (owner_snap) memcpy(owner_snap, owner, np);
-                        }
-                        const int8_t *oref = owner_snap ? owner_snap : owner;
-                        for (int ci = 0; ci < ncc; ci++) {
-                            if (chip_dst[ci] != -2 || ci == main_ci || has_atom_cc[ci]) continue;
-                            int ca = cbox[ci * 5 + 4];
-                            if (ca >= 256 || (int64_t)ca * 100LL >= 2LL * ocnt[k]) continue;
-                            int32_t cid = (int32_t)(ci + 1);
-                            int cx0 = cbox[ci * 5 + 0], cy0 = cbox[ci * 5 + 1];
-                            int cx1 = cbox[ci * 5 + 2], cy1 = cbox[ci * 5 + 3];
-                            int nbr_ink[KP_SEG_MAX_PANELS];
-                            memset(nbr_ink, 0, (size_t)K * sizeof(int));
-                            for (int y = cy0; y < cy1; y++) {
-                                const int32_t *lr = klbl + (size_t)y * (size_t)bw;
-                                int gy = oy0 + y;
-                                for (int x = cx0; x < cx1; x++) {
-                                    if (lr[x] != cid) continue;
-                                    int gx = ox0 + x;
-                                    if (!ink[(size_t)gy * (size_t)w + (size_t)gx]) continue;
-                                    for (int dy = -1; dy <= 1; dy++) {
-                                        int ny = gy + dy;
-                                        if (ny < 0 || ny >= h) continue;
-                                        for (int dx = -1; dx <= 1; dx++) {
-                                            if (dx == 0 && dy == 0) continue;
-                                            int nx = gx + dx;
-                                            if (nx < 0 || nx >= w) continue;
-                                            size_t ni = (size_t)ny * (size_t)w + (size_t)nx;
-                                            int nm = (int)oref[ni];
-                                            if (nm >= 0 && nm < K && nm != k && ink[ni]) {
-                                                nbr_ink[nm]++;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            int best_m = -1, best_c = 0, sec_c = 0;
-                            for (int m = 0; m < K; m++) {
-                                if (nbr_ink[m] > best_c) { sec_c = best_c; best_c = nbr_ink[m]; best_m = m; }
-                                else if (nbr_ink[m] > sec_c) { sec_c = nbr_ink[m]; }
-                            }
-                            if (best_m >= 0 && best_c >= 2 && best_c > sec_c) {
-                                chip_dst[ci] = (int8_t)best_m;
-                                any_reassigned = 1;
-                            }
-                        }
-                    }
-                    for (int y = 0; y < bh; y++) {
-                        const int32_t *lr = klbl + (size_t)y * (size_t)bw;
-                        int8_t *orow = owner + (size_t)(oy0 + y) * (size_t)w + (size_t)ox0;
-                        for (int x = 0; x < bw; x++) {
-                            int32_t c = lr[x];
-                            if (c > 0 && c <= ncc && chip_dst[c - 1] != -2) {
-                                orow[x] = chip_dst[c - 1];
-                            }
-                        }
-                    }
-                }
-                free(has_ink_cc); free(has_atom_cc); free(chip_dst);
-            }
-            free(cbox);
-        }
-        free(owner_snap);
-        if (any_reassigned) {
-            for (int k = 0; k < K; k++) {
-                boxes_k[k] = kp_sbox_mk(w, h, -1, -1);
-                ink_cnt_k[k] = 0;
-            }
-            for (int y = 0; y < h; y++) {
-                const int8_t *orow = owner + (size_t)y * (size_t)w;
-                const uint8_t *irow = ink + (size_t)y * (size_t)w;
-                for (int x = 0; x < w; x++) {
-                    int o = (int)orow[x];
-                    if (o >= 0 && o < K && irow[x]) {
-                        ink_cnt_k[o]++;
-                        if (x < boxes_k[o].x0) boxes_k[o].x0 = x;
-                        if (x + 1 > boxes_k[o].x1) boxes_k[o].x1 = x + 1;
-                        if (y < boxes_k[o].y0) boxes_k[o].y0 = y;
-                        if (y + 1 > boxes_k[o].y1) boxes_k[o].y1 = y + 1;
-                    }
-                }
-            }
-        }
-    }
-    free(atom_id);
-    free(scratch_i32);
-    free(scratch_u8_a);
-    free(ink);
+    kp_seg_stage5_cleanup_and_boxes(owner, ink, atom_id, K, w, h,
+                                    scratch_u8_a, scratch_i32, boxes_k, ink_cnt_k);
+    free(atom_id); atom_id = NULL;
+    free(scratch_i32); scratch_i32 = NULL;
+    free(scratch_u8_a); scratch_u8_a = NULL;
+    free(ink); ink = NULL;
 
     int active_ids[KP_SEG_MAX_PANELS];
     int flat_b[KP_SEG_MAX_PANELS * 4];
@@ -3797,8 +3921,8 @@ KP_API int kp_segment_ml_masks_u8(
         n_out++;
     }
     if (n_out <= 1) {
-        free(owner);
-        return 0;
+        ret = 0;
+        goto cleanup;
     }
 
     int tol = kp_max_i(6, kp_round_half_even_d(0.012 * (double)kp_max_i(w, h)));
@@ -3806,21 +3930,16 @@ KP_API int kp_segment_ml_masks_u8(
         for (int i = 0; i < n_out; i++) ord_idx[i] = i;
     }
 
-    kp_seg_builder_t hb;
-    memset(&hb, 0, sizeof(hb));
-    uint8_t *m_scratch = NULL;
     size_t m_scratch_cap = 0u;
     for (int oi = 0; oi < n_out; oi++) {
         int k = active_ids[ord_idx[oi]];
         kp_sbox_t tb = boxes_k[k];
         int tw = tb.x1 - tb.x0, th = tb.y1 - tb.y0;
         size_t msz = 0;
-        if (!kp_mul_size((size_t)tw, (size_t)th, &msz) || msz > (64u * 1024u * 1024u)) {
-            free(m_scratch); kp_seg_builder_free(&hb); free(owner); return -1;
-        }
+        if (!kp_mul_size((size_t)tw, (size_t)th, &msz) || msz > (64u * 1024u * 1024u)) goto cleanup;
         if (msz > m_scratch_cap) {
             uint8_t *nm = (uint8_t *)realloc(m_scratch, msz);
-            if (!nm) { free(m_scratch); kp_seg_builder_free(&hb); free(owner); return -1; }
+            if (!nm) goto cleanup;
             m_scratch = nm;
             m_scratch_cap = msz;
         }
@@ -3838,11 +3957,25 @@ KP_API int kp_segment_ml_masks_u8(
         int ok = (own_cnt == (int64_t)tw * (int64_t)th)
             ? kp_seg_builder_push(&hb, tb, NULL, 0, 0)
             : kp_seg_builder_push(&hb, tb, m_scratch, tw, th);
-        if (!ok) { free(m_scratch); kp_seg_builder_free(&hb); free(owner); return -1; }
+        if (!ok) goto cleanup;
     }
-    free(m_scratch);
-
-    free(owner);
     kp_seg_builder_move(&hb, out_list);
-    return 0;
+    ret = 0;
+
+cleanup:
+    if (rplan_init) kp_resample_plan_free(&rplan);
+    free(m_scratch);
+    kp_seg_builder_free(&hb);
+    free(act_lbl);
+    free(fe); free(act_mask); free(adj_off); free(adj_edge); free(adj_cur);
+    free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
+    free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
+    free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(act_atom_kind);
+    free(atom_remap); free(node_of_px); free(geo); free(feat);
+    free(atom_id); free(atom_kind);
+    free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
+    for (int k = 0; k < K; k++) free(p_arr[k].pm);
+    free(ink);
+    free(canon_owned);
+    return ret;
 }

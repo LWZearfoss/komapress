@@ -3,7 +3,8 @@ CXX ?= g++
 PREFIX ?= /usr/local
 
 STRICT_CFLAGS := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -fPIC
-HOST_CFLAGS   := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fPIC
+HOST_CFLAGS   := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wvla -fPIC
+TEST_CFLAGS   := -O3 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fPIC
 SAN_FLAGS     := -O1 -g -std=c11 -ffp-contract=off -Wall -Wextra -Werror -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all -fno-omit-frame-pointer
 
 BUILD_DIR := build
@@ -53,6 +54,7 @@ CORE_TEST_SRCS := \
 HOST_TEST_SRCS := tests/test_hybrid_runtime.c
 
 OV_ROOT ?= /opt/intel/openvino/runtime
+OV_LIB_DIR ?= $(firstword $(wildcard $(OV_ROOT)/lib/intel64 $(OV_ROOT)/lib/aarch64 $(OV_ROOT)/lib/arm64 $(OV_ROOT)/lib))
 
 .PHONY: all build openvino wasm test test-san test-neon arch analyze formal formal-lean formal-smt formal-cbmc formal-diff formal-mutate bench install clean
 
@@ -86,7 +88,7 @@ $(OV_SO): src/host/kp_ov_backend.cpp include/komapress.h | $(BUILD_DIR)/host_obj
 	$(CXX) -O3 -std=c++17 -Wall -Wextra -Werror -fPIC $(OV_LDFLAGS) \
 		-Iinclude -isystem $(OV_ROOT)/include \
 		src/host/kp_ov_backend.cpp \
-		-L$(OV_ROOT)/lib/intel64 -Wl,-rpath,$(OV_ROOT)/lib/intel64 -lopenvino \
+		-L$(OV_LIB_DIR) -Wl,-rpath,$(OV_LIB_DIR) -lopenvino \
 		-o $(OV_SO)
 
 install: build
@@ -196,9 +198,10 @@ WASM_EXPORTS := \
 wasm: $(CORE_SRCS) $(CORE_HDRS) src/wasm_runtime.c
 	clang --target=wasm32 -O3 -std=c11 -ffp-contract=off -ffreestanding -nostdlib \
 		-Wall -Wextra -Werror -msimd128 -mbulk-memory -Isrc -Iinclude -Isrc/wasm_shim \
-		-Wl,--no-entry -Wl,--initial-memory=2097152 -Wl,--max-memory=268435456 \
+		-Wl,--no-entry -Wl,-z,stack-size=1048576 -Wl,--initial-memory=2097152 -Wl,--max-memory=536870912 \
 		$(WASM_EXPORTS) \
 		$(CORE_SRCS) src/wasm_runtime.c -o web/wasm/komapress.wasm
+	chmod -x web/wasm/komapress.wasm
 	@ls -lh web/wasm/komapress.wasm
 
 test-neon: $(CORE_SRCS) $(CORE_HDRS)
@@ -212,18 +215,18 @@ test-neon: $(CORE_SRCS) $(CORE_HDRS)
 
 test: build
 	@for t in $(CORE_TEST_SRCS); do \
-		$(CC) $(HOST_CFLAGS) -Isrc -Iinclude -Itests "$$t" $(LIB_A) -lm -o /tmp/kp_test_bin || exit 1; \
+		$(CC) $(TEST_CFLAGS) -Isrc -Iinclude -Itests "$$t" $(LIB_A) -lm -o /tmp/kp_test_bin || exit 1; \
 		/tmp/kp_test_bin || exit 1; \
 	done
 	@for t in $(HOST_TEST_SRCS); do \
-		$(CC) $(HOST_CFLAGS) $(HOST_DEFS) -Isrc -Iinclude -Itests "$$t" -L$(BUILD_DIR) -Wl,-rpath,$(CURDIR)/$(BUILD_DIR) -lkomapress $(HOST_LIBS) -o /tmp/kp_test_bin || exit 1; \
+		$(CC) $(TEST_CFLAGS) $(HOST_DEFS) -Isrc -Iinclude -Itests "$$t" -L$(BUILD_DIR) -Wl,-rpath,$(CURDIR)/$(BUILD_DIR) -lkomapress $(HOST_LIBS) -o /tmp/kp_test_bin || exit 1; \
 		/tmp/kp_test_bin || exit 1; \
 	done
 	@rm -f /tmp/kp_test_bin
 	@$(CLI_BIN) version && $(CLI_BIN) devices >/dev/null
 	@echo "[PASS] All native C11 core, host runtime & CLI tests passed!"
 
-test-san: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) tests/fuzz_harness.c $(CORE_TEST_SRCS) $(HOST_TEST_SRCS)
+test-san: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) src/host/main.c tests/fuzz_harness.c $(CORE_TEST_SRCS) $(HOST_TEST_SRCS)
 	mkdir -p /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/kp_san_host
 	@for f in $(CORE_SRCS); do \
 		base=$$(basename "$$f" .c); \
@@ -244,33 +247,40 @@ test-san: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) tests/fuzz_harness.c $(CORE_TES
 		$(CC) $(SAN_FLAGS) $(HOST_DEFS) -Isrc -Iinclude -Itests /tmp/kp_san_avx2/*.o /tmp/kp_san_host/*.o "$$t" $(HOST_LIBS) -o /tmp/kp_unit_san || exit 1; \
 		/tmp/kp_unit_san || exit 1; \
 	done
+	$(CC) $(SAN_FLAGS) -Iinclude /tmp/kp_san_avx2/*.o /tmp/kp_san_host/*.o src/host/main.c $(HOST_LIBS) -o /tmp/kp_cli_san
+	/tmp/kp_cli_san --help >/dev/null && /tmp/kp_cli_san version >/dev/null && /tmp/kp_cli_san devices >/dev/null
 	$(CC) $(SAN_FLAGS) -DSTANDALONE_FUZZ_SMOKE -Isrc -Iinclude /tmp/kp_san_avx2/*.o tests/fuzz_harness.c -o /tmp/kp_fuzz_smoke
 	/tmp/kp_fuzz_smoke
-	rm -rf /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/kp_san_host /tmp/kp_unit_san /tmp/kp_fuzz_smoke
+	rm -rf /tmp/kp_san_avx2 /tmp/kp_san_scalar /tmp/kp_san_host /tmp/kp_unit_san /tmp/kp_cli_san /tmp/kp_fuzz_smoke
 
 arch: tools/check_architecture.c
-	$(CC) $(HOST_CFLAGS) tools/check_architecture.c -o /tmp/kp_arch_check
+	$(CC) $(TEST_CFLAGS) tools/check_architecture.c -o /tmp/kp_arch_check
 	/tmp/kp_arch_check
 	@rm -f /tmp/kp_arch_check
 
-analyze: $(CORE_SRCS) $(CORE_HDRS)
-	@echo "=== Layer 7 Static Analysis: GCC -fanalyzer ==="
+analyze: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) src/host/main.c
+	@echo "=== Layer 7 Static Analysis: GCC -fanalyzer (core + host) ==="
 	@for f in $(CORE_SRCS); do \
 		$(CC) -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror \
 			-Wno-analyzer-malloc-leak -Wno-analyzer-use-of-uninitialized-value \
 			-Isrc -Iinclude -c "$$f" -o /tmp/kp_ana.o || exit 1; \
 	done
+	@for f in $(HOST_SRCS) src/host/main.c; do \
+		$(CC) -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror \
+			-Wno-analyzer-malloc-leak -Wno-analyzer-use-of-uninitialized-value \
+			$(HOST_DEFS) -Isrc -Iinclude -c "$$f" -o /tmp/kp_ana.o || exit 1; \
+	done
 	@rm -f /tmp/kp_ana.o
 	@if command -v cppcheck >/dev/null 2>&1; then \
-		echo "=== Layer 7 Static Analysis: cppcheck ==="; \
+		echo "=== Layer 7 Static Analysis: cppcheck (core + host) ==="; \
 		cppcheck -j4 --enable=warning,performance,portability --error-exitcode=1 --quiet \
 			-U_MSC_VER -U_WIN32 -U__CYGWIN__ -U__wasm__ -U__wasm_simd128__ -U__aarch64__ -D__x86_64__ \
-			-Isrc -Iinclude $(CORE_SRCS) || exit 1; \
+			-Isrc -Iinclude $(CORE_SRCS) $(HOST_SRCS) src/host/main.c || exit 1; \
 	fi
 	@if command -v clang >/dev/null 2>&1; then \
-		echo "=== Layer 7 Static Analysis: clang --analyze ==="; \
-		for f in $(CORE_SRCS); do \
-			clang --analyze -Xanalyzer -analyzer-output=text -Xanalyzer -analyzer-werror -std=c11 -Isrc -Iinclude "$$f" -o /tmp/kp_ana.plist || exit 1; \
+		echo "=== Layer 7 Static Analysis: clang --analyze (core + host) ==="; \
+		for f in $(CORE_SRCS) $(HOST_SRCS) src/host/main.c; do \
+			clang --analyze -Xanalyzer -analyzer-output=text -Xanalyzer -analyzer-werror -std=c11 $(HOST_DEFS) -Isrc -Iinclude "$$f" -o /tmp/kp_ana.plist || exit 1; \
 		done; \
 		rm -f /tmp/kp_ana.plist; \
 	fi
@@ -281,12 +291,12 @@ formal-lean:
 	"$$LEAN_BIN" formal/KomapressModel.lean
 
 formal-smt: formal/smt_audit.c
-	$(CC) $(HOST_CFLAGS) formal/smt_audit.c -o /tmp/kp_smt_audit
+	$(CC) $(TEST_CFLAGS) formal/smt_audit.c -o /tmp/kp_smt_audit
 	/tmp/kp_smt_audit
 	@rm -f /tmp/kp_smt_audit
 
 formal-cbmc:
-	@for fn in harness_seg_min2_merge_exact harness_seg_geo_step_metric_exact harness_seg_project_simplex_exact harness_seg_pdhg_flux_and_tau_exact harness_photometry_affine_and_polarity_exact harness_sym_bin_and_overflow_exact harness_zip64_and_wasm_alloc_bounds_exact harness_otsu_threshold_exact; do \
+	@for fn in harness_seg_min2_merge_exact harness_seg_geo_step_metric_exact harness_seg_project_simplex_exact harness_seg_pdhg_flux_and_tau_exact harness_photometry_affine_and_polarity_exact harness_sym_bin_and_overflow_exact harness_zip64_and_wasm_alloc_bounds_exact harness_otsu_threshold_exact harness_region_list_build_bounds_exact; do \
 		unwind=8; \
 		unit="src/kp_photometry.c"; \
 		case "$$fn" in harness_seg_*) unit="src/kp_segment.c" ;; esac; \
@@ -301,19 +311,19 @@ formal-cbmc:
 	done
 
 formal-diff: $(LIB_A) formal/diff_lean_c11.c
-	$(CC) $(HOST_CFLAGS) -Isrc -Iinclude formal/diff_lean_c11.c $(LIB_A) -lm -o /tmp/kp_diff_lean
+	$(CC) $(TEST_CFLAGS) -Isrc -Iinclude formal/diff_lean_c11.c $(LIB_A) -lm -o /tmp/kp_diff_lean
 	/tmp/kp_diff_lean
 	@rm -f /tmp/kp_diff_lean
 
 formal-mutate: formal/mutation_audit.c
-	$(CC) $(HOST_CFLAGS) formal/mutation_audit.c -o /tmp/kp_mut_audit
+	$(CC) $(TEST_CFLAGS) formal/mutation_audit.c -o /tmp/kp_mut_audit
 	/tmp/kp_mut_audit
 	@rm -f /tmp/kp_mut_audit
 
 formal: formal-lean formal-smt formal-cbmc formal-diff formal-mutate
 
 bench: $(LIB_A) benchmarks/bench_ci.c
-	$(CC) $(HOST_CFLAGS) -Isrc -Iinclude benchmarks/bench_ci.c $(LIB_A) -lm -o /tmp/kp_bench_ci
+	$(CC) $(TEST_CFLAGS) -Isrc -Iinclude benchmarks/bench_ci.c $(LIB_A) -lm -o /tmp/kp_bench_ci
 	/tmp/kp_bench_ci --check
 	@rm -f /tmp/kp_bench_ci
 

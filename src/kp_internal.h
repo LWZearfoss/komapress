@@ -178,19 +178,30 @@ static inline int kp_clamp_i64_to_i(int64_t v, int lo, int hi) {
     if (v > (int64_t)hi) return hi;
     return (int)v;
 }
-static inline int kp_abs_i(int v) { return (v < 0) ? -v : v; }
+static inline int kp_abs_i(int v) {
+    if (v == INT_MIN) return INT_MAX;
+    return (v < 0) ? -v : v;
+}
 
 static inline double kp_min_d(double a, double b) { return (a < b) ? a : b; }
 static inline double kp_max_d(double a, double b) { return (a > b) ? a : b; }
-static inline double kp_clamp_d(double v, double lo, double hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+static inline double kp_clamp_d(double v, double lo, double hi) {
+    if (!(v >= lo)) return lo;
+    if (!(v <= hi)) return hi;
+    return v;
+}
 static inline double kp_abs_d(double v) { return (v < 0.0) ? -v : v; }
 
 static inline int kp_is_finite_f(float x) {
-    return (x == x) && (x >= -1e30f) && (x <= 1e30f);
+    uint32_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return ((u >> 23) & 0xFFu) != 0xFFu;
 }
 
 static inline int kp_is_finite_d(double x) {
-    return (x == x) && (x >= -1e300) && (x <= 1e300);
+    uint64_t u = 0u;
+    memcpy(&u, &x, sizeof(u));
+    return ((u >> 52) & 0x7FFu) != 0x7FFu;
 }
 
 static inline int kp_valid_dither_params(float strength, float thr) {
@@ -230,24 +241,27 @@ static inline double kp_ceil_d(double x) {
  * ========================================================================= */
 
 static inline double kp_sqrt_d(double x) {
-    if (x <= 0.0 || x != x) return 0.0;
+    if (!(x > 0.0)) return 0.0;
     uint64_t u = 0;
     memcpy(&u, &x, sizeof(u));
-    /* Fast IEEE-754 initial guess via halved exponent + 6 Newton iterations -> full 53-bit precision */
     uint64_t exp_bits = (u >> 52) & 0x7FFu;
-    double g;
+    if (exp_bits == 0x7FFu) {
+        /* +Inf -> +Inf; NaN already filtered by !(x > 0.0) */
+        return x;
+    }
+    double scale_out = 1.0;
     if (exp_bits == 0u) {
-        g = x;
-        for (int i = 0; i < 32; i++) {
-            double ng = 0.5 * (g + x / g);
-            if (ng == g) break;
-            g = ng;
-        }
-        return g;
+        /* Exact subnormal normalization: sqrt(x) = sqrt(x * 2^54) * 2^-27 */
+        x *= 18014398509481984.0; /* 2^54 */
+        scale_out = 7.450580596923828125e-9; /* 2^-27 */
+        memcpy(&u, &x, sizeof(u));
+        exp_bits = (u >> 52) & 0x7FFu;
     }
     int64_t e = (int64_t)exp_bits - 1023;
-    uint64_t ge = (uint64_t)((e >> 1) + 1023);
+    int64_t half_e = (e >= 0) ? (e / 2) : ((e - 1) / 2);
+    uint64_t ge = (uint64_t)(half_e + 1023);
     uint64_t gu = (ge << 52) | ((u & 0x000FFFFFFFFFFFFFULL) >> 1);
+    double g = 1.0;
     memcpy(&g, &gu, sizeof(g));
     if (e & 1) g *= 1.4142135623730950488;
     for (int i = 0; i < 7; i++) {
@@ -255,7 +269,7 @@ static inline double kp_sqrt_d(double x) {
         if (ng == g) break;
         g = ng;
     }
-    return g;
+    return g * scale_out;
 }
 
 static inline double kp_hypot_d(double x, double y) {
@@ -507,6 +521,7 @@ static inline int kp_ivec_reserve(kp_ivec_t *v, int32_t need) {
 }
 
 static inline int kp_ivec_push(kp_ivec_t *v, int32_t val) {
+    if (v->len >= INT_MAX) return 0;
     if (v->len >= v->cap && !kp_ivec_reserve(v, v->len + 1)) return 0;
     v->data[v->len++] = val;
     return 1;
@@ -545,6 +560,7 @@ static inline int kp_dvec_reserve(kp_dvec_t *v, int32_t need) {
 }
 
 static inline int kp_dvec_push(kp_dvec_t *v, double val) {
+    if (v->len >= INT_MAX) return 0;
     if (v->len >= v->cap && !kp_dvec_reserve(v, v->len + 1)) return 0;
     v->data[v->len++] = val;
     return 1;
@@ -798,6 +814,59 @@ int kp_resample_mask_roi_u8(
     uint8_t **io_roi_buf, size_t *io_roi_cap,
     uint8_t *dst_full
 );
+
+/* Exact O(k^2) coordinate-compression union & overlap area across k in [1..6] boxes
+ * (shared by L4 kp_pack.c and L5 kp_audit.c; UB-free across full [INT_MIN, INT_MAX]). */
+static inline void kp_boxes_union_area_d(
+    const int *boxes4, int k, double *out_union_area, double *out_overlap_area
+) {
+    double uni_a = 0.0, ov_a = 0.0;
+    if (boxes4 && k >= 1 && k <= 6) {
+        int xs[12], ys[12];
+        int nx = 0, ny = 0;
+        for (int m = 0; m < k; m++) {
+            const int *b = boxes4 + (size_t)m * 4u;
+            if (b[2] <= b[0] || b[3] <= b[1]) continue;
+            xs[nx++] = b[0]; xs[nx++] = b[2];
+            ys[ny++] = b[1]; ys[ny++] = b[3];
+        }
+        for (int i = 1; i < nx; i++) {
+            int v = xs[i], j = i - 1;
+            while (j >= 0 && xs[j] > v) { xs[j + 1] = xs[j]; j--; }
+            xs[j + 1] = v;
+        }
+        for (int i = 1; i < ny; i++) {
+            int v = ys[i], j = i - 1;
+            while (j >= 0 && ys[j] > v) { ys[j + 1] = ys[j]; j--; }
+            ys[j + 1] = v;
+        }
+        int ux_n = (nx > 0) ? 1 : 0, uy_n = (ny > 0) ? 1 : 0;
+        for (int i = 1; i < nx; i++) if (xs[i] != xs[ux_n - 1]) xs[ux_n++] = xs[i];
+        for (int i = 1; i < ny; i++) if (ys[i] != ys[uy_n - 1]) ys[uy_n++] = ys[i];
+        for (int iy = 0; iy + 1 < uy_n; iy++) {
+            int cy0 = ys[iy], cy1 = ys[iy + 1];
+            double ch = (double)((int64_t)cy1 - (int64_t)cy0);
+            for (int ix = 0; ix + 1 < ux_n; ix++) {
+                int cx0 = xs[ix], cx1 = xs[ix + 1];
+                int cov = 0;
+                for (int m = 0; m < k; m++) {
+                    const int *b = boxes4 + (size_t)m * 4u;
+                    if (b[0] <= cx0 && b[2] >= cx1 && b[1] <= cy0 && b[3] >= cy1) {
+                        cov++;
+                        if (!out_overlap_area) break;
+                    }
+                }
+                if (cov >= 1) {
+                    double cell = (double)((int64_t)cx1 - (int64_t)cx0) * ch;
+                    uni_a += cell;
+                    if (cov >= 2) ov_a += cell;
+                }
+            }
+        }
+    }
+    if (out_union_area) *out_union_area = uni_a;
+    if (out_overlap_area) *out_overlap_area = ov_a;
+}
 
 /* Layer-3 formal verification hooks into production variational solver (src/kp_segment.c) */
 void kp_seg_project_simplex_c(const float *y, int n, float *out);

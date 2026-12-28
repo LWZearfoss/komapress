@@ -6,7 +6,12 @@ import { initWasm, renderCanvasToPageWasm } from "./wasm.js";
 let _readyPromise = null;
 
 function ensureReady() {
-  if (!_readyPromise) _readyPromise = initWasm();
+  if (!_readyPromise) {
+    _readyPromise = initWasm().catch((err) => {
+      _readyPromise = null;
+      throw err;
+    });
+  }
   return _readyPromise;
 }
 
@@ -23,6 +28,7 @@ self.onmessage = async (ev) => {
     const landRot = (config.layoutMode === "landscape_halves" && config.width < config.height)
       ? (config.landscapeRotation || "cw")
       : null;
+    const keepScreenGray = config.format === "cbz" || config.format === "epub";
     for (const scr of screens) {
       const usePostDitherRot = Boolean(landRot && scr.visualGray && scr.visualW && scr.visualH);
       const { blob, elapsedMs } = usePostDitherRot
@@ -30,9 +36,15 @@ self.onmessage = async (ev) => {
         : renderCanvasToPageWasm(scr.gray, scr.w, scr.h, config);
       wasmMs += elapsedMs;
       blobs.push(blob);
-      transfers.push(blob.buffer, scr.gray.buffer);
-      if (scr.visualGray && scr.visualGray.buffer !== scr.gray.buffer) {
-        transfers.push(scr.visualGray.buffer);
+      transfers.push(blob.buffer);
+      if (keepScreenGray) {
+        if (scr.gray) transfers.push(scr.gray.buffer);
+        if (scr.visualGray && scr.visualGray.buffer !== scr.gray?.buffer) {
+          transfers.push(scr.visualGray.buffer);
+        }
+      } else {
+        scr.gray = null;
+        scr.visualGray = null;
       }
     }
     for (const dp of debugPages) {

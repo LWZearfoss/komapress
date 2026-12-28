@@ -136,7 +136,11 @@ static char *strip_lean_comments(const char *src, int *out_unclosed) {
     size_t i = 0, o = 0;
     int depth = 0;
     while (i < n) {
-        if (depth == 0 && src[i] == '"') {
+        if (depth == 0 && src[i] == '\'' && i + 2 < n && src[i + 1] != '\'' && (src[i + 2] == '\'' || (src[i + 1] == '\\' && i + 3 < n && src[i + 3] == '\''))) {
+            /* Skip Lean character literal (e.g. '"' or '\'') without flipping string mode */
+            out[o++] = ' ';
+            i += (src[i + 1] == '\\') ? 4u : 3u;
+        } else if (depth == 0 && src[i] == '"') {
             out[o++] = ' ';
             i++;
             while (i < n) {
@@ -316,9 +320,11 @@ static void scan_tree_hygiene_and_zero_python(const char *dir) {
         }
         int check_text = 0;
         const char *ext = strrchr(de->d_name, '.');
-        if (ext && (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 || strcmp(ext, ".cpp") == 0
-                    || strcmp(ext, ".js") == 0 || strcmp(ext, ".mjs") == 0 || strcmp(ext, ".md") == 0
-                    || strcmp(ext, ".lean") == 0 || strcmp(ext, ".smt2") == 0 || strcmp(ext, ".html") == 0)) {
+        if (strcmp(de->d_name, "Makefile") == 0
+            || (ext && (strcmp(ext, ".c") == 0 || strcmp(ext, ".h") == 0 || strcmp(ext, ".cpp") == 0
+                        || strcmp(ext, ".js") == 0 || strcmp(ext, ".mjs") == 0 || strcmp(ext, ".md") == 0
+                        || strcmp(ext, ".lean") == 0 || strcmp(ext, ".smt2") == 0 || strcmp(ext, ".html") == 0
+                        || strcmp(ext, ".css") == 0 || strcmp(ext, ".yml") == 0 || strcmp(ext, ".yaml") == 0))) {
             check_text = 1;
         }
         if (!check_text) continue;
@@ -395,7 +401,9 @@ int main(void) {
     closedir(sdp);
 
     char *wasm_rt = read_file_all("src/wasm_runtime.c", NULL);
-    if (wasm_rt) {
+    if (!wasm_rt) {
+        add_err("Missing freestanding runtime `%s`%s", "src/wasm_runtime.c", "");
+    } else {
         check_freestanding_headers("src/wasm_runtime.c", wasm_rt);
         free(wasm_rt);
     }
@@ -482,10 +490,12 @@ int main(void) {
     free(hdr);
     free(mk);
 
-    /* 4. Version sync with web/index.html and web/src/wasm.js */
+    /* 4. Version sync with web/index.html, web/src/wasm.js, and web/src/app.js */
     if (ver[0]) {
         char *html = read_file_all("web/index.html", NULL);
-        if (html) {
+        if (!html) {
+            add_err("Missing Web Studio entry `%s`%s", "web/index.html", "");
+        } else {
             char vtag[80];
             snprintf(vtag, sizeof(vtag), "v%s", ver);
             if (!strstr(html, vtag)) {
@@ -494,12 +504,25 @@ int main(void) {
             free(html);
         }
         char *wjs = read_file_all("web/src/wasm.js", NULL);
-        if (wjs) {
+        if (!wjs) {
+            add_err("Missing Web Studio bridge `%s`%s", "web/src/wasm.js", "");
+        } else {
             char wver[64] = "";
             if (extract_quoted_after(wjs, "WASM_CACHE_VER", wver, sizeof(wver)) != 0 || strcmp(wver, ver) != 0) {
                 add_err("Version drift: `web/src/wasm.js` (%s) != `include/komapress.h` (%s)", wver, ver);
             }
             free(wjs);
+        }
+        char *ajs = read_file_all("web/src/app.js", NULL);
+        if (!ajs) {
+            add_err("Missing Web Studio controller `%s`%s", "web/src/app.js", "");
+        } else {
+            char vtag[80];
+            snprintf(vtag, sizeof(vtag), "v%s", ver);
+            if (!strstr(ajs, vtag)) {
+                add_err("Version drift: `web/src/app.js` missing version tag `%s`%s", vtag, "");
+            }
+            free(ajs);
         }
     }
 

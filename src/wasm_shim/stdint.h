@@ -7,12 +7,22 @@ typedef short              int16_t;
 typedef unsigned short     uint16_t;
 typedef int                int32_t;
 typedef unsigned int       uint32_t;
+#ifdef __INT64_TYPE__
+typedef __INT64_TYPE__     int64_t;
+typedef __UINT64_TYPE__    uint64_t;
+#else
 typedef long long          int64_t;
 typedef unsigned long long uint64_t;
-typedef long long          intmax_t;
-typedef unsigned long long uintmax_t;
+#endif
+typedef int64_t            intmax_t;
+typedef uint64_t           uintmax_t;
+#ifdef __UINTPTR_TYPE__
+typedef __UINTPTR_TYPE__   uintptr_t;
+typedef __INTPTR_TYPE__    intptr_t;
+#else
 typedef unsigned long      uintptr_t;
 typedef long               intptr_t;
+#endif
 
 #ifndef INT8_MIN
 #define INT8_MIN (-128)

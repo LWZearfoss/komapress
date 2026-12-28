@@ -190,8 +190,43 @@ static void test_overlay_xtg_xth_rotations_and_bezel_insets(void) {
     kp_canvas_t tiny = kp_canvas_new(28, 28, 255);
     KP_CHECK_EQ(stamp_overlay_c(tiny.px, 28, 28, 0, 1, 1, 4, ch0, 1, 4, 1, 0, 1, 1, 0, 6, 0, 7, 0), 0);
     for (int i = 0; i < 28 * 28; i++) KP_CHECK_EQ(tiny.px[i], 255);
+
+    /* 5) Invalid page_index MUST fail (-1) even when bar_height == 0 (validation before early skip) */
+    KP_CHECK_EQ(stamp_overlay_c(tiny.px, 28, 28, 0, 1, -1, 4, ch0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0), -1);
+    KP_CHECK_EQ(stamp_overlay_c(tiny.px, 28, 28, 0, 1, 4, 4, ch0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0), -1);
+
+    /* 6) Small-screen bar_height guard: bar_height=24 on 80px screen (> 80/4 = 20) skips cleanly (no panel overlap!),
+     *    while negative control bar_height=10 on 80px screen stamps normally */
+    kp_canvas_t sm80 = kp_canvas_new(120, 80, 255);
+    KP_CHECK_EQ(stamp_overlay_c(sm80.px, 120, 80, 0, 1, 2, 10, ch0, 1, 24, 1, 0, 1, 0, 0, 0, 0, 0, 0), 0);
+    for (int i = 0; i < 120 * 80; i++) KP_CHECK_EQ(sm80.px[i], 255);
+    KP_CHECK_EQ(stamp_overlay_c(sm80.px, 120, 80, 0, 1, 2, 10, ch0, 1, 10, 1, 0, 1, 0, 0, 0, 0, 0, 0), 1);
+    kp_canvas_free(&sm80);
     kp_canvas_free(&tiny);
     free(xth); free(d2); kp_canvas_free(&w2);
+}
+
+static void test_ostromoukhov_exact_tonal_conservation_at_full_strength(void) {
+    /* Verify levels that previously had non-conserving Q16 sums (5, 6, 10, 11, 12, 26, 128, 229)
+     * maintain accurate mean gray at full error-diffusion strength == 1.0f with zero runaway drift. */
+    const uint8_t levels[] = { 5u, 6u, 10u, 11u, 12u, 26u, 128u, 229u, 249u };
+    const int w = 256, h = 256;
+    size_t xtg_sz = ((size_t)w / 8u) * (size_t)h;
+    uint8_t *xtg = (uint8_t *)malloc(xtg_sz);
+    uint8_t *dec = (uint8_t *)malloc((size_t)w * (size_t)h);
+    KP_CHECK(xtg && dec);
+    for (size_t li = 0; li < sizeof(levels) / sizeof(levels[0]); li++) {
+        kp_canvas_t c = kp_canvas_new(w, h, levels[li]);
+        KP_CHECK(c.px != NULL);
+        KP_CHECK_EQ(ostromoukhov_serp_to_xtg(c.px, xtg, w, h, 1.0f, 128.0f), 0);
+        KP_CHECK_EQ(decode_xtg_to_u8(xtg, dec, w, h), 0);
+        double sum = 0.0;
+        for (int i = 0; i < w * h; i++) sum += (double)dec[i];
+        double mean = sum / (double)(w * h);
+        KP_CHECK(fabs(mean - (double)levels[li]) <= 3.0);
+        kp_canvas_free(&c);
+    }
+    free(xtg); free(dec);
 }
 
 int main(int argc, char **argv) {
@@ -199,5 +234,6 @@ int main(int argc, char **argv) {
     KP_RUN_TEST(test_dither_modes_tonal_and_bubble_clean);
     KP_RUN_TEST(test_xth_4tone_bibo_and_idempotency);
     KP_RUN_TEST(test_overlay_xtg_xth_rotations_and_bezel_insets);
+    KP_RUN_TEST(test_ostromoukhov_exact_tonal_conservation_at_full_strength);
     return kp_test_summary("test_dither_and_overlay");
 }

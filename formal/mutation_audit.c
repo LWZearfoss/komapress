@@ -26,7 +26,7 @@ typedef struct {
 } kp_mutant_t;
 
 static const kp_mutant_t MUTANTS[] = {
-    /* ---- CBMC Symbolic Verification Killers (16 mutants across all 8 harnesses) ---- */
+    /* ---- CBMC Symbolic Verification Killers (18 mutants across all 9 harnesses) ---- */
     {"M01_geo_min2_tie_break_drop", "src/kp_segment.c",
      "if (d_new < cd1 || (d_new == cd1 && k_new < ck1)) {",
      "if (d_new < cd1) {",
@@ -92,7 +92,7 @@ static const kp_mutant_t MUTANTS[] = {
      "return best_lo;",
      1, "harness_otsu_threshold_exact"},
 
-    /* ---- Native C11 Variational / Pack / Audit / Preprocess / Pipeline Killers (38 mutants) ---- */
+    /* ---- Native C11 Variational / Pack / Audit / Preprocess / Pipeline Killers (45 mutants) ---- */
     {"M17_nms_inset_scale_guard_drop", "src/kp_segment.c",
      "|| (inter * 100LL >= 82LL * kp_max_i64(1, min_a) && min_a * 100LL >= 55LL * kp_max_i64(1, max_a))) {",
      "|| inter * 100LL >= 82LL * kp_max_i64(1, min_a)) {",
@@ -258,6 +258,44 @@ static const kp_mutant_t MUTANTS[] = {
      "if (p_arr[k].pm[i_o6] >= 128u) k_bulge_cnt++;",
      "if (p_arr[k].pm[i_o2] >= 128u) k_bulge_cnt++;",
      0, "tests/test_variational_segment.c"},
+    /* ---- v4.0.1 Regression, Bounds & Universal Packing Killers (M55..M63) ---- */
+    {"M55_pack_margin_note_tiny_clamp_drop", "src/kp_pack.c",
+     "int dw = kp_clamp_i(kp_round_half_even_d((double)blk_w * sc), 1, kp_min_i(text_w, vis_w));",
+     "int dw = kp_clamp_i(kp_round_half_even_d((double)blk_w * sc), 32, text_w);",
+     0, "tests/test_layout_and_pack.c"},
+    {"M56_seg_geo_gate_reach_k2_drop", "src/kp_segment.c",
+     "if (k == (int)k2 && d2 < KP_GEO_MAX_DIST) {",
+     "if (d2 < KP_GEO_MAX_DIST) { (void)k2;",
+     0, "tests/test_variational_segment.c"},
+    {"M57_audit_hybrid_whole_collapse_guard_drop", "src/kp_audit.c",
+     "int allow_sym = (sym_regs.count >= 2) ? (sym_sc < ml_sc && sym_sc < 1e8)\n"
+     "                                              : (sym_sc < ml_sc && sym_sc < 1e8 && ml_sc >= 20.0);",
+     "int allow_sym = (sym_sc < ml_sc && sym_sc < 1e8);",
+     0, "tests/test_audit_and_regress.c"},
+    {"M58_photometry_otsu_total_overflow_guard_drop", "src/kp_photometry.c",
+     "if (!hist256 || total <= 1 || total > (int64_t)INT_MAX) return 128;",
+     "if (!hist256 || total <= 1) return 128;",
+     1, "harness_otsu_threshold_exact"},
+    {"M59_photometry_region_build_mask_bounds_drop", "src/kp_photometry.c",
+     "|| (int64_t)regs[i].mask_offset + (int64_t)regs[i].mask_w * (int64_t)regs[i].mask_h > (int64_t)masks_len) {",
+     "|| 0) {",
+     1, "harness_region_list_build_bounds_exact"},
+    {"M60_preprocess_skew_canon_drop", "src/kp_preprocess.c",
+     "if (kp_canonicalize_photometry_u8(sm, tw, th, &ph, sm_canon) == 1) {",
+     "if (0 && kp_canonicalize_photometry_u8(sm, tw, th, &ph, sm_canon) == 1) {",
+     0, "tests/test_preprocess.c"},
+    {"M61_pack_composite_overlap_drop", "src/kp_pack.c",
+     "if (k >= 2 && kp_solve_composite_c(boxes4, n, i, k, rtl, max_z, target_w, target_h,",
+     "if (0 && k >= 2 && kp_solve_composite_c(boxes4, n, i, k, rtl, max_z, target_w, target_h,",
+     0, "tests/test_layout_and_pack.c"},
+    {"M62_pack_grid2_row_order_drop", "src/kp_pack.c",
+     "if (layout_id == KP_LAYOUT_GRID_TOP2 && (k == 3 || k == 4)) {",
+     "if (0 && layout_id == KP_LAYOUT_GRID_TOP2 && (k == 3 || k == 4)) {",
+     0, "tests/test_layout_and_pack.c"},
+    {"M63_pack_composite_intruder_guard_drop", "src/kp_pack.c",
+     "if (!kp_boxes_nonmember_intrusion_ok(all_boxes4, n, start, k, st.ux0, st.uy0, st.ux1, st.uy1, 120, 60)) return 0;",
+     "if (0 && !kp_boxes_nonmember_intrusion_ok(all_boxes4, n, start, k, st.ux0, st.uy0, st.ux1, st.uy1, 120, 60)) return 0;",
+     0, "tests/test_layout_and_pack.c"},
 };
 
 static double now_sec(void) {

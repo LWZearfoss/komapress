@@ -1044,6 +1044,26 @@ KP_API int kp_audit_packing_geometry(
             double disp = hi / lo;
             if (kp_is_finite_d(disp) && disp > max_disp) max_disp = disp;
         }
+        /* Avoid double-counting overlapping panels on uniform-scale composite screens (O(k^2) union sweep). */
+        if (cnt >= 2 && cnt <= 6 && (hi - lo) <= 1e-4 * hi) {
+            int has_ov = 0;
+            for (int a = 0; a < cnt && !has_ov; a++) {
+                const int *ba = boxes4 + (size_t)(st + a) * 4u;
+                for (int b = a + 1; b < cnt; b++) {
+                    const int *bb = boxes4 + (size_t)(st + b) * 4u;
+                    if (kp_min_i(ba[2], bb[2]) > kp_max_i(ba[0], bb[0])
+                        && kp_min_i(ba[3], bb[3]) > kp_max_i(ba[1], bb[1])) {
+                        has_ov = 1;
+                        break;
+                    }
+                }
+            }
+            if (has_ov) {
+                double uni_a = 0.0;
+                kp_boxes_union_area_d(boxes4 + (size_t)st * 4u, cnt, &uni_a, NULL);
+                used = uni_a * hi * hi;
+            }
+        }
         double fl = used / scr_area;
         if (kp_is_finite_d(fl) && fl < min_fill) min_fill = fl;
     }
@@ -1325,7 +1345,12 @@ KP_API int kp_audit_folio_u8(
     if (th >= 400 && tw >= 300) {
         int bot_start = (int)(((int64_t)th * 92LL) / 100LL);
         int bh_bot = th - bot_start;
-        if (bh_bot <= 0) return 0;
+        if (bh_bot <= 0) {
+            if (out_pruned_px) *out_pruned_px = pruned_px;
+            if (out_fp_risk) *out_fp_risk = fp_risk;
+            if (out_surviving) *out_surviving = 0;
+            return 0;
+        }
         int *rcnt = (int *)calloc((size_t)bh_bot, sizeof(int));
         if (!rcnt) return -1;
         for (int y = 0; y < bh_bot; y++) {
@@ -2583,15 +2608,15 @@ static double kp_eval_candidate_defect_score(
         if (bw < 16 || bh < 16) continue;
         const uint8_t *m = NULL;
         uint8_t *poly_m = NULL;
-        if (regs->regions[i].mask_offset >= 0) {
-            m = regs->masks_u8 + regs->regions[i].mask_offset;
-        } else if (regs->regions[i].poly_count >= 3) {
+        if (regs->regions[i].poly_count >= 3) {
             int ox0 = 0, oy0 = 0, ox1 = 0, oy1 = 0;
             if (kp_rasterize_region_into_mask(regs, i, w, h, &ox0, &oy0, &ox1, &oy1, &poly_m) != 0 || !poly_m) {
                 free(poly_m); free(boxes);
                 return 1e9;
             }
             m = poly_m;
+        } else if (regs->regions[i].mask_offset >= 0) {
+            m = regs->masks_u8 + regs->regions[i].mask_offset;
         }
         int64_t fg_cnt = 0, cr_cnt = 0;
         int first_x = bw, last_x = -1, c_first_x = bw, c_last_x = -1;
@@ -2817,7 +2842,11 @@ KP_API int kp_hybrid_arbitrate_u8(
     if (kp_split_clean_gutters_u8(g_eff, w, h, eff_bg, rtl, &sym_regs) == 0
         && sym_regs.count >= 1) {
         double sym_sc = kp_eval_candidate_defect_score(g_eff, w, h, &sym_regs, eff_bg, rtl, target_w, target_h);
-        if (sym_sc < ml_sc && sym_sc < 1e8) {
+        /* Never discard a multi-panel neural segmentation for an unsplit whole page (count == 1)
+         * unless ml_sc >= 20.0 (real structural/content defect, not a minor empty-margin nit). */
+        int allow_sym = (sym_regs.count >= 2) ? (sym_sc < ml_sc && sym_sc < 1e8)
+                                              : (sym_sc < ml_sc && sym_sc < 1e8 && ml_sc >= 20.0);
+        if (allow_sym) {
             free(canon_owned);
             *out_regions = sym_regs;
             if (out_bg) *out_bg = eff_bg;

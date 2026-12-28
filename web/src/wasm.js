@@ -3,9 +3,9 @@
 export const XTG_HEADER_SIZE = 22;
 export const XTG_MAGIC = [0x58, 0x54, 0x47, 0x00]; // "XTG\0"
 export const XTH_MAGIC = [0x58, 0x54, 0x48, 0x00]; // "XTH\0"
-export const WASM_CACHE_VER = "4.0.0";
+export const WASM_CACHE_VER = "4.0.1";
 export const MAX_WASM_DIM = 32768;
-const MAX_WASM_ALLOC = 0x30000000;
+const MAX_WASM_ALLOC = 0x20000000; // 512 MiB cap matching Makefile --max-memory=536870912
 
 function safeWasmAlloc(ex, bytes) {
   if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > MAX_WASM_ALLOC) {
@@ -433,7 +433,7 @@ export function estimatePanelMinScalesWasm(gray, w, h, regions, baseScale, maxZ,
   });
 }
 
-const _LAYOUT_NAMES = ["whole", "solo", "vstack", "hstack"];
+const _LAYOUT_NAMES = ["whole", "solo", "vstack", "hstack", "composite", "grid_top2", "grid_bot2"];
 
 /** Single-source C11-WASM Global Dynamic Programming upright panel packer. */
 export function packUprightDpWasm(regions, pageW, pageH, config, minScales = null) {
@@ -1138,7 +1138,7 @@ export function footerReservePxWasm(config, screenH) {
   return reserve > 0 ? Math.min(reserve, sh >> 2) : 0;
 }
 
-const _LAYOUT_IDS = { whole: 0, solo: 1, vstack: 2, hstack: 3 };
+const _LAYOUT_IDS = { whole: 0, solo: 1, vstack: 2, hstack: 3, composite: 4, grid_top2: 5, grid_bot2: 6 };
 
 /** Single-source C11-WASM screen compositor (polygon/binary masks, descreening, Lanczos-3/Bicubic, bezel insets). */
 export function composeScreenWasm(

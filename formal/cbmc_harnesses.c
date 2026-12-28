@@ -339,12 +339,81 @@ void harness_zip64_and_wasm_alloc_bounds_exact(void) {
 
 /* =========================================================================
  * Harness 8: Real production `kp_otsu_threshold_hist_c` (`src/kp_photometry.c`)
- * Proves zero 64-bit/192-bit/256-bit overflow at 2 billion pixels (both balanced
- * and 10^9:1 imbalanced modes!) and exact bimodal plateau midpoint!
+ * Proves:
+ *  (1) Unconstrained symbolic `nondet_i64()` guard fallback to 128 for ALL
+ *      `total <= 1` and ALL `total > INT_MAX`, plus ALL valid `total` in
+ *      `[2 .. INT_MAX]` clamping cleanly to `h_sum`;
+ *  (2) Zero 64/192/256-bit signed/unsigned overflow & exact bimodal plateau
+ *      midpoint across extreme 2B-pixel balanced, 10^9:1 imbalanced,
+ *      high-endpoint, and `h_sum > INT_MAX` overflow histograms!
  * ========================================================================= */
 void harness_otsu_threshold_exact(void) {
+    /* Placing the active bins at [254..255] lets CBMC constant-fold w0 == 0 for t = 0..253
+     * so unconstrained 64-bit symbolic total proofs run in < 1s with zero path explosion! */
+    static const int32_t h_end[256] = { [254] = 1, [255] = 1 };
     static const int32_t h0[256] = { [95] = 1000000000, [105] = 1000000000 };
     static const int32_t h1[256] = { [10] = 1000000000, [20] = 1 };
+    static const int32_t h2[256] = { [245] = 1, [255] = 1000000000 };
+    static const int32_t h_ovf[256] = { [10] = 1500000000, [240] = 1500000000 };
+
+    /* 1) Unconstrained symbolic 64-bit total proofs over ALL int64_t values:
+     *    - ALL total <= 1 -> 128
+     *    - ALL total > INT_MAX -> 128 (symbolically kills M58!)
+     *    - ALL total in [2 .. INT_MAX] -> exact single active split t = 254 on h_end (proves u_tot clamp) */
+    int64_t bad_lo = nondet_i64();
+    __CPROVER_assume(bad_lo <= 1LL);
+    assert(kp_otsu_threshold_hist_c(h_end, bad_lo) == 128);
+
+    int64_t bad_hi = nondet_i64();
+    __CPROVER_assume(bad_hi > (int64_t)INT_MAX);
+    assert(kp_otsu_threshold_hist_c(h_end, bad_hi) == 128);
+
+    int64_t ok_tot = nondet_i64();
+    __CPROVER_assume(ok_tot >= 2LL && ok_tot <= (int64_t)INT_MAX);
+    assert(kp_otsu_threshold_hist_c(h_end, ok_tot) == 254);
+
+    /* 2) Extreme 2B-pixel balanced, 10^9:1 imbalanced, high-endpoint & h_sum > INT_MAX overflow checks
+     *    (unconditional calls let CBMC constant-fold the 255-step 256-bit ratio loop cleanly!) */
     assert(kp_otsu_threshold_hist_c(h0, 2000000000LL) == 99);
     assert(kp_otsu_threshold_hist_c(h1, 1000000001LL) == 14);
+    assert(kp_otsu_threshold_hist_c(h2, 1000000001LL) == 249);
+    assert(kp_otsu_threshold_hist_c(h_ovf, 1000LL) == 128);
+}
+
+/* =========================================================================
+ * Harness 9: Real production `kp_region_list_build` (`src/kp_photometry.c`)
+ * Symbolically proves strict validation of poly_offset/poly_count and
+ * mask_offset/mask_w/mask_h with zero signed overflow or OOB access!
+ * ========================================================================= */
+void harness_region_list_build_bounds_exact(void) {
+    int32_t reg9[9] = {
+        nondet_i32(), nondet_i32(), nondet_i32(), nondet_i32(),
+        nondet_i32(), nondet_i32(), nondet_i32(), nondet_i32(), nondet_i32()
+    };
+    int poly_len = nondet_int();
+    int masks_len = nondet_int();
+    __CPROVER_assume(poly_len >= 0 && poly_len <= 8);
+    __CPROVER_assume(masks_len >= 0 && masks_len <= 16);
+
+    double poly_buf[8] = {0.0};
+    uint8_t mask_buf[16] = {0u};
+    kp_region_list_t rl;
+    int rc = kp_region_list_build(&rl, reg9, 1, poly_buf, poly_len, mask_buf, masks_len);
+    if (rc == 0) {
+        assert(rl.count == 1 && rl.regions != NULL);
+        assert(rl.regions[0].poly_count >= 0);
+        if (rl.regions[0].poly_count > 0) {
+            assert(rl.regions[0].poly_offset >= 0);
+            assert((int64_t)rl.regions[0].poly_offset * 2LL + (int64_t)rl.regions[0].poly_count * 2LL <= (int64_t)poly_len);
+        }
+        if (rl.regions[0].mask_offset >= 0) {
+            assert(rl.regions[0].mask_w > 0 && rl.regions[0].mask_h > 0);
+            assert(rl.regions[0].mask_w <= KOMAPRESS_MAX_DIM && rl.regions[0].mask_h <= KOMAPRESS_MAX_DIM);
+            assert((int64_t)rl.regions[0].mask_offset
+                   + (int64_t)rl.regions[0].mask_w * (int64_t)rl.regions[0].mask_h <= (int64_t)masks_len);
+        }
+        kp_region_list_free(&rl);
+    } else {
+        assert(rl.count == 0 && rl.regions == NULL);
+    }
 }

@@ -2,8 +2,10 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f3efe6" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#101215" media="(prefers-color-scheme: dark)">
   <title>komapress — E-Ink Manga &amp; Comic WebAssembly Studio</title>
   <meta name="description" content="Convert CBZ, EPUB, and manga images into upright smart-panel 1-bit/2-bit .xtc, .xtch, .cbz, and Fixed-Layout EPUB 3.0 right in your browser using C11 WebAssembly.">
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -22,7 +24,7 @@
     <div class="brand">
       <img src="/favicon.svg" alt="" class="brand-mark" width="26" height="26">
       <div class="brand-copy">
-        <h1>komapress <span class="ver">v4.0.0</span></h1>
+        <h1>komapress <span class="ver">v4.0.1</span></h1>
         <p class="subtitle">Upright Smart-Panel E-Ink Studio</p>
       </div>
     </div>
@@ -357,12 +359,12 @@
           <button type="button" class="tab" role="tab" aria-selected="false" data-view="panels">Detected Panels</button>
         </div>
 
-        <div class="stage-actions">
-          <label class="inline-check" title="Inspect exact device pixels without scaling">
+        <div id="stageActions" class="stage-actions">
+          <label id="pixelZoomWrap" class="inline-check" title="Inspect exact device pixels without scaling">
             <input id="pixelZoomToggle" type="checkbox">
             <span>1:1 Pixels</span>
           </label>
-          <div class="pager" title="Use ← and → keys to turn pages">
+          <div id="pagerWrap" class="pager" title="Use ← and → keys to turn pages">
             <button id="prevBtn" type="button" class="btn btn-icon" disabled aria-label="Previous screen">&larr;</button>
             <span id="pageCounter" class="page-counter">0 / 0</span>
             <button id="nextBtn" type="button" class="btn btn-icon" disabled aria-label="Next screen">&rarr;</button>
@@ -384,9 +386,9 @@
         <span class="stat"><strong id="statScreens">0</strong> screens</span>
         <span class="stat"><strong id="statPanels">0</strong> panels</span>
         <span id="statBlanksItem" class="stat stat-highlight hidden"><strong id="statBlanks">0</strong> blank pruned</span>
-        <span class="stat">Zoom <strong id="statZoom">1.00&times;</strong></span>
-        <span class="stat">WASM <strong id="statWasm">0.0 ms</strong>/scr</span>
-        <span class="stat">Est. <strong id="statSize">0 KB</strong></span>
+        <span class="stat"><span class="stat-prefix">Zoom </span><strong id="statZoom">1.00&times;</strong></span>
+        <span class="stat"><span class="stat-prefix">WASM </span><strong id="statWasm">0.0 ms</strong><span class="stat-suffix">/scr</span></span>
+        <span class="stat"><span class="stat-prefix">Est. </span><strong id="statSize">0 KB</strong></span>
       </div>
 
       <div class="stage-viewport">
@@ -433,7 +435,7 @@
           Demo page: <em>Give My Regards to Black Jack</em> (ブラックジャックによろしく) by <strong>SHUHO SATO</strong>,
           free release via <a href="https://densho810.com/free/" target="_blank" rel="noopener">densho810.com/free</a>.
         </p>
-        <span class="kbd-hint" aria-hidden="true"><kbd>&larr;</kbd> <kbd>&rarr;</kbd> screens &middot; <kbd>1</kbd>&ndash;<kbd>3</kbd> view</span>
+        <span id="kbdHint" class="kbd-hint" aria-hidden="true"><kbd>&larr;</kbd> <kbd>&rarr;</kbd> screens &middot; <kbd>1</kbd>&ndash;<kbd>3</kbd> view</span>
       </footer>
     </section>
   </main>

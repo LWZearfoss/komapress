@@ -39,6 +39,7 @@ let _ortModuleUrl = null;
 let _sessionState = null; // { session, providerLabel, inputName, outputNames }
 let _sessionPromise = null;
 let _mobileHint = false;
+const _blockedProviders = new Set();
 
 /** Allow main thread to forward touch-based iPadOS/iOS detection into Web Workers. */
 export function setMobileHint(isMobile) {
@@ -88,9 +89,12 @@ function roundHalfEven(v) {
   return (f & 1) === 0 ? f : f + 1;
 }
 
-/** Reset cached ORT session cleanly (e.g. after WebGPU device loss or WebNN runtime error). */
-export function resetMlSession() {
+/** Reset cached ORT session cleanly (optionally blocklisting a runtime-failing accelerator EP). */
+export function resetMlSession(opts = {}) {
   const prev = _sessionState;
+  if (opts?.blockCurrentProvider && prev?.providerLabel && prev.providerLabel !== "ORT WASM") {
+    _blockedProviders.add(prev.providerLabel);
+  }
   _sessionState = null;
   _sessionPromise = null;
   if (prev?.session && typeof prev.session.release === "function") {
@@ -528,6 +532,7 @@ export async function ensureMlSession({ onProgress, modelUrl = ML_MODEL_URL, exp
 
     let lastErr = null;
     for (const cand of candidates) {
+      if (_blockedProviders.has(cand.label)) continue;
       try {
         onProgress?.(`Compiling RTMDet-Ins on ${cand.label}…`, 95, 100);
         const sessionOpts = mobileWk
@@ -859,13 +864,14 @@ export async function detectPanelRegionsHybrid(gray, w, h, opts = {}) {
     }
 
     const quantize = (items) => {
-      if (!items.length) return { masks: null, confs: new Float32Array(0) };
+      const valid = items.filter((it) => it && it.mask && it.mask.length >= nw * nh);
+      if (!valid.length) return { masks: null, confs: new Float32Array(0) };
       const plane = nw * nh;
-      const masks = new Uint8Array(items.length * plane);
-      const confs = new Float32Array(items.length);
-      for (let k = 0; k < items.length; k++) {
-        confs[k] = items[k].score;
-        const m = items[k].mask;
+      const masks = new Uint8Array(valid.length * plane);
+      const confs = new Float32Array(valid.length);
+      for (let k = 0; k < valid.length; k++) {
+        confs[k] = valid[k].score;
+        const m = valid[k].mask;
         const dstBase = k * plane;
         for (let i = 0; i < plane; i++) {
           const p = m[i];
@@ -917,7 +923,7 @@ export async function detectPanelRegionsHybrid(gray, w, h, opts = {}) {
 
     return hybridArbitrateWasm(gray, w, h, mlRegions, bg, opts);
   } catch (err) {
-    resetMlSession();
+    resetMlSession({ blockCurrentProvider: true });
     throw err;
   } finally {
     inputTensor?.dispose?.();

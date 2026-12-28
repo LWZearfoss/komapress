@@ -10,13 +10,21 @@ extern "C" {
 
 #define KOMAPRESS_VERSION_MAJOR 4
 #define KOMAPRESS_VERSION_MINOR 0
-#define KOMAPRESS_VERSION_PATCH 0
-#define KOMAPRESS_VERSION_STRING "4.0.0"
+#define KOMAPRESS_VERSION_PATCH 1
+#define KOMAPRESS_VERSION_STRING "4.0.1"
 
 #define KOMAPRESS_MAX_DIM 32768
 
 #if defined(_WIN32) || defined(__CYGWIN__)
+#if defined(KOMAPRESS_BUILDING_DLL)
 #define KP_API __declspec(dllexport)
+#elif defined(KOMAPRESS_DLL)
+#define KP_API __declspec(dllimport)
+#else
+#define KP_API
+#endif
+#elif defined(__GNUC__) && !defined(__wasm__)
+#define KP_API __attribute__((visibility("default")))
 #else
 #define KP_API
 #endif
@@ -615,6 +623,15 @@ KP_API int order_panel_boxes_c(
     int *out_order
 );
 
+/* Screen layout identifiers emitted by pack_upright_dp_c and consumed by kp_compose_screen_u8. */
+#define KP_LAYOUT_WHOLE     0
+#define KP_LAYOUT_SOLO      1
+#define KP_LAYOUT_VSTACK    2
+#define KP_LAYOUT_HSTACK    3
+#define KP_LAYOUT_COMPOSITE 4
+#define KP_LAYOUT_GRID_TOP2 5
+#define KP_LAYOUT_GRID_BOT2 6
+
 KP_API int pack_upright_dp_c(
     const int *boxes4,
     int n,
@@ -856,7 +873,7 @@ typedef struct kp_page_result_t {
     int32_t *screen_w;       /* length n_screens */
     int32_t *screen_h;       /* length n_screens */
     int32_t *screen_rot;     /* length n_screens (0=none, 1=cw, 2=ccw) */
-    int32_t *screen_layout;  /* length n_screens (0=whole, 1=solo, 2=vstack, 3=hstack) */
+    int32_t *screen_layout;  /* length n_screens (0=whole, 1=solo, 2=vstack, 3=hstack, 4=composite, 5=grid_top2, 6=grid_bot2) */
     int32_t *canvas_offsets; /* length n_screens (byte offset into canvases_u8) */
     uint8_t *canvases_u8;
     int64_t canvases_len;

@@ -50,6 +50,43 @@ static void test_rotate90_and_skew_estimation(void) {
     KP_CHECK_EQ(estimate_skew_angle_u8(skewed.px, 700, 1000, &ang_sk), 0);
     KP_CHECK_NEAR(ang0, 0.0, 1e-9);
     KP_CHECK(fabs(ang_sk + 2.0) <= 0.45);
+
+    /* Yellowed newsprint (paper=175, ink=30) & lifted-black dark page (paper=52, ink=215) deskew + D1 symmetry */
+    kp_canvas_t yel = kp_canvas_new(700, 1000, 175);
+    kp_canvas_t yel_sk = kp_canvas_new(700, 1000, 175);
+    kp_canvas_t lft = kp_canvas_new(700, 1000, 52);
+    kp_canvas_t lft_sk = kp_canvas_new(700, 1000, 52);
+    for (int r = 0; r < 4; r++) {
+        kp_canvas_draw_panel(&yel, 40, 40 + r * 235, 660, 250 + r * 235, 4, 115, 30);
+        kp_canvas_draw_panel(&lft, 40, 40 + r * 235, 660, 250 + r * 235, 4, 130, 215);
+    }
+    KP_CHECK_EQ(rotate_small_angle_u8(yel.px, 700, 1000, yel_sk.px, 700, 1000, (float)cos(rad), (float)sin(rad), 175), 0);
+    KP_CHECK_EQ(rotate_small_angle_u8(lft.px, 700, 1000, lft_sk.px, 700, 1000, (float)cos(rad), (float)sin(rad), 52), 0);
+    double ang_yel = 99.0, ang_yel_m = 99.0, ang_lft = 99.0;
+    KP_CHECK_EQ(estimate_skew_angle_u8(yel_sk.px, 700, 1000, &ang_yel), 0);
+    KP_CHECK_EQ(estimate_skew_angle_u8(lft_sk.px, 700, 1000, &ang_lft), 0);
+    KP_CHECK(fabs(ang_yel + 2.0) <= 0.45);
+    KP_CHECK(fabs(ang_lft + 2.0) <= 0.45);
+    kp_canvas_t yel_m = kp_canvas_mirror_x(&yel_sk);
+    KP_CHECK_EQ(estimate_skew_angle_u8(yel_m.px, 700, 1000, &ang_yel_m), 0);
+    KP_CHECK_NEAR(ang_yel_m, -ang_yel, 1e-9); /* Exact D1 mirror skew antisymmetry */
+    /* Fractional-angle D1 mirror sweep (catches ascending-loop -0.10 deg fine tie-break bias!) */
+    static const double frac_degs[4] = { 2.15, 2.65, 3.15, 3.65 };
+    for (int fi = 0; fi < 4; fi++) {
+        double frad = frac_degs[fi] * 3.14159265358979323846 / 180.0;
+        kp_canvas_t fsk = kp_canvas_new(700, 1000, 255);
+        KP_CHECK_EQ(rotate_small_angle_u8(pg.px, 700, 1000, fsk.px, 700, 1000, (float)cos(frad), (float)sin(frad), 255), 0);
+        kp_canvas_t fsk_m = kp_canvas_mirror_x(&fsk);
+        double fa1 = 99.0, fa2 = 99.0;
+        KP_CHECK_EQ(estimate_skew_angle_u8(fsk.px, 700, 1000, &fa1), 0);
+        KP_CHECK_EQ(estimate_skew_angle_u8(fsk_m.px, 700, 1000, &fa2), 0);
+        KP_CHECK(fabs(fa1 + frac_degs[fi]) <= 0.45);
+        KP_CHECK_NEAR(fa2, -fa1, 1e-12);
+        kp_canvas_free(&fsk);
+        kp_canvas_free(&fsk_m);
+    }
+    kp_canvas_free(&yel); kp_canvas_free(&yel_sk); kp_canvas_free(&yel_m);
+    kp_canvas_free(&lft); kp_canvas_free(&lft_sk);
     kp_canvas_free(&pg);
     kp_canvas_free(&skewed);
 }

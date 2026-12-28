@@ -8,7 +8,11 @@
  *     `/Reshape_33`, avoiding ~368 MB/pass of wasted 8x upsampling before thresholding.
  *   - Pipelined `kp_ov_infer_pair` overlaps NPU pass #2 (`start_async`) with CPU tail #1.
  */
+#include <algorithm>
+#include <cctype>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -39,7 +43,9 @@ struct PairKeyHash {
     }
 };
 
-static bool split_rtmdet_fast120(std::shared_ptr<ov::Model> model, SplitGraph &out) {
+static bool split_rtmdet_fast120(const std::shared_ptr<ov::Model> &orig_model, SplitGraph &out) {
+    /* Clone before any graph mutation so a failed split NEVER corrupts the caller's fallback model! */
+    auto model = orig_model->clone();
     int mask_stride = 1;
     std::unordered_map<std::string, std::shared_ptr<ov::Node>> ops_map;
     for (const auto &op : model->get_ordered_ops()) {
@@ -113,7 +119,9 @@ static bool split_rtmdet_fast120(std::shared_ptr<ov::Model> model, SplitGraph &o
     ov::OutputVector frontier_outs;
     frontier_outs.reserve(frontier_keys.size());
     for (const auto &k : frontier_keys) {
-        frontier_outs.push_back(cmap[k.first]->output(k.second));
+        auto cit = cmap.find(k.first);
+        if (cit == cmap.end() || k.second >= cit->second->get_output_size()) return false;
+        frontier_outs.push_back(cit->second->output(k.second));
     }
     out.static_m = std::make_shared<ov::Model>(frontier_outs, m_clone->get_parameters(), "rtmdet_static");
 
@@ -220,6 +228,11 @@ static int extract_ov_outputs(
     }
 }
 
+struct ReqSlot {
+    ov::InferRequest req_s;
+    ov::InferRequest req_d;
+};
+
 struct KpOvHandle {
     ov::Core core;
     ov::CompiledModel cm_static;
@@ -227,9 +240,27 @@ struct KpOvHandle {
     bool has_split = false;
     int mask_stride = 1;
     std::string device_label;
-    std::mutex mu;
-    ov::InferRequest req_s;
-    ov::InferRequest req_d;
+    std::mutex pool_mu;
+    std::condition_variable pool_cv;
+    std::vector<std::unique_ptr<ReqSlot>> free_slots;
+};
+
+struct SlotLease {
+    KpOvHandle *h;
+    std::unique_ptr<ReqSlot> slot;
+    explicit SlotLease(KpOvHandle *handle) : h(handle) {
+        std::unique_lock<std::mutex> lk(h->pool_mu);
+        h->pool_cv.wait(lk, [&]() { return !h->free_slots.empty(); });
+        slot = std::move(h->free_slots.back());
+        h->free_slots.pop_back();
+    }
+    ~SlotLease() {
+        if (slot) {
+            std::lock_guard<std::mutex> lk(h->pool_mu);
+            h->free_slots.push_back(std::move(slot));
+            h->pool_cv.notify_one();
+        }
+    }
 };
 
 } // namespace
@@ -296,13 +327,19 @@ void *kp_ov_create(
                     h->cm_tail = h->core.compile_model(sp.dyn_m, "CPU", cpu_cfg);
                     h->has_split = true;
                     h->mask_stride = sp.mask_stride;
-                    h->req_s = h->cm_static.create_infer_request();
-                    h->req_d = h->cm_tail.create_infer_request();
                 } else {
                     h->cm_static = h->core.compile_model(model, target, cfg);
                     h->has_split = false;
                     h->mask_stride = 1;
-                    h->req_s = h->cm_static.create_infer_request();
+                }
+                size_t pool_n = (target == "NPU") ? 1u : static_cast<size_t>(std::clamp(threads, 1, 4));
+                h->free_slots.clear();
+                h->free_slots.reserve(pool_n);
+                for (size_t i = 0; i < pool_n; i++) {
+                    auto s = std::make_unique<ReqSlot>();
+                    s->req_s = h->cm_static.create_infer_request();
+                    if (h->has_split) s->req_d = h->cm_tail.create_infer_request();
+                    h->free_slots.push_back(std::move(s));
                 }
                 chosen = target;
                 compiled = true;
@@ -327,19 +364,19 @@ int kp_ov_infer_one(void *handle, const float *t1, kp_rtmdet_raw_t *out1) {
     if (!handle || !t1 || !out1) return -1;
     auto *h = static_cast<KpOvHandle *>(handle);
     try {
-        std::lock_guard<std::mutex> lk(h->mu);
+        SlotLease lease(h);
         ov::Tensor in_t(ov::element::f32, {1, 3, 960, 960}, const_cast<float *>(t1));
-        h->req_s.set_input_tensor(0, in_t);
-        h->req_s.infer();
+        lease.slot->req_s.set_input_tensor(0, in_t);
+        lease.slot->req_s.infer();
         if (!h->has_split) {
-            return extract_ov_outputs(h->req_s, h->mask_stride, out1);
+            return extract_ov_outputs(lease.slot->req_s, h->mask_stride, out1);
         }
         size_t n_br = h->cm_static.outputs().size();
         for (size_t i = 0; i < n_br; i++) {
-            h->req_d.set_input_tensor(i, h->req_s.get_output_tensor(i));
+            lease.slot->req_d.set_input_tensor(i, lease.slot->req_s.get_output_tensor(i));
         }
-        h->req_d.infer();
-        return extract_ov_outputs(h->req_d, h->mask_stride, out1);
+        lease.slot->req_d.infer();
+        return extract_ov_outputs(lease.slot->req_d, h->mask_stride, out1);
     } catch (...) {
         return -1;
     }
@@ -353,6 +390,8 @@ int kp_ov_infer_pair(
     kp_rtmdet_raw_t *out2
 ) {
     if (!handle || !t1 || !t2 || !out1 || !out2) return -1;
+    memset(out1, 0, sizeof(*out1));
+    memset(out2, 0, sizeof(*out2));
     auto *h = static_cast<KpOvHandle *>(handle);
     if (!h->has_split) {
         if (kp_ov_infer_one(handle, t1, out1) != 0) return -1;
@@ -364,16 +403,16 @@ int kp_ov_infer_pair(
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> lk(h->mu);
+        SlotLease lease(h);
         ov::Tensor in1(ov::element::f32, {1, 3, 960, 960}, const_cast<float *>(t1));
-        h->req_s.set_input_tensor(0, in1);
-        h->req_s.infer();
+        lease.slot->req_s.set_input_tensor(0, in1);
+        lease.slot->req_s.infer();
 
         size_t n_br = h->cm_static.outputs().size();
         std::vector<ov::Tensor> br1;
         br1.reserve(n_br);
         for (size_t i = 0; i < n_br; i++) {
-            ov::Tensor src = h->req_s.get_output_tensor(i);
+            ov::Tensor src = lease.slot->req_s.get_output_tensor(i);
             ov::Tensor dst(src.get_element_type(), src.get_shape());
             src.copy_to(dst);
             br1.push_back(std::move(dst));
@@ -381,34 +420,32 @@ int kp_ov_infer_pair(
 
         /* Overlap NPU/GPU static pass #2 with CPU dynamic tail #1 (exception-safe wait)! */
         ov::Tensor in2(ov::element::f32, {1, 3, 960, 960}, const_cast<float *>(t2));
-        h->req_s.set_input_tensor(0, in2);
-        h->req_s.start_async();
+        lease.slot->req_s.set_input_tensor(0, in2);
+        lease.slot->req_s.start_async();
         int rc1 = -1;
         try {
-            for (size_t i = 0; i < n_br; i++) h->req_d.set_input_tensor(i, br1[i]);
-            h->req_d.infer();
-            rc1 = extract_ov_outputs(h->req_d, h->mask_stride, out1);
+            for (size_t i = 0; i < n_br; i++) lease.slot->req_d.set_input_tensor(i, br1[i]);
+            lease.slot->req_d.infer();
+            rc1 = extract_ov_outputs(lease.slot->req_d, h->mask_stride, out1);
         } catch (...) {
-            h->req_s.wait();
+            lease.slot->req_s.wait();
             throw;
         }
-        h->req_s.wait();
+        lease.slot->req_s.wait();
         if (rc1 != 0) return -1;
 
         for (size_t i = 0; i < n_br; i++) {
-            h->req_d.set_input_tensor(i, h->req_s.get_output_tensor(i));
+            lease.slot->req_d.set_input_tensor(i, lease.slot->req_s.get_output_tensor(i));
         }
-        try {
-            h->req_d.infer();
-            if (extract_ov_outputs(h->req_d, h->mask_stride, out2) == 0) return 0;
-        } catch (...) {
-        }
-        std::free(out1->dets); std::free(out1->labels); std::free(out1->masks);
-        memset(out1, 0, sizeof(*out1));
-        return -1;
+        lease.slot->req_d.infer();
+        if (extract_ov_outputs(lease.slot->req_d, h->mask_stride, out2) == 0) return 0;
     } catch (...) {
-        return -1;
     }
+    std::free(out1->dets); std::free(out1->labels); std::free(out1->masks);
+    memset(out1, 0, sizeof(*out1));
+    std::free(out2->dets); std::free(out2->labels); std::free(out2->masks);
+    memset(out2, 0, sizeof(*out2));
+    return -1;
 }
 
 void kp_ov_destroy(void *handle) {

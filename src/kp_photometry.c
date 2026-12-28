@@ -88,6 +88,25 @@ KP_API int kp_region_list_build(
         regs[i].x0 = s[0]; regs[i].y0 = s[1]; regs[i].x1 = s[2]; regs[i].y1 = s[3];
         regs[i].poly_offset = s[4]; regs[i].poly_count = s[5];
         regs[i].mask_offset = s[6]; regs[i].mask_w = s[7]; regs[i].mask_h = s[8];
+        if (regs[i].poly_count < 0) { free(regs); return -1; }
+        if (regs[i].poly_count > 0) {
+            if (regs[i].poly_offset < 0
+                || (int64_t)regs[i].poly_offset * 2LL + (int64_t)regs[i].poly_count * 2LL > (int64_t)poly_xy_len) {
+                free(regs);
+                return -1;
+            }
+        }
+        if (regs[i].mask_offset >= 0) {
+            if (regs[i].mask_w <= 0 || regs[i].mask_h <= 0
+                || regs[i].mask_w > KOMAPRESS_MAX_DIM || regs[i].mask_h > KOMAPRESS_MAX_DIM
+                || (int64_t)regs[i].mask_offset + (int64_t)regs[i].mask_w * (int64_t)regs[i].mask_h > (int64_t)masks_len) {
+                free(regs);
+                return -1;
+            }
+        } else if (regs[i].mask_offset < -1) {
+            free(regs);
+            return -1;
+        }
     }
     double *pbuf = NULL;
     if (poly_xy_len > 0) {
@@ -385,7 +404,8 @@ KP_API int kp_rasterize_poly_u8(
     for (int i = 0; i < n_pts; i++) {
         double px = poly_xy[i * 2];
         double py = poly_xy[i * 2 + 1];
-        if (!kp_is_finite_d(px) || !kp_is_finite_d(py)) {
+        if (!kp_is_finite_d(px) || !kp_is_finite_d(py)
+            || kp_abs_d(px) > 1e150 || kp_abs_d(py) > 1e150) {
             free(lx); free(ly); free(xs); free(xsl);
             return -1;
         }
@@ -408,8 +428,11 @@ KP_API int kp_rasterize_poly_u8(
                 }
                 double dy = yj - yi;
                 double t = (py - yi) / dy;
-                xs[nx] = xi + t * (xj - xi);
-                xsl[nx] = (xj - xi) / dy; /* dx/dy flips sign under horizontal mirror */
+                double x_int = xi + t * (xj - xi);
+                double sl = (xj - xi) / dy; /* dx/dy flips sign under horizontal mirror */
+                if (!kp_is_finite_d(x_int) || !kp_is_finite_d(sl)) continue;
+                xs[nx] = x_int;
+                xsl[nx] = sl;
                 nx++;
             }
         }
@@ -1228,13 +1251,19 @@ static int kp_otsu_ratio_gt_u128(
 /* Exact integer Otsu inter-class variance maximizer (affine-equivariant, D1-invariant,
  * overflow-free for ALL total <= INT_MAX, bit-identical across x86_64/ARM64/WASM32; verified in CBMC/Z3/diff tests). */
 int kp_otsu_threshold_hist_c(const int32_t *hist256, int64_t total) {
-    if (!hist256 || total <= 1) return 128;
+    if (!hist256 || total <= 1 || total > (int64_t)INT_MAX) return 128;
     uint64_t s_tot = 0ULL;
+    uint64_t h_sum = 0ULL;
     for (int v = 0; v < 256; v++) {
-        if (hist256[v] > 0) s_tot += (uint64_t)v * (uint64_t)hist256[v];
+        if (hist256[v] > 0) {
+            uint64_t c = (uint64_t)hist256[v];
+            h_sum += c;
+            s_tot += (uint64_t)v * c;
+        }
     }
+    if (h_sum <= 1ULL || h_sum > (uint64_t)INT_MAX) return 128;
     uint64_t w0 = 0ULL, s0 = 0ULL;
-    uint64_t u_tot = (uint64_t)total;
+    uint64_t u_tot = ((uint64_t)total <= h_sum) ? (uint64_t)total : h_sum;
     int best_lo = 128, best_hi = 128;
     int have_best = 0;
     uint64_t best_nh = 0ULL, best_nl = 0ULL, best_den = 1ULL;

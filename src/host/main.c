@@ -17,19 +17,19 @@
 
 #include "komapress.h"
 
-static void print_usage(void) {
-    fprintf(stderr,
+static void print_usage(FILE *fp) {
+    fprintf(fp,
         "komapress %s — Hybrid Neural-Symbolic Manga-to-E-Ink Engine (C11)\n\n"
         "Usage:\n"
         "  komapress encode <input1> [<input2> ...] -o <output.xtc> [options]\n"
         "  komapress inspect <volume.xtc|xtch> [--json]\n"
-        "  komapress audit <image> [--device SLUG] [--rtl|--ltr] [--json]\n"
+        "  komapress audit <image> [--device SLUG] [--model PATH] [--device-ml DEV] [--rtl|--ltr] [--json]\n"
         "  komapress devices\n"
         "  komapress version\n\n"
         "Encode Options:\n"
         "  -o, --output PATH          Output .xtc or .xtch volume path\n"
-        "  --device SLUG              Device preset (see `komapress devices`)\n"
-        "  --width N --height N       Explicit viewport pixels\n"
+        "  --device SLUG              Device preset (default: eego-a4; see `komapress devices`)\n"
+        "  --width N --height N       Explicit viewport pixels (clears preset bezel insets)\n"
         "  --bit-depth 1|2            1-bit XTG (default) or 2-bit XTH\n"
         "  --dither MODE              floyd|ostro|atkinson|hybrid|hybrid_ostro\n"
         "  --layout MODE              smart_panels|landscape_halves|whole\n"
@@ -42,12 +42,14 @@ static void print_usage(void) {
         "  --xth-levels L0,L1,L2,L3   Custom 4-level panel reflectance calibration\n"
         "  --rtl | --ltr              Reading direction (default: --rtl)\n"
         "  --title STR --author STR   Volume metadata\n"
-        "  --workers N                Parallel page worker threads (default: 4)\n"
+        "  --workers N                Parallel page worker threads (1..16, default: 4)\n"
+        "  --cache-dir DIR            Persistent chapter cache directory\n"
         "  --model PATH               RTMDet-Ins-960 ONNX model path\n"
         "  --device-ml AUTO|NPU|GPU|CPU  Hardware accelerator preference\n"
         "  --progress-bar             Stamp reading progress bar\n"
         "  --page-numbers             Stamp synthetic page numbers\n"
-        "  --skip-blank               Drop blank separator pages\n",
+        "  --skip-blank               Drop blank separator pages\n"
+        "  --                         End of options\n",
         KOMAPRESS_VERSION_STRING);
 }
 
@@ -114,11 +116,48 @@ static int parse_xth_levels(const char *s, float out4[4]) {
     return 0;
 }
 
-static const char *path_basename_c(const char *path) {
-    const char *s1 = strrchr(path, '/');
-    const char *s2 = strrchr(path, '\\');
-    const char *s = (s1 && s2) ? ((s1 > s2) ? s1 : s2) : (s1 ? s1 : s2);
-    return (s && s[1]) ? (s + 1) : path;
+static void path_chapter_title_c(const char *path, char *out, size_t cap) {
+    if (!path || !out || cap == 0u) return;
+    size_t len = strlen(path);
+    /* Strip trailing slashes/backslashes (e.g. "./ch01/" -> "ch01") */
+    while (len > 1u && (path[len - 1u] == '/' || path[len - 1u] == '\\')) len--;
+    size_t start = len;
+    while (start > 0u && path[start - 1u] != '/' && path[start - 1u] != '\\') start--;
+    size_t blen = len - start;
+    /* Strip known archive extensions (.cbz/.zip/.epub) cleanly for chapter titles */
+    if (blen > 4u) {
+        const char *tail4 = path + start + blen - 4u;
+        if ((tail4[0] == '.') && ((tolower((unsigned char)tail4[1]) == 'c' && tolower((unsigned char)tail4[2]) == 'b' && tolower((unsigned char)tail4[3]) == 'z')
+                                  || (tolower((unsigned char)tail4[1]) == 'z' && tolower((unsigned char)tail4[2]) == 'i' && tolower((unsigned char)tail4[3]) == 'p'))) {
+            blen -= 4u;
+        }
+    }
+    if (blen > 5u) {
+        const char *tail5 = path + start + blen - 5u;
+        if (tail5[0] == '.' && tolower((unsigned char)tail5[1]) == 'e' && tolower((unsigned char)tail5[2]) == 'p'
+            && tolower((unsigned char)tail5[3]) == 'u' && tolower((unsigned char)tail5[4]) == 'b') {
+            blen -= 5u;
+        }
+    }
+    if (blen == 0u) {
+        snprintf(out, cap, "%s", path);
+        return;
+    }
+    if (blen >= cap) blen = cap - 1u;
+    memcpy(out, path + start, blen);
+    out[blen] = '\0';
+}
+
+static int valid_ml_device_pref(const char *s) {
+    if (!s || !s[0]) return 0;
+    char up[32];
+    size_t n = strlen(s);
+    if (n >= sizeof(up)) return 0;
+    for (size_t i = 0; i < n; i++) up[i] = (char)toupper((unsigned char)s[i]);
+    up[n] = '\0';
+    return strcmp(up, "AUTO") == 0 || strcmp(up, "NPU") == 0
+        || strcmp(up, "GPU") == 0 || strcmp(up, "CPU") == 0
+        || strncmp(up, "GPU.", 4) == 0;
 }
 
 static int apply_device_preset(const char *slug, kp_config_t *cfg) {
@@ -131,6 +170,29 @@ static int apply_device_preset(const char *slug, kp_config_t *cfg) {
     cfg->height = p.height;
     for (int i = 0; i < 4; i++) cfg->bezel_insets[i] = p.bezel_insets[i];
     cfg->footer_corner_pad = p.footer_corner_pad;
+    /* Align packing zoom tier with physical display width (inches), matching Web Studio presets:
+     * <3.2" pocket/phone (CrossPoint, BOOX Palma), 3.2"-4.6" mid e-readers (Paperwhite/Libra),
+     * >=4.6" tankobon+ tablets (Kobo Sage, Kindle Scribe, reMarkable). */
+    double width_in = (p.ppi > 0) ? ((double)p.width / (double)p.ppi) : 2.3;
+    if (width_in >= 4.6) {
+        cfg->target_zoom = 1.18f;
+        cfg->max_zoom = 1.75f;
+        cfg->min_solo_ratio = 0.52f;
+        cfg->panel_gap = 10;
+        cfg->gamma = 1.04;
+    } else if (width_in >= 3.2) {
+        cfg->target_zoom = 1.32f;
+        cfg->max_zoom = 2.15f;
+        cfg->min_solo_ratio = 0.56f;
+        cfg->panel_gap = 10;
+        cfg->gamma = 1.04;
+    } else {
+        cfg->target_zoom = 1.48f;
+        cfg->max_zoom = 2.45f;
+        cfg->min_solo_ratio = 0.61f;
+        cfg->panel_gap = 12;
+        cfg->gamma = 1.06;
+    }
     return 0;
 }
 
@@ -171,9 +233,14 @@ static void print_json_escaped(const char *s) {
 static int cmd_inspect(int argc, char **argv) {
     const char *path = NULL;
     int as_json = 0;
+    int end_opts = 0;
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--json") == 0) as_json = 1;
-        else if (argv[i][0] == '-') {
+        if (!end_opts && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
+            printf("Usage: komapress inspect <volume.xtc|xtch> [--json]\n");
+            return 0;
+        } else if (!end_opts && strcmp(argv[i], "--") == 0) end_opts = 1;
+        else if (!end_opts && strcmp(argv[i], "--json") == 0) as_json = 1;
+        else if (!end_opts && argv[i][0] == '-') {
             fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
             return 1;
         } else if (!path) {
@@ -228,6 +295,7 @@ static int cmd_inspect(int argc, char **argv) {
 static int cmd_encode(int argc, char **argv) {
     kp_config_t cfg;
     kp_config_default(&cfg);
+    (void)apply_device_preset("eego-a4", &cfg);
     cfg.dither_mode = 4; /* hybrid_ostro */
 
     const char **inputs = (const char **)calloc((size_t)(argc > 0 ? argc : 1), sizeof(const char *));
@@ -236,51 +304,62 @@ static int cmd_encode(int argc, char **argv) {
     const char *output = NULL, *title = "Untitled", *author = "";
     const char *model_path = NULL, *ml_dev = NULL, *cache_dir = NULL;
     int workers = 4;
+    int custom_dims = 0;
+    int end_opts = 0;
 
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0) {
+        if (!end_opts && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
+            print_usage(stdout);
+            free(inputs);
+            return 0;
+        } else if (!end_opts && strcmp(argv[i], "--") == 0) {
+            end_opts = 1;
+        } else if (!end_opts && (strcmp(argv[i], "-o") == 0 || strcmp(argv[i], "--output") == 0)) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '%s' requires a value\n", argv[i]); free(inputs); return 1; }
             output = argv[++i];
-        } else if (strcmp(argv[i], "--device") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--device") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--device' requires a value\n"); free(inputs); return 1; }
             if (apply_device_preset(argv[++i], &cfg) != 0) { free(inputs); return 1; }
-        } else if (strcmp(argv[i], "--width") == 0) {
+            custom_dims = 0;
+        } else if (!end_opts && strcmp(argv[i], "--width") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--width' requires a value\n"); free(inputs); return 1; }
             if (parse_strict_int(argv[++i], 64, 8192, &cfg.width) != 0) {
                 fprintf(stderr, "Error: invalid --width (expected integer in 64..8192)\n"); free(inputs); return 1;
             }
-        } else if (strcmp(argv[i], "--height") == 0) {
+            custom_dims = 1;
+        } else if (!end_opts && strcmp(argv[i], "--height") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--height' requires a value\n"); free(inputs); return 1; }
             if (parse_strict_int(argv[++i], 64, 8192, &cfg.height) != 0) {
                 fprintf(stderr, "Error: invalid --height (expected integer in 64..8192)\n"); free(inputs); return 1;
             }
-        } else if (strcmp(argv[i], "--bit-depth") == 0) {
+            custom_dims = 1;
+        } else if (!end_opts && strcmp(argv[i], "--bit-depth") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--bit-depth' requires a value\n"); free(inputs); return 1; }
             if (parse_strict_int(argv[++i], 1, 2, &cfg.bit_depth) != 0) {
                 fprintf(stderr, "Error: invalid --bit-depth (expected 1 or 2)\n"); free(inputs); return 1;
             }
-        } else if (strcmp(argv[i], "--dither") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--dither") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--dither' requires a value\n"); free(inputs); return 1; }
             int dm = parse_dither_mode(argv[++i]);
             if (dm < 0) { fprintf(stderr, "Error: invalid dither mode\n"); free(inputs); return 1; }
             cfg.dither_mode = dm;
-        } else if (strcmp(argv[i], "--layout") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--layout") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--layout' requires a value\n"); free(inputs); return 1; }
             int lm = parse_layout_mode(argv[++i]);
             if (lm < 0) { fprintf(stderr, "Error: invalid layout mode\n"); free(inputs); return 1; }
             cfg.layout_mode = lm;
-        } else if (strcmp(argv[i], "--spread-mode") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--spread-mode") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--spread-mode' requires a value\n"); free(inputs); return 1; }
             int sm = parse_spread_mode(argv[++i]);
             if (sm < 0) { fprintf(stderr, "Error: invalid spread mode\n"); free(inputs); return 1; }
             cfg.spread_mode = sm;
             cfg.split_spreads = (sm != 1) ? 1 : 0;
-        } else if (strcmp(argv[i], "--keep-cover-upright") == 0) cfg.keep_cover_upright = 1;
-        else if (strcmp(argv[i], "--no-descreen") == 0) cfg.descreen_halftones = 0;
-        else if (strcmp(argv[i], "--no-flat-field") == 0) cfg.flat_field_illumination = 0;
-        else if (strcmp(argv[i], "--no-contrast-color") == 0) cfg.contrast_preserving_color = 0;
-        else if (strcmp(argv[i], "--typography-pack") == 0) cfg.typography_aware_pack = 1;
-        else if (strcmp(argv[i], "--xth-levels") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--keep-cover-upright") == 0) cfg.keep_cover_upright = 1;
+        else if (!end_opts && strcmp(argv[i], "--no-descreen") == 0) cfg.descreen_halftones = 0;
+        else if (!end_opts && strcmp(argv[i], "--no-flat-field") == 0) cfg.flat_field_illumination = 0;
+        else if (!end_opts && strcmp(argv[i], "--no-contrast-color") == 0) cfg.contrast_preserving_color = 0;
+        else if (!end_opts && strcmp(argv[i], "--typography-pack") == 0) cfg.typography_aware_pack = 1;
+        else if (!end_opts && strcmp(argv[i], "--xth-levels") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--xth-levels' requires a value\n"); free(inputs); return 1; }
             if (parse_xth_levels(argv[++i], cfg.xth_levels) != 0) {
                 fprintf(stderr, "Error: invalid --xth-levels (expected strictly increasing L0<L1<L2<L3 in 0..255)\n");
@@ -288,53 +367,81 @@ static int cmd_encode(int argc, char **argv) {
                 return 1;
             }
             cfg.has_xth_levels = 1;
-        } else if (strcmp(argv[i], "--rtl") == 0) cfg.rtl = 1;
-        else if (strcmp(argv[i], "--ltr") == 0) cfg.rtl = 0;
-        else if (strcmp(argv[i], "--title") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--rtl") == 0) cfg.rtl = 1;
+        else if (!end_opts && strcmp(argv[i], "--ltr") == 0) cfg.rtl = 0;
+        else if (!end_opts && strcmp(argv[i], "--title") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--title' requires a value\n"); free(inputs); return 1; }
             title = argv[++i];
-        } else if (strcmp(argv[i], "--author") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--author") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--author' requires a value\n"); free(inputs); return 1; }
             author = argv[++i];
-        } else if (strcmp(argv[i], "--workers") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--workers") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--workers' requires a value\n"); free(inputs); return 1; }
-            if (parse_strict_int(argv[++i], 1, 64, &workers) != 0) {
-                fprintf(stderr, "Error: invalid --workers (expected integer in 1..64)\n"); free(inputs); return 1;
+            if (parse_strict_int(argv[++i], 1, 16, &workers) != 0) {
+                fprintf(stderr, "Error: invalid --workers (expected integer in 1..16)\n"); free(inputs); return 1;
             }
-        } else if (strcmp(argv[i], "--model") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--model") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--model' requires a value\n"); free(inputs); return 1; }
             model_path = argv[++i];
-        } else if (strcmp(argv[i], "--device-ml") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--device-ml") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--device-ml' requires a value\n"); free(inputs); return 1; }
             ml_dev = argv[++i];
-        } else if (strcmp(argv[i], "--cache-dir") == 0) {
+            if (!valid_ml_device_pref(ml_dev)) {
+                fprintf(stderr, "Error: invalid --device-ml '%s' (expected AUTO|NPU|GPU|CPU)\n", ml_dev);
+                free(inputs);
+                return 1;
+            }
+        } else if (!end_opts && strcmp(argv[i], "--cache-dir") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: option '--cache-dir' requires a value\n"); free(inputs); return 1; }
             cache_dir = argv[++i];
-        } else if (strcmp(argv[i], "--progress-bar") == 0) cfg.progress_bar = 1;
-        else if (strcmp(argv[i], "--page-numbers") == 0) cfg.page_numbers = 1;
-        else if (strcmp(argv[i], "--skip-blank") == 0) cfg.skip_blank_pages = 1;
-        else if (argv[i][0] != '-') inputs[n_inputs++] = argv[i];
+        } else if (!end_opts && strcmp(argv[i], "--progress-bar") == 0) cfg.progress_bar = 1;
+        else if (!end_opts && strcmp(argv[i], "--page-numbers") == 0) cfg.page_numbers = 1;
+        else if (!end_opts && strcmp(argv[i], "--skip-blank") == 0) cfg.skip_blank_pages = 1;
+        else if (end_opts || argv[i][0] != '-') inputs[n_inputs++] = argv[i];
         else { fprintf(stderr, "Error: unknown option '%s'\n", argv[i]); free(inputs); return 1; }
+    }
+    if (custom_dims) {
+        for (int k = 0; k < 4; k++) cfg.bezel_insets[k] = 0;
+        cfg.footer_corner_pad = 0;
     }
     if (n_inputs <= 0 || !output) {
         fprintf(stderr, "Error: `komapress encode` requires <input> [...] and -o <output>\n");
         free(inputs);
         return 1;
     }
+    if (cfg.has_xth_levels && cfg.bit_depth == 1) {
+        fprintf(stderr, "[komapress] Warning: --xth-levels only applies to --bit-depth 2 (.xtch); ignored for 1-bit .xtc\n");
+    }
+    {
+        size_t olen = strlen(output);
+        if (olen >= 5u && tolower((unsigned char)output[olen - 5u]) == '.'
+            && tolower((unsigned char)output[olen - 4u]) == 'x'
+            && tolower((unsigned char)output[olen - 3u]) == 't'
+            && tolower((unsigned char)output[olen - 2u]) == 'c'
+            && tolower((unsigned char)output[olen - 1u]) == 'h'
+            && cfg.bit_depth == 1) {
+            fprintf(stderr, "[komapress] Warning: writing 1-bit XTC to '.xtch' path (pass --bit-depth 2 for 2-bit XTCH)\n");
+        }
+    }
 
     kp_rtmdet_t *det = kp_rtmdet_create(model_path, ml_dev, NULL, workers, 1);
     if (det) {
         fprintf(stderr, "[komapress] Hybrid engine active (%s)\n", kp_rtmdet_device_name(det));
+    } else if (model_path) {
+        fprintf(stderr, "Error: explicitly requested --model '%s' failed to load or verify\n", model_path);
+        free(inputs);
+        return 1;
     } else {
         fprintf(stderr, "[komapress] Neural weights/OpenVINO unavailable; running symbolic C11 engine\n");
     }
 
     kp_blob_list_t *ch_blobs = (kp_blob_list_t *)calloc((size_t)n_inputs, sizeof(kp_blob_list_t));
+    char (*ch_name_bufs)[128] = (char (*)[128])calloc((size_t)n_inputs, 128u);
     const char **ch_names = (const char **)calloc((size_t)n_inputs, sizeof(const char *));
     int *ch_counts = (int *)calloc((size_t)n_inputs, sizeof(int));
-    if (!ch_blobs || !ch_names || !ch_counts) {
+    if (!ch_blobs || !ch_name_bufs || !ch_names || !ch_counts) {
         kp_rtmdet_destroy(det);
-        free(ch_blobs); free(ch_names); free(ch_counts); free(inputs);
+        free(ch_blobs); free(ch_name_bufs); free(ch_names); free(ch_counts); free(inputs);
         return 1;
     }
 
@@ -347,7 +454,12 @@ static int cmd_encode(int argc, char **argv) {
             enc_ok = 0;
             break;
         }
-        ch_names[ci] = (n_inputs == 1) ? title : path_basename_c(inputs[ci]);
+        if (n_inputs == 1) {
+            ch_names[ci] = title;
+        } else {
+            path_chapter_title_c(inputs[ci], ch_name_bufs[ci], 128u);
+            ch_names[ci] = ch_name_bufs[ci];
+        }
         ch_counts[ci] = ch_blobs[ci].count;
         total_blobs += ch_blobs[ci].count;
     }
@@ -355,7 +467,7 @@ static int cmd_encode(int argc, char **argv) {
 
     if (!enc_ok || total_blobs <= 0) {
         for (int ci = 0; ci < n_inputs; ci++) kp_blob_list_free(&ch_blobs[ci]);
-        free(ch_blobs); free(ch_names); free(ch_counts); free(inputs);
+        free(ch_blobs); free(ch_name_bufs); free(ch_names); free(ch_counts); free(inputs);
         return 1;
     }
 
@@ -365,7 +477,7 @@ static int cmd_encode(int argc, char **argv) {
     if (!ptrs || !sizes || !rots) {
         free(ptrs); free(sizes); free(rots);
         for (int ci = 0; ci < n_inputs; ci++) kp_blob_list_free(&ch_blobs[ci]);
-        free(ch_blobs); free(ch_names); free(ch_counts); free(inputs);
+        free(ch_blobs); free(ch_name_bufs); free(ch_names); free(ch_counts); free(inputs);
         return 1;
     }
     int pos = 0;
@@ -380,14 +492,17 @@ static int cmd_encode(int argc, char **argv) {
 
     int tot_pages = 0;
     int64_t tot_bytes = 0;
+    errno = 0;
     int rc = kp_xtc_build_file(output, title, author, "komapress", "en",
                                ch_names, ch_counts, n_inputs, ptrs, sizes, rots, total_blobs,
                                &cfg, &tot_pages, &tot_bytes);
+    int save_errno = errno;
     free(ptrs); free(sizes); free(rots);
     for (int ci = 0; ci < n_inputs; ci++) kp_blob_list_free(&ch_blobs[ci]);
-    free(ch_blobs); free(ch_names); free(ch_counts); free(inputs);
+    free(ch_blobs); free(ch_name_bufs); free(ch_names); free(ch_counts); free(inputs);
     if (rc != 0) {
-        fprintf(stderr, "Error: failed to write '%s'\n", output);
+        if (save_errno != 0) fprintf(stderr, "Error: failed to write '%s': %s\n", output, strerror(save_errno));
+        else fprintf(stderr, "Error: failed to write '%s'\n", output);
         return 1;
     }
     printf("Wrote %s (%d pages, %.1f KiB)\n", output, tot_pages, (double)tot_bytes / 1024.0);
@@ -407,23 +522,33 @@ static int cli_rtmdet_detect_cb(
 static int cmd_audit(int argc, char **argv) {
     kp_config_t cfg;
     kp_config_default(&cfg);
+    (void)apply_device_preset("eego-a4", &cfg);
     cfg.dither_mode = 4;
     const char *path = NULL, *model_path = NULL, *ml_dev = NULL;
     int as_json = 0;
+    int end_opts = 0;
     for (int i = 2; i < argc; i++) {
-        if (strcmp(argv[i], "--json") == 0) as_json = 1;
-        else if (strcmp(argv[i], "--device") == 0) {
+        if (!end_opts && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
+            printf("Usage: komapress audit <image> [--device SLUG] [--model PATH] [--device-ml DEV] [--rtl|--ltr] [--json]\n");
+            return 0;
+        } else if (!end_opts && strcmp(argv[i], "--") == 0) end_opts = 1;
+        else if (!end_opts && strcmp(argv[i], "--json") == 0) as_json = 1;
+        else if (!end_opts && strcmp(argv[i], "--device") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: --device requires an argument\n"); return 1; }
             if (apply_device_preset(argv[++i], &cfg) != 0) return 1;
-        } else if (strcmp(argv[i], "--model") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--model") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: --model requires an argument\n"); return 1; }
             model_path = argv[++i];
-        } else if (strcmp(argv[i], "--device-ml") == 0) {
+        } else if (!end_opts && strcmp(argv[i], "--device-ml") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: --device-ml requires an argument\n"); return 1; }
             ml_dev = argv[++i];
-        } else if (strcmp(argv[i], "--rtl") == 0) cfg.rtl = 1;
-        else if (strcmp(argv[i], "--ltr") == 0) cfg.rtl = 0;
-        else if (argv[i][0] == '-') {
+            if (!valid_ml_device_pref(ml_dev)) {
+                fprintf(stderr, "Error: invalid --device-ml '%s' (expected AUTO|NPU|GPU|CPU)\n", ml_dev);
+                return 1;
+            }
+        } else if (!end_opts && strcmp(argv[i], "--rtl") == 0) cfg.rtl = 1;
+        else if (!end_opts && strcmp(argv[i], "--ltr") == 0) cfg.rtl = 0;
+        else if (!end_opts && argv[i][0] == '-') {
             fprintf(stderr, "Error: unknown option '%s'\n", argv[i]);
             return 1;
         } else if (!path) {
@@ -433,20 +558,23 @@ static int cmd_audit(int argc, char **argv) {
             return 1;
         }
     }
-    if (!path) { fprintf(stderr, "Usage: komapress audit <image> [--device SLUG] [--model PATH] [--json]\n"); return 1; }
+    if (!path) { fprintf(stderr, "Usage: komapress audit <image> [--device SLUG] [--model PATH] [--device-ml DEV] [--rtl|--ltr] [--json]\n"); return 1; }
 
     FILE *fp = fopen(path, "rb");
     if (!fp) { fprintf(stderr, "Error: cannot open '%s'\n", path); return 1; }
     struct stat st;
     if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0
-        || (uint64_t)st.st_size > 256ULL * 1024ULL * 1024ULL) {
+        || (uint64_t)st.st_size > 128ULL * 1024ULL * 1024ULL) {
         fclose(fp);
-        fprintf(stderr, "Error: '%s' is not a readable regular image file\n", path);
+        fprintf(stderr, "Error: '%s' is not a readable regular image file (max 128 MiB)\n", path);
         return 1;
     }
     size_t sz = (size_t)st.st_size;
     uint8_t *raw = (uint8_t *)malloc(sz);
-    if (!raw || fread(raw, 1u, sz, fp) != sz) { free(raw); fclose(fp); return 1; }
+    if (!raw || fread(raw, 1u, sz, fp) != sz) {
+        fprintf(stderr, "Error: failed to read '%s'\n", path);
+        free(raw); fclose(fp); return 1;
+    }
     fclose(fp);
 
     uint8_t *gray = NULL;
@@ -456,6 +584,11 @@ static int cmd_audit(int argc, char **argv) {
     if (drc != 0) { fprintf(stderr, "Error: failed to decode '%s'\n", path); return 1; }
 
     kp_rtmdet_t *det = kp_rtmdet_create(model_path, ml_dev, NULL, 4, 1);
+    if (!det && model_path) {
+        fprintf(stderr, "Error: explicitly requested --model '%s' failed to load or verify\n", model_path);
+        free(gray);
+        return 1;
+    }
     kp_page_audit_t reps[4];
     int n = kp_audit_page_with_detector_u8(
         gray, w, h, &cfg, 0, 0,
@@ -478,7 +611,11 @@ static int cmd_audit(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) { print_usage(); return 1; }
+    if (argc < 2) { print_usage(stderr); return 1; }
+    if (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "help") == 0) {
+        print_usage(stdout);
+        return 0;
+    }
     if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
         if (argc > 2) { fprintf(stderr, "Error: unexpected argument '%s'\n", argv[2]); return 1; }
         printf("komapress %s\n", KOMAPRESS_VERSION_STRING);
@@ -491,6 +628,6 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "inspect") == 0) return cmd_inspect(argc, argv);
     if (strcmp(argv[1], "encode") == 0) return cmd_encode(argc, argv);
     if (strcmp(argv[1], "audit") == 0) return cmd_audit(argc, argv);
-    print_usage();
+    print_usage(stderr);
     return 1;
 }

@@ -33,7 +33,9 @@
 
 #define KP_MAX_IMAGE_FILE_BYTES (128ULL * 1024ULL * 1024ULL)
 #define KP_MAX_DECODE_PIXELS    (64ULL * 1024ULL * 1024ULL)
-#define KP_CACHE_MAGIC          "KPC9"
+#define KP_CACHE_MAGIC          "KP10"
+
+extern const char *kp_rtmdet_cache_id(const kp_rtmdet_t *det);
 
 /* =========================================================================
  * Natural Sort Comparator (Zero Allocation)
@@ -127,9 +129,13 @@ typedef struct {
     size_t pos;
 } kp_png_mem_t;
 
+static void kp_png_warn_noop(png_structp png_ptr, png_const_charp msg) {
+    (void)png_ptr; (void)msg;
+}
+
 static void kp_png_read_cb(png_structp png_ptr, png_bytep out, png_size_t count) {
     kp_png_mem_t *st = (kp_png_mem_t *)png_get_io_ptr(png_ptr);
-    if (!st || st->pos + count > st->len) png_error(png_ptr, "PNG truncated");
+    if (!st || count > st->len - st->pos) png_error(png_ptr, "PNG truncated");
     memcpy(out, st->data + st->pos, count);
     st->pos += count;
 }
@@ -137,10 +143,16 @@ static void kp_png_read_cb(png_structp png_ptr, png_bytep out, png_size_t count)
 static int decode_png_mem(
     const uint8_t *data, size_t len, int contrast_color, uint8_t **out_gray, int *out_w, int *out_h
 ) {
-    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, kp_png_warn_noop);
     if (!png) return -1;
     png_infop info = png_create_info_struct(png);
     if (!info) { png_destroy_read_struct(&png, NULL, NULL); return -1; }
+#ifdef PNG_SET_CHUNK_MALLOC_LIMIT_SUPPORTED
+    png_set_chunk_malloc_max(png, 8u * 1024u * 1024u);
+#endif
+#ifdef PNG_SET_CHUNK_CACHE_LIMIT_SUPPORTED
+    png_set_chunk_cache_max(png, 64u);
+#endif
 
     uint8_t *volatile img_buf = NULL;
     png_bytep *volatile rows = NULL;
@@ -177,7 +189,7 @@ static int decode_png_mem(
 
     int ch = (int)png_get_channels(png, info);
     size_t rowbytes = png_get_rowbytes(png, info);
-    if ((ch != 1 && ch != 3 && ch != 4) || rowbytes < (size_t)pw * (size_t)ch) {
+    if ((ch != 1 && ch != 3 && ch != 4) || rowbytes != (size_t)pw * (size_t)ch) {
         png_destroy_read_struct(&png, &info, NULL);
         return -1;
     }
@@ -214,16 +226,19 @@ static int decode_jpeg_mem(
     const uint8_t *data, size_t len, int contrast_color, uint8_t **out_gray, int *out_w, int *out_h
 ) {
     struct jpeg_decompress_struct cinfo;
+    memset(&cinfo, 0, sizeof(cinfo));
     struct kp_jpeg_err_t jerr;
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = kp_jpeg_error_exit;
     uint8_t *volatile rgb = NULL;
+    int volatile cinfo_ready = 0;
     if (setjmp(jerr.jbuf)) {
         free(rgb);
-        jpeg_destroy_decompress(&cinfo);
+        if (cinfo_ready) jpeg_destroy_decompress(&cinfo);
         return -1;
     }
     jpeg_create_decompress(&cinfo);
+    cinfo_ready = 1;
     jpeg_mem_src(&cinfo, (const unsigned char *)data, (unsigned long)len);
     if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
         jpeg_destroy_decompress(&cinfo);
@@ -236,6 +251,7 @@ static int decode_jpeg_mem(
     }
     int is_cmyk = (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK
                    || cinfo.num_components == 4);
+    int adobe_inverted = (cinfo.saw_Adobe_marker || cinfo.jpeg_color_space == JCS_YCCK) ? 1 : 0;
     if (cinfo.num_components == 1) cinfo.out_color_space = JCS_GRAYSCALE;
     else if (is_cmyk) cinfo.out_color_space = JCS_CMYK;
     else cinfo.out_color_space = JCS_RGB;
@@ -249,24 +265,27 @@ static int decode_jpeg_mem(
         return -1;
     }
     size_t stride = (size_t)w * (size_t)ch;
-    rgb = (uint8_t *)malloc((size_t)h * stride);
+    rgb = (uint8_t *)calloc((size_t)h, stride);
     if (!rgb) { jpeg_destroy_decompress(&cinfo); return -1; }
     while (cinfo.output_scanline < cinfo.output_height) {
         JSAMPROW row = rgb + (size_t)cinfo.output_scanline * stride;
-        jpeg_read_scanlines(&cinfo, &row, 1);
+        if (jpeg_read_scanlines(&cinfo, &row, 1) != 1u) break;
     }
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
 
     uint8_t *gray = NULL;
     if (ch == 4) {
-        /* Standard Adobe inverted CMYK/YCCK -> RGB conversion before decolorization */
+        /* Handle BOTH Adobe-inverted CMYK/YCCK (0=ink, 255=white) and standard non-Adobe CMYK (0=white, 255=ink) */
         size_t np = (size_t)w * (size_t)h;
         uint8_t *conv = (uint8_t *)malloc(np * 3u);
         if (conv) {
             for (size_t i = 0; i < np; i++) {
                 uint32_t c = rgb[i * 4u + 0u], m = rgb[i * 4u + 1u];
                 uint32_t y = rgb[i * 4u + 2u], k = rgb[i * 4u + 3u];
+                if (!adobe_inverted) {
+                    c = 255u - c; m = 255u - m; y = 255u - y; k = 255u - k;
+                }
                 conv[i * 3u + 0u] = (uint8_t)((c * k + 127u) / 255u);
                 conv[i * 3u + 1u] = (uint8_t)((m * k + 127u) / 255u);
                 conv[i * 3u + 2u] = (uint8_t)((y * k + 127u) / 255u);
@@ -301,7 +320,7 @@ static void init_webp_dl(void) {
         "libwebp.dylib",
     };
 #else
-    static const char *LIBS[] = {"libwebp.so.7", "libwebp.so", "libwebp.dylib"};
+    static const char *LIBS[] = {"libwebp.so.7", "libwebp.so.6", "libwebp.so"};
 #endif
     for (size_t i = 0; i < sizeof(LIBS) / sizeof(LIBS[0]); i++) {
         void *h = dlopen(LIBS[i], RTLD_NOW | RTLD_LOCAL);
@@ -309,10 +328,10 @@ static void init_webp_dl(void) {
         kp_webp_get_info_fn gi = (kp_webp_get_info_fn)(uintptr_t)dlsym(h, "WebPGetInfo");
         kp_webp_decode_rgba_fn d = (kp_webp_decode_rgba_fn)(uintptr_t)dlsym(h, "WebPDecodeRGBA");
         kp_webp_free_fn f = (kp_webp_free_fn)(uintptr_t)dlsym(h, "WebPFree");
-        if (gi && d) {
+        if (gi && d && f) {
             g_webp_get_info = gi;
             g_webp_decode_rgba = d;
-            g_webp_free = f ? f : free;
+            g_webp_free = f;
             return;
         }
         dlclose(h);
@@ -372,7 +391,8 @@ static int decode_pnm_mem(
         vals[k] = v;
     }
     if (p >= len || !isspace(data[p])) return -1;
-    p++;
+    if (data[p] == '\r' && p + 1u < len && data[p + 1u] == '\n') p += 2u;
+    else p++;
     int w = vals[0], h = vals[1], maxv = vals[2];
     if (!valid_dims(w, h) || maxv != 255 || (uint64_t)w * (uint64_t)h > KP_MAX_DECODE_PIXELS) return -1;
     size_t need = (size_t)w * (size_t)h * (size_t)ch;
@@ -515,11 +535,21 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len) {
 
 static int is_safe_zip_path_only(const char *name) {
     if (!name[0] || name[0] == '/' || name[0] == '\\') return 0;
-    if (strstr(name, "..") != NULL) return 0;
-    if (strncmp(name, "__MACOSX/", 9) == 0) return 0;
-    const char *base = strrchr(name, '/');
-    base = base ? (base + 1) : name;
-    if (base[0] == '.' || base[0] == '\0') return 0;
+    /* Reject path traversal segments (".."), __MACOSX metadata dirs, and hidden dotfiles
+     * while preserving legitimate filenames containing ".." (e.g. "012..013.jpg")! */
+    const char *seg = name;
+    for (;;) {
+        const char *sep = seg;
+        while (*sep && *sep != '/' && *sep != '\\') sep++;
+        size_t slen = (size_t)(sep - seg);
+        if (slen == 2u && seg[0] == '.' && seg[1] == '.') return 0;
+        if (slen == 8u && memcmp(seg, "__MACOSX", 8u) == 0) return 0;
+        if (*sep == '\0') {
+            if (slen == 0u || seg[0] == '.') return 0;
+            break;
+        }
+        seg = sep + 1;
+    }
     return 1;
 }
 
@@ -543,6 +573,7 @@ static int is_epub_ext(const char *path) {
 static int zip_extract_entry(
     const uint8_t *zbuf, size_t zlen,
     uint64_t lfh_off, uint16_t method, uint64_t comp_sz, uint64_t uncomp_sz,
+    uint32_t expected_crc, int check_crc,
     uint8_t **out_raw
 ) {
     *out_raw = NULL;
@@ -573,6 +604,10 @@ static int zip_extract_entry(
     } else {
         free(raw);
         return -1;
+    }
+    if (check_crc) {
+        uint32_t got_crc = (uint32_t)crc32(0UL, raw, (uInt)uncomp_sz);
+        if (got_crc != expected_crc) { free(raw); return -1; }
     }
     *out_raw = raw;
     return 0;
@@ -660,9 +695,20 @@ static const char *xml_next_tag(const char *p) {
     return NULL;
 }
 
+static int strcasecmp_ascii(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+
 static int xml_tag_match(const char *tag, const char *name) {
     size_t nlen = strlen(name);
-    if (strncmp(tag, name, nlen) != 0) return 0;
+    for (size_t i = 0; i < nlen; i++) {
+        if (!tag[i] || tolower((unsigned char)tag[i]) != tolower((unsigned char)name[i])) return 0;
+    }
     char c = tag[nlen];
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '/' || c == '>';
 }
@@ -682,6 +728,50 @@ static const char *xml_tag_end(const char *tag) {
         p++;
     }
     return NULL;
+}
+
+static void xml_unescape_into(const char *vs, const char *ve, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    size_t o = 0u;
+    const char *p = vs;
+    while (p < ve && o + 1u < cap) {
+        if (*p == '&') {
+            const char *semi = p + 1;
+            while (semi < ve && semi - p <= 10 && *semi != ';' && *semi != '&') semi++;
+            if (semi < ve && *semi == ';') {
+                size_t elen = (size_t)(semi - (p + 1));
+                if (elen == 3u && memcmp(p + 1, "amp", 3u) == 0) { out[o++] = '&'; p = semi + 1; continue; }
+                if (elen == 2u && memcmp(p + 1, "lt", 2u) == 0) { out[o++] = '<'; p = semi + 1; continue; }
+                if (elen == 2u && memcmp(p + 1, "gt", 2u) == 0) { out[o++] = '>'; p = semi + 1; continue; }
+                if (elen == 4u && memcmp(p + 1, "quot", 4u) == 0) { out[o++] = '"'; p = semi + 1; continue; }
+                if (elen == 4u && memcmp(p + 1, "apos", 4u) == 0) { out[o++] = '\''; p = semi + 1; continue; }
+                if (elen >= 2u && p[1] == '#') {
+                    uint32_t cp = 0u;
+                    int ok = 1;
+                    if (p[2] == 'x' || p[2] == 'X') {
+                        if (elen < 3u) ok = 0;
+                        for (size_t k = 3u; k < elen + 1u && ok; k++) {
+                            int h = hex_nibble(p[k]);
+                            if (h < 0 || cp > 0x10FFFFu) ok = 0;
+                            else cp = (cp << 4) | (uint32_t)h;
+                        }
+                    } else {
+                        for (size_t k = 2u; k < elen + 1u && ok; k++) {
+                            if (p[k] < '0' || p[k] > '9' || cp > 0x10FFFFu) ok = 0;
+                            else cp = cp * 10u + (uint32_t)(p[k] - '0');
+                        }
+                    }
+                    if (ok && cp > 0u && cp < 0x80u) {
+                        out[o++] = (char)cp;
+                        p = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out[o++] = *p++;
+    }
+    out[o] = '\0';
 }
 
 static const char *find_xml_attr(const char *tag, const char *tag_end, const char *attr, char *out, size_t cap) {
@@ -705,7 +795,7 @@ static const char *find_xml_attr(const char *tag, const char *tag_end, const cha
         p++; /* skip '=' */
         while (p < tag_end && isspace((unsigned char)*p)) p++;
         if (p >= tag_end) break;
-        const char *vs = p, *ve = p;
+        const char *vs, *ve;
         if (*p == '"' || *p == '\'') {
             char quote = *p++;
             vs = p;
@@ -718,12 +808,15 @@ static const char *find_xml_attr(const char *tag, const char *tag_end, const cha
             while (p < tag_end && !isspace((unsigned char)*p) && *p != '/' && *p != '>') p++;
             ve = p;
         }
-        if ((size_t)(ne - ns) == alen && memcmp(ns, attr, alen) == 0) {
-            size_t vlen = (size_t)(ve - vs);
-            if (vlen >= cap) vlen = cap - 1u;
-            memcpy(out, vs, vlen);
-            out[vlen] = '\0';
-            return out;
+        if ((size_t)(ne - ns) == alen) {
+            int match = 1;
+            for (size_t k = 0; k < alen; k++) {
+                if (tolower((unsigned char)ns[k]) != tolower((unsigned char)attr[k])) { match = 0; break; }
+            }
+            if (match) {
+                xml_unescape_into(vs, ve, out, cap);
+                return out;
+            }
         }
     }
     return NULL;
@@ -732,6 +825,7 @@ static const char *find_xml_attr(const char *tag, const char *tag_end, const cha
 typedef struct {
     char name[1024];
     uint16_t method;
+    uint32_t crc;
     uint64_t comp_sz;
     uint64_t uncomp_sz;
     uint64_t lfh_off;
@@ -741,10 +835,12 @@ static uint8_t *zip_find_text_member(
     const uint8_t *zbuf, size_t zlen, const kp_zip_meta_t *metas, int n_meta, const char *target, size_t *out_len
 ) {
     for (int i = 0; i < n_meta; i++) {
-        if (strcmp(metas[i].name, target) == 0 && metas[i].uncomp_sz > 0 && metas[i].uncomp_sz <= 2u * 1024u * 1024u) {
+        const char *mn = metas[i].name;
+        if (mn[0] == '.' && mn[1] == '/') mn += 2;
+        if (strcasecmp_ascii(mn, target) == 0 && metas[i].uncomp_sz > 0 && metas[i].uncomp_sz <= 2u * 1024u * 1024u) {
             uint8_t *raw = NULL;
             if (zip_extract_entry(zbuf, zlen, metas[i].lfh_off, metas[i].method,
-                                  metas[i].comp_sz, metas[i].uncomp_sz, &raw) == 0) {
+                                  metas[i].comp_sz, metas[i].uncomp_sz, metas[i].crc, 1, &raw) == 0) {
                 uint8_t *txt = (uint8_t *)realloc(raw, (size_t)metas[i].uncomp_sz + 1u);
                 if (!txt) { free(raw); return NULL; }
                 txt[metas[i].uncomp_sz] = '\0';
@@ -811,21 +907,27 @@ static void reorder_epub_images_by_spine(
     }
 
     int *rank = (int *)malloc((size_t)out->count * sizeof(int));
-    if (rank) {
+    uint8_t *visited_mi = (uint8_t *)calloc((size_t)kp_max_i(1, n_mi), 1u);
+    if (rank && visited_mi) {
         for (int i = 0; i < out->count; i++) rank[i] = 1000000000;
         int cur_rank = 0;
+        int n_itemrefs = 0;
         p = (const char *)opf;
-        while ((p = xml_next_tag(p)) != NULL) {
+        /* Cap itemref count and deduplicate manifest items to prevent quadratic XHTML re-inflation DoS */
+        while ((p = xml_next_tag(p)) != NULL && n_itemrefs < 4096) {
             const char *pe = xml_tag_end(p);
             if (!pe) break;
             if (!xml_tag_match(p, "<itemref")) { p = pe + 1; continue; }
+            n_itemrefs++;
             char idref[128] = "";
             if (find_xml_attr(p, pe, "idref", idref, sizeof(idref))) {
-                const char *href = NULL;
+                int midx = -1;
                 for (int m = 0; m < n_mi; m++) {
-                    if (strcmp(mitems[m].id, idref) == 0) { href = mitems[m].href; break; }
+                    if (strcmp(mitems[m].id, idref) == 0) { midx = m; break; }
                 }
-                if (href) {
+                if (midx >= 0 && !visited_mi[midx]) {
+                    visited_mi[midx] = 1u;
+                    const char *href = mitems[midx].href;
                     if (has_image_ext(href)) {
                         for (int k = 0; k < out->count; k++) {
                             if (rank[k] == 1000000000 && strcmp(out->items[k].name, href) == 0) {
@@ -889,8 +991,9 @@ static void reorder_epub_images_by_spine(
                 rank[j + 1] = kr;
             }
         }
-        free(rank);
     }
+    free(visited_mi);
+    free(rank);
     free(mitems);
     free(opf);
 }
@@ -939,6 +1042,7 @@ static int read_cbz_images(const char *path, kp_img_list_t *out) {
         if (rd_u32(zbuf + pos) != 0x02014b50u) break;
         uint16_t flags = rd_u16(zbuf + pos + 8);
         uint16_t method = rd_u16(zbuf + pos + 10);
+        uint32_t cd_crc = rd_u32(zbuf + pos + 16);
         uint64_t comp_sz = rd_u32(zbuf + pos + 20);
         uint64_t uncomp_sz = rd_u32(zbuf + pos + 24);
         uint16_t nlen = rd_u16(zbuf + pos + 28);
@@ -966,11 +1070,12 @@ static int read_cbz_images(const char *path, kp_img_list_t *out) {
             }
         }
 
-        char name[1024];
-        size_t cp = (nlen < sizeof(name) - 1u) ? (size_t)nlen : (sizeof(name) - 1u);
-        memcpy(name, zbuf + pos + 46u, cp);
-        name[cp] = '\0';
+        const uint8_t *raw_name = zbuf + pos + 46u;
         pos = next_pos;
+        if (nlen == 0u || nlen >= 1024u || memchr(raw_name, '\0', (size_t)nlen) != NULL) continue;
+        char name[1024];
+        memcpy(name, raw_name, (size_t)nlen);
+        name[nlen] = '\0';
 
         if (flags & 1u) continue;
         if (is_epub && is_safe_zip_path_only(name) && !has_image_ext(name)) {
@@ -982,6 +1087,7 @@ static int read_cbz_images(const char *path, kp_img_list_t *out) {
             if (n_meta < cap_meta) {
                 snprintf(metas[n_meta].name, sizeof(metas[n_meta].name), "%s", name);
                 metas[n_meta].method = method;
+                metas[n_meta].crc = cd_crc;
                 metas[n_meta].comp_sz = comp_sz;
                 metas[n_meta].uncomp_sz = uncomp_sz;
                 metas[n_meta].lfh_off = lfh_off;
@@ -995,9 +1101,10 @@ static int read_cbz_images(const char *path, kp_img_list_t *out) {
             free(metas); free(zbuf); img_list_free(out); return -1;
         }
         uint8_t *raw = NULL;
-        int erc = zip_extract_entry(zbuf, zlen, lfh_off, method, comp_sz, uncomp_sz, &raw);
-        if (erc == -2) { free(metas); free(zbuf); img_list_free(out); return -1; }
-        if (erc != 0) continue;
+        int erc = zip_extract_entry(zbuf, zlen, lfh_off, method, comp_sz, uncomp_sz, cd_crc, 1, &raw);
+        if (erc != 0) {
+            free(metas); free(zbuf); img_list_free(out); return -1;
+        }
 
         total_uncomp += uncomp_sz;
         if (img_list_push(out, name, raw, (size_t)uncomp_sz) != 0) {
@@ -1194,16 +1301,16 @@ static void walk_dir_sig(
 static int compute_chapter_cache_key(
     const char *source_path, const kp_config_t *cfg, const kp_rtmdet_t *det, int is_first_chapter, char out_key[33]
 ) {
-    char sig[256];
+    char sig[512];
     if (kp_config_cache_signature(cfg, sig, (int)sizeof(sig)) < 0) return -1;
     uint64_t h1 = 14695981039346656037ULL;
     uint64_t h2 = 0x9e3779b97f4a7c15ULL;
     h1 = fnv1a_update(h1, sig, strlen(sig));
     h2 = fnv1a_update(h2, sig, strlen(sig));
-    const char *det_name = det ? kp_rtmdet_device_name(det) : "Symbolic";
+    const char *det_id = det ? kp_rtmdet_cache_id(det) : "Symbolic";
     uint8_t has_det = det ? 1u : 0u;
     h1 = fnv1a_update(h1, &has_det, 1u);
-    h2 = fnv1a_update(h2, det_name, strlen(det_name));
+    h2 = fnv1a_update(h2, det_id, strlen(det_id));
     h1 = fnv1a_update(h1, source_path, strlen(source_path));
     h2 = fnv1a_update(h2, &is_first_chapter, sizeof(is_first_chapter));
     struct stat st;
@@ -1235,12 +1342,16 @@ static int compute_chapter_cache_key(
 static int read_cache_file(const char *path, kp_blob_list_t *out) {
     size_t len = 0;
     uint8_t *buf = read_entire_file(path, &len);
-    if (!buf || len < 16u || memcmp(buf, KP_CACHE_MAGIC, 4) != 0) { free(buf); return -1; }
+    /* Layout: [4B magic "KP10"][4B count][8B data_len][cnt*12B entries][data_len B data][4B CRC-32] */
+    if (!buf || len < 20u || memcmp(buf, KP_CACHE_MAGIC, 4) != 0) { free(buf); return -1; }
+    uint32_t stored_crc = rd_u32(buf + len - 4u);
+    uint32_t calc_crc = (uint32_t)crc32(0UL, buf, (uInt)(len - 4u));
+    if (stored_crc != calc_crc) { free(buf); return -1; }
     int32_t cnt = (int32_t)rd_u32(buf + 4);
     int64_t dlen = (int64_t)rd_u64(buf + 8);
     if (cnt < 0 || cnt > 65535 || dlen < 0) { free(buf); return -1; }
     size_t hdr = 16u + (size_t)cnt * 12u;
-    if (hdr > len || (uint64_t)(len - hdr) != (uint64_t)dlen) { free(buf); return -1; }
+    if (hdr > len - 4u || (uint64_t)((len - 4u) - hdr) != (uint64_t)dlen) { free(buf); return -1; }
 
     memset(out, 0, sizeof(*out));
     out->count = cnt;
@@ -1276,13 +1387,50 @@ static void wr_u64(uint8_t *p, uint64_t v) {
     wr_u32(p, (uint32_t)(v & 0xFFFFFFFFu)); wr_u32(p + 4, (uint32_t)(v >> 32));
 }
 
+static void mkdir_p(const char *dir) {
+    char tmp[1024];
+    int n = snprintf(tmp, sizeof(tmp), "%s", dir);
+    if (n <= 0 || (size_t)n >= sizeof(tmp)) return;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            (void)mkdir(tmp, 0755);
+            *p = '/';
+        }
+    }
+    (void)mkdir(tmp, 0755);
+}
+
+/* Read process umask without mutating global state (avoids POSIX umask(0) multithreaded race). */
+static mode_t kp_read_process_umask(void) {
+    mode_t um = (mode_t)0022;
+#ifdef __linux__
+    FILE *fp = fopen("/proc/self/status", "r");
+    if (fp) {
+        char line[128];
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "Umask:", 6) == 0) {
+                unsigned int parsed = 0u;
+                if (sscanf(line + 6, "%o", &parsed) == 1) {
+                    um = (mode_t)(parsed & 0777u);
+                }
+                break;
+            }
+        }
+        fclose(fp);
+    }
+#endif
+    return um;
+}
+
 static int atomic_write_file(const char *path, const uint8_t *buf, size_t len) {
     char tmp[1152];
     int tn = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
     if (tn <= 0 || (size_t)tn >= sizeof(tmp)) return -1;
     int fd = mkstemp(tmp);
     if (fd < 0) return -1;
-    (void)fchmod(fd, 0644);
+    mode_t um = kp_read_process_umask();
+    (void)fchmod(fd, (mode_t)(0666 & ~um));
     size_t written = 0;
     while (written < len) {
         ssize_t n = write(fd, buf + written, len - written);
@@ -1304,7 +1452,7 @@ static int atomic_write_file(const char *path, const uint8_t *buf, size_t len) {
 
 static void write_cache_file(const char *path, const kp_blob_list_t *bl) {
     size_t hdr = 16u + (size_t)bl->count * 12u;
-    size_t tot = hdr + (size_t)bl->data_len;
+    size_t tot = hdr + (size_t)bl->data_len + 4u;
     uint8_t *buf = (uint8_t *)malloc(tot);
     if (!buf) return;
     memcpy(buf, KP_CACHE_MAGIC, 4);
@@ -1317,6 +1465,8 @@ static void write_cache_file(const char *path, const kp_blob_list_t *bl) {
         wr_u32(e + 8, (uint32_t)bl->rots[i]);
     }
     if (bl->data_len > 0) memcpy(buf + hdr, bl->data, (size_t)bl->data_len);
+    uint32_t crc = (uint32_t)crc32(0UL, buf, (uInt)(tot - 4u));
+    wr_u32(buf + tot - 4u, crc);
     (void)atomic_write_file(path, buf, tot);
     free(buf);
 }
@@ -1362,10 +1512,10 @@ KP_API int kp_encode_chapter_cached(
 
     char cache_path[1088] = "";
     if (cache_dir && cache_dir[0]) {
-        mkdir(cache_dir, 0755);
+        mkdir_p(cache_dir);
         char key[33];
         if (compute_chapter_cache_key(source_path, cfg, det, is_first_chapter, key) == 0) {
-            int cn = snprintf(cache_path, sizeof(cache_path), "%s/%s.kp9", cache_dir, key);
+            int cn = snprintf(cache_path, sizeof(cache_path), "%s/%s.kp10", cache_dir, key);
             if (cn > 0 && (size_t)cn < sizeof(cache_path)) {
                 if (read_cache_file(cache_path, out_blobs) == 0) return 0;
             } else {
@@ -1375,7 +1525,7 @@ KP_API int kp_encode_chapter_cached(
     }
 
     kp_img_list_t imgs = {0};
-    if (load_chapter_images(source_path, &imgs) != 0) return -1;
+    if (load_chapter_images(source_path, &imgs) != 0) { img_list_free(&imgs); return -1; }
     if (imgs.count == 0) { img_list_free(&imgs); return 0; }
 
     kp_page_result_t *res = (kp_page_result_t *)calloc((size_t)imgs.count, sizeof(kp_page_result_t));
@@ -1408,7 +1558,13 @@ KP_API int kp_encode_chapter_cached(
     int32_t total_screens = 0;
     int64_t total_bytes = 0;
     for (int i = 0; i < imgs.count; i++) {
-        if (rcs[i] != 0) continue;
+        if (rcs[i] != 0) {
+            fprintf(stderr, "[komapress] Error: failed to decode/encode page '%s' in '%s'\n",
+                    imgs.items[i].name ? imgs.items[i].name : "<unnamed>", source_path);
+            for (int j = 0; j < imgs.count; j++) kp_page_result_free(&res[j]);
+            free(res); free(rcs); img_list_free(&imgs);
+            return -1;
+        }
         if (total_screens > INT32_MAX - res[i].n_screens || total_bytes > (int64_t)INT32_MAX - res[i].blobs_len) {
             for (int j = 0; j < imgs.count; j++) kp_page_result_free(&res[j]);
             free(res); free(rcs); img_list_free(&imgs);

@@ -872,6 +872,14 @@ static void test_overflow_symmetry_and_edge_invariants(void) {
         int extrem_boxes[8] = {INT_MIN, 0, INT_MAX, 100, 0, 0, 100, 100};
         assert(order_panel_boxes_c(extrem_boxes, 2, 1, 12, ord) == -1);
         assert(pack_upright_dp_c(extrem_boxes, 2, 1000, 1000, 1, 480, 800, 1.48f, 2.35f, 0.65f, 12, NULL, st, cnt, lay, sc) == -1);
+
+        /* Extreme finite polygon vertices (+-1e308) must be rejected cleanly with zero float-cast-overflow UB! */
+        double huge_poly[6] = { 1e308, -1e308, -1e308, 1e308, 0.0, 1e308 };
+        uint8_t pmask[16 * 16];
+        assert(kp_rasterize_poly_u8(huge_poly, 3, 0, 0, 16, 16, pmask) == -1);
+        double ok_poly[8] = { 2.0, 2.0, 14.0, 2.0, 14.0, 14.0, 2.0, 14.0 };
+        assert(kp_rasterize_poly_u8(ok_poly, 4, 0, 0, 16, 16, pmask) == 0);
+        assert(pmask[8 * 16 + 8] == 255u && pmask[0] == 0u);
     }
 
     /* O4-4: flat_field_spine_u8 exact fliplr D1 symmetry on odd-width pedestal & double-page spread */

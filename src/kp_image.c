@@ -155,7 +155,11 @@ static int resize_u8_separable_scalar(
         free(hb); free(hk); free(vb); free(vk);
         return -1;
     }
-    size_t tmp_sz = (size_t)sh * (size_t)dw;
+    size_t tmp_sz = 0u;
+    if (!kp_mul_size((size_t)sh, (size_t)dw, &tmp_sz) || tmp_sz > (256u * 1024u * 1024u)) {
+        free(hb); free(hk); free(vb); free(vk);
+        return -1;
+    }
     uint8_t *tmp = (uint8_t *)malloc(tmp_sz);
     if (!tmp) {
         free(hb); free(hk); free(vb); free(vk);
@@ -212,7 +216,12 @@ KP_TARGET_AVX2 static int resize_u8_separable_avx2(
 
     /* Unified H -> V pass order matches scalar, WASM, and Pillow bit-for-bit across all architectures! */
     const __m256i v_half = _mm256_set1_epi32(8192);
-    uint8_t *tmp = (uint8_t *)malloc((size_t)sh * (size_t)dw);
+    size_t tmp_sz = 0u;
+    if (!kp_mul_size((size_t)sh, (size_t)dw, &tmp_sz) || tmp_sz > (256u * 1024u * 1024u)) {
+        free(hb); free(hk); free(vb); free(vk);
+        return -1;
+    }
+    uint8_t *tmp = (uint8_t *)malloc(tmp_sz);
     if (!tmp) {
         free(hb); free(hk); free(vb); free(vk);
         return -1;
@@ -315,7 +324,12 @@ static int resize_u8_separable_simd128(
     int hksize = kp_build_resample_coeffs(sw, dw, is_lanczos, &hb, &hk);
     int vksize = kp_build_resample_coeffs(sh, dh, is_lanczos, &vb, &vk);
     if (hksize <= 0 || vksize <= 0) { free(hb); free(hk); free(vb); free(vk); return -1; }
-    uint8_t *tmp = (uint8_t *)malloc((size_t)sh * (size_t)dw);
+    size_t tmp_sz = 0u;
+    if (!kp_mul_size((size_t)sh, (size_t)dw, &tmp_sz) || tmp_sz > (256u * 1024u * 1024u)) {
+        free(hb); free(hk); free(vb); free(vk);
+        return -1;
+    }
+    uint8_t *tmp = (uint8_t *)malloc(tmp_sz);
     if (!tmp) { free(hb); free(hk); free(vb); free(vk); return -1; }
 
     int y = 0;
@@ -642,7 +656,8 @@ static void kp_box_mean_u8_pass(
         kp_box_mean_u8_pass_mul16(src, dst, w, h, 1, 21846u, tmp_buf, csum_buf);
     } else if (rad == 2) {
         kp_box_mean_u8_pass_mul16(src, dst, w, h, 2, 13108u, tmp_buf, csum_buf);
-    } else if (rad == 3) {
+    } else {
+        /* Safe fallback clamp for rad >= 3 (never leave dst uninitialized) */
         kp_box_mean_u8_pass_mul16(src, dst, w, h, 3, 9363u, tmp_buf, csum_buf);
     }
 }
@@ -1917,7 +1932,7 @@ KP_API int flat_field_spine_u8(
         int in_c = (x >= center_lo && x < center_hi);
         int in_margin = in_l || in_r || in_c;
         float pv = prof[x];
-        if (!in_margin || pv < 55.0f || pv >= page_hi - 2.0f) {
+        if (!in_margin || pv < 24.0f || pv >= page_hi - 2.0f) {
             gain_q12[x] = 4096u;
         } else {
             float eff_pv = pv - (float)ped_b;
@@ -1926,7 +1941,7 @@ KP_API int flat_field_spine_u8(
             if (g > 2.8f) g = 2.8f;
             if (g < 1.0f) g = 1.0f;
             if (pv < 85.0f) {
-                float t = (pv - 55.0f) / 30.0f;
+                float t = (pv - 24.0f) / 61.0f;
                 g = 1.0f + (g - 1.0f) * t;
             }
             /* Smoothly feather gain to 1.0 at clamped span endpoints to prevent vertical step cliffs */

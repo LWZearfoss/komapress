@@ -2406,45 +2406,46 @@ void kp_seg_complete_enclosed_cavities(
         }
         free(q_cur); free(q_nxt); free(upd_i); free(upd_v); free(clean_bar);
 
-        /* Pass C: Commit uncontested cavity + wall-wavefront pixels to `p_arr` (plus contested
-         * shared-border halves of clean cavities marked in `back_mark`!). */
-        const uint64_t all_neg1 = 0xFFFFFFFFFFFFFFFFULL;
-        for (int y = wy0; y < wy1; y++) {
-            size_t row = (size_t)y * (size_t)w;
-            const uint8_t *gr = g_eff + row;
-            const int8_t *orw = cav_owner + row;
-            int x = wx0;
-            while (x < wx1) {
-                if (x + 8 <= wx1) {
-                    uint64_t o8;
-                    memcpy(&o8, orw + x, 8u);
-                    if (o8 == all_neg1) { x += 8; continue; }
+        /* Pass C: Commit ONLY when wavefront completed without OOM (preserving exact-D1 symmetry!) */
+        if (q_ok) {
+            const uint64_t all_neg1 = 0xFFFFFFFFFFFFFFFFULL;
+            for (int y = wy0; y < wy1; y++) {
+                size_t row = (size_t)y * (size_t)w;
+                const uint8_t *gr = g_eff + row;
+                const int8_t *orw = cav_owner + row;
+                int x = wx0;
+                while (x < wx1) {
+                    if (x + 8 <= wx1) {
+                        uint64_t o8;
+                        memcpy(&o8, orw + x, 8u);
+                        if (o8 == all_neg1) { x += 8; continue; }
+                    }
+                    int8_t ov = orw[x];
+                    if (ov < 0) { x++; continue; }
+                    size_t gi = row + (size_t)x;
+                    if ((ov & 64) && back_mark[gi] == 0) { x++; continue; }
+                    int dom = (int)(ov & 63);
+                    if (dom >= K) { x++; continue; }
+                    if (p_arr[dom].pm[gi] < 200u) {
+                        p_arr[dom].pm[gi] = 200u;
+                        if (x < p_arr[dom].box.x0) p_arr[dom].box.x0 = x;
+                        if (x + 1 > p_arr[dom].box.x1) p_arr[dom].box.x1 = x + 1;
+                        if (y < p_arr[dom].box.y0) p_arr[dom].box.y0 = y;
+                        if (y + 1 > p_arr[dom].box.y1) p_arr[dom].box.y1 = y + 1;
+                        if (x < p_arr[dom].nz_box.x0) p_arr[dom].nz_box.x0 = x;
+                        if (x + 1 > p_arr[dom].nz_box.x1) p_arr[dom].nz_box.x1 = x + 1;
+                        if (y < p_arr[dom].nz_box.y0) p_arr[dom].nz_box.y0 = y;
+                        if (y + 1 > p_arr[dom].nz_box.y1) p_arr[dom].nz_box.y1 = y + 1;
+                    }
+                    int is_bink = cav_bar[gi] || (is_dark ? (gr[x] > 50u) : (gr[x] < 205u));
+                    uint8_t clr_thr = is_bink ? 148u : 128u;
+                    for (int q = 0; q < K; q++) {
+                        if (q == dom || inset_act[q]) continue;
+                        if (is_inset && is_inset[q * KP_SEG_MAX_PANELS + dom]) continue;
+                        if (p_arr[q].pm[gi] < clr_thr) p_arr[q].pm[gi] = 0u;
+                    }
+                    x++;
                 }
-                int8_t ov = orw[x];
-                if (ov < 0) { x++; continue; }
-                size_t gi = row + (size_t)x;
-                if ((ov & 64) && back_mark[gi] == 0) { x++; continue; }
-                int dom = (int)(ov & 63);
-                if (dom >= K) { x++; continue; }
-                if (p_arr[dom].pm[gi] < 200u) {
-                    p_arr[dom].pm[gi] = 200u;
-                    if (x < p_arr[dom].box.x0) p_arr[dom].box.x0 = x;
-                    if (x + 1 > p_arr[dom].box.x1) p_arr[dom].box.x1 = x + 1;
-                    if (y < p_arr[dom].box.y0) p_arr[dom].box.y0 = y;
-                    if (y + 1 > p_arr[dom].box.y1) p_arr[dom].box.y1 = y + 1;
-                    if (x < p_arr[dom].nz_box.x0) p_arr[dom].nz_box.x0 = x;
-                    if (x + 1 > p_arr[dom].nz_box.x1) p_arr[dom].nz_box.x1 = x + 1;
-                    if (y < p_arr[dom].nz_box.y0) p_arr[dom].nz_box.y0 = y;
-                    if (y + 1 > p_arr[dom].nz_box.y1) p_arr[dom].nz_box.y1 = y + 1;
-                }
-                int is_bink = cav_bar[gi] || (is_dark ? (gr[x] > 50u) : (gr[x] < 205u));
-                uint8_t clr_thr = is_bink ? 148u : 128u;
-                for (int q = 0; q < K; q++) {
-                    if (q == dom || inset_act[q]) continue;
-                    if (is_inset && is_inset[q * KP_SEG_MAX_PANELS + dom]) continue;
-                    if (p_arr[q].pm[gi] < clr_thr) p_arr[q].pm[gi] = 0u;
-                }
-                x++;
             }
         }
     }

@@ -7,7 +7,7 @@
  *    inside the Web Worker and renders non-blank e-ink pixels on `<canvas id="outCanvas">`.
  * 3. Switching output format to `.xtch` keeps `#ditherSelect` enabled across all 5 dither engines.
  * 4. Switching preview tabs (`compare`, `panels`, `output`) and paging (`#nextBtn`) work cleanly.
- * 5. Clicking Export downloads a valid binary `.xtc` container starting with magic `XTC\0`.
+ * 5. Clicking Export downloads a valid binary `.xtch` container starting with magic `XTCH`.
  *
  * Run:
  *   node tests/e2e/test_web_studio.spec.mjs
@@ -154,10 +154,24 @@ try {
   assert.ok(stats.outW > 100 && stats.outH > 100, `Canvas too small: ${stats.outW}x${stats.outH}`);
   assert.ok(stats.nonWhitePx > 500, `Rendered canvas looks blank (${stats.nonWhitePx} dark px)`);
 
-  // 3. Verify preview tabs (Compare & Detected Panels) & pager navigation
+  // 3. Verify preview tabs (Compare & Detected Panels), source-page pager hiding & screen pager navigation
   await page.click('.tab[data-view="panels"]');
   await page.waitForFunction(() => !document.getElementById("srcFigure").classList.contains("hidden"));
+  const panelsUi = await page.evaluate(() => ({
+    pagerHidden: document.getElementById("pagerWrap").classList.contains("hidden"),
+    pixelZoomHidden: document.getElementById("pixelZoomWrap").classList.contains("hidden"),
+    stageActionsHidden: document.getElementById("stageActions").classList.contains("hidden"),
+    srcCaption: document.getElementById("srcCaption").textContent,
+  }));
+  assert.equal(panelsUi.pagerHidden, true, "Single-page Detected Panels view MUST hide unnecessary pager!");
+  assert.equal(panelsUi.pixelZoomHidden, true, "Detected Panels view MUST hide 1:1 Pixels toggle!");
+  assert.equal(panelsUi.stageActionsHidden, true, "Single-page Detected Panels view MUST collapse empty stage-actions row!");
+  assert.ok(panelsUi.srcCaption.includes("Source "), `Unexpected srcCaption: ${panelsUi.srcCaption}`);
+
   await page.click('.tab[data-view="compare"]');
+  const comparePagerVisible = await page.evaluate(() => !document.getElementById("pagerWrap").classList.contains("hidden"));
+  assert.equal(comparePagerVisible, true, "Compare view MUST show screen pager when >1 screens!");
+
   await page.click('.tab[data-view="output"]');
   await page.click("#nextBtn");
   await page.waitForFunction(() => document.getElementById("pageCounter").textContent.startsWith("2 /"));
@@ -206,6 +220,23 @@ try {
   const dlBytes = fs.readFileSync(dlPath);
   assert.equal(dlBytes.subarray(0, 4).toString("ascii"), "XTCH", "Exported 2-bit file missing XTCH magic!");
   assert.ok(dlBytes.length > 5000, `Exported XTCH unexpectedly tiny: ${dlBytes.length}B`);
+
+  // 7. Verify multi-page upload paginates Detected Panels strictly by unique source pages ("Page 1 / 2" -> "Page 2 / 2")
+  const demoBuf = fs.readFileSync(path.join(webDir, "demo/black_jack_p17.jpg"));
+  await page.setInputFiles("#fileInput", [
+    { name: "01.jpg", mimeType: "image/jpeg", buffer: demoBuf },
+    { name: "02.jpg", mimeType: "image/jpeg", buffer: demoBuf },
+  ]);
+  await page.waitForFunction(() => {
+    const meta = document.getElementById("fileSummaryMeta")?.textContent || "";
+    return meta.includes("2 source pages") && !document.getElementById("exportBtn").disabled;
+  }, { timeout: 25000 });
+  await page.click('.tab[data-view="panels"]');
+  await page.waitForFunction(() => document.getElementById("pageCounter").textContent === "Page 1 / 2", { timeout: 5000 });
+  const multiPagerHidden = await page.evaluate(() => document.getElementById("pagerWrap").classList.contains("hidden"));
+  assert.equal(multiPagerHidden, false, "Multi-page Detected Panels MUST show source-page pager!");
+  await page.click("#nextBtn");
+  await page.waitForFunction(() => document.getElementById("pageCounter").textContent === "Page 2 / 2", { timeout: 5000 });
 
   assert.deepEqual(errors, [], `Browser console/page errors detected:\n${errors.join("\n")}`);
   console.log(`[PASS] komapress Web Studio Playwright E2E verified (${badgeText}, ${stats.screens} screens, ${dlBytes.length}B XTCH)!`);

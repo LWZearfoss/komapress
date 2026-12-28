@@ -17,7 +17,9 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <math.h>
+#include <png.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +27,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
+#ifdef KP_HAVE_LIBJPEG
+#include <jpeglib.h>
+#endif
 
 #include "komapress.h"
 #include "kp_internal.h"
@@ -634,8 +640,9 @@ static int mock_spread_audit_det(
     return kp_split_clean_gutters_u8(gray, w, h, bg, rtl, out_regions);
 }
 
-static void write_zip_stored_entry(
-    FILE *f, const char *name, const uint8_t *data, uint32_t len, uint32_t *out_off
+static void write_zip_entry(
+    FILE *f, const char *name, const uint8_t *comp_data, uint32_t comp_len,
+    uint32_t uncomp_len, uint16_t method, uint32_t crc, uint32_t *out_off
 ) {
     long pos = ftell(f);
     *out_off = (uint32_t)pos;
@@ -644,12 +651,21 @@ static void write_zip_stored_entry(
     memset(lfh, 0, sizeof(lfh));
     wr_le32(lfh + 0, 0x04034b50u);
     wr_le16(lfh + 4, 20u);
-    wr_le32(lfh + 18, len);
-    wr_le32(lfh + 22, len);
+    wr_le16(lfh + 8, method);
+    wr_le32(lfh + 14, crc);
+    wr_le32(lfh + 18, comp_len);
+    wr_le32(lfh + 22, uncomp_len);
     wr_le16(lfh + 26, nlen);
     fwrite(lfh, 1u, 30u, f);
     fwrite(name, 1u, nlen, f);
-    fwrite(data, 1u, len, f);
+    if (comp_len > 0u) fwrite(comp_data, 1u, comp_len, f);
+}
+
+static void write_zip_stored_entry(
+    FILE *f, const char *name, const uint8_t *data, uint32_t len, uint32_t *out_off
+) {
+    uint32_t crc = (uint32_t)crc32(0UL, data, len);
+    write_zip_entry(f, name, data, len, len, 0u, crc, out_off);
 }
 
 static void test_systems_hardening_resampler_epub_audit_and_bounds(void) {
@@ -813,10 +829,12 @@ static void test_systems_hardening_resampler_epub_audit_and_bounds(void) {
         uint32_t cd_start = (uint32_t)ftell(zf);
         for (int i = 0; i < 4; i++) {
             uint16_t nlen = (uint16_t)strlen(names[i]);
+            uint32_t crc = (uint32_t)crc32(0UL, datas[i], lens[i]);
             uint8_t cdh[46];
             memset(cdh, 0, sizeof(cdh));
             wr_le32(cdh + 0, 0x02014b50u);
             wr_le16(cdh + 4, 20u); wr_le16(cdh + 6, 20u);
+            wr_le32(cdh + 16, crc);
             wr_le32(cdh + 20, lens[i]); wr_le32(cdh + 24, lens[i]);
             wr_le16(cdh + 28, nlen);
             wr_le32(cdh + 42, offs[i]);
@@ -1021,6 +1039,420 @@ static void test_systems_hardening_resampler_epub_audit_and_bounds(void) {
     if (system(rm_cmd) != 0) {}
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} mem_png_vec_t;
+
+static void mem_png_write_cb(png_structp ps, png_bytep data, png_size_t len) {
+    mem_png_vec_t *v = (mem_png_vec_t *)png_get_io_ptr(ps);
+    if (v->len + len > v->cap) {
+        size_t nc = v->cap ? v->cap * 2u : 4096u;
+        while (nc < v->len + len) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(v->buf, nc);
+        if (!nb) png_error(ps, "oom");
+        v->buf = nb;
+        v->cap = nc;
+    }
+    memcpy(v->buf + v->len, data, len);
+    v->len += len;
+}
+
+static void mem_png_flush_cb(png_structp ps) { (void)ps; }
+
+static uint8_t *encode_test_png(const uint8_t *pix, int w, int h, int color_type, size_t *out_len) {
+    png_structp ps = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+    if (!ps) return NULL;
+    png_infop pi = png_create_info_struct(ps);
+    if (!pi) { png_destroy_write_struct(&ps, NULL); return NULL; }
+    mem_png_vec_t vec = {NULL, 0u, 0u};
+    if (setjmp(png_jmpbuf(ps))) {
+        png_destroy_write_struct(&ps, &pi);
+        free(vec.buf);
+        return NULL;
+    }
+    png_set_write_fn(ps, &vec, mem_png_write_cb, mem_png_flush_cb);
+    png_set_IHDR(ps, pi, (png_uint_32)w, (png_uint_32)h, 8, color_type,
+                 PNG_INTERLACE_NONE, PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(ps, pi);
+    int ch = (color_type == PNG_COLOR_TYPE_RGBA) ? 4 : (color_type == PNG_COLOR_TYPE_RGB ? 3 : 1);
+    for (int y = 0; y < h; y++) {
+        png_write_row(ps, (png_const_bytep)(pix + (size_t)y * (size_t)w * (size_t)ch));
+    }
+    png_write_end(ps, NULL);
+    png_destroy_write_struct(&ps, &pi);
+    *out_len = vec.len;
+    return vec.buf;
+}
+
+static uint8_t *raw_deflate_bytes(const uint8_t *src, size_t src_len, size_t *out_len) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) return NULL;
+    size_t cap = deflateBound(&zs, (uLong)src_len) + 64u;
+    uint8_t *dst = (uint8_t *)malloc(cap);
+    if (!dst) { deflateEnd(&zs); return NULL; }
+    zs.next_in = (Bytef *)(uintptr_t)src;
+    zs.avail_in = (uInt)src_len;
+    zs.next_out = (Bytef *)dst;
+    zs.avail_out = (uInt)cap;
+    int rc = deflate(&zs, Z_FINISH);
+    *out_len = zs.total_out;
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) { free(dst); return NULL; }
+    return dst;
+}
+
+static void write_zip_file_multi(
+    const char *path,
+    const char **names,
+    const uint8_t **raw_datas,
+    const uint32_t *raw_lens,
+    const uint16_t *methods,
+    const uint32_t *crc_override,
+    int count
+) {
+    FILE *zf = fopen(path, "wb");
+    KP_CHECK(zf != NULL);
+    uint32_t *offs = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *clens = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    uint32_t *crcs = (uint32_t *)calloc((size_t)count, sizeof(uint32_t));
+    KP_CHECK(offs && clens && crcs);
+    for (int i = 0; i < count; i++) {
+        uint32_t crc = crc_override ? crc_override[i] : (uint32_t)crc32(0UL, raw_datas[i], raw_lens[i]);
+        crcs[i] = crc;
+        if (methods[i] == 8u) {
+            size_t dlen = 0u;
+            uint8_t *db = raw_deflate_bytes(raw_datas[i], raw_lens[i], &dlen);
+            KP_CHECK(db != NULL);
+            clens[i] = (uint32_t)dlen;
+            write_zip_entry(zf, names[i], db, (uint32_t)dlen, raw_lens[i], 8u, crc, &offs[i]);
+            free(db);
+        } else {
+            clens[i] = raw_lens[i];
+            write_zip_entry(zf, names[i], raw_datas[i], raw_lens[i], raw_lens[i], 0u, crc, &offs[i]);
+        }
+    }
+    uint32_t cd_start = (uint32_t)ftell(zf);
+    for (int i = 0; i < count; i++) {
+        uint16_t nlen = (uint16_t)strlen(names[i]);
+        uint8_t cdh[46];
+        memset(cdh, 0, sizeof(cdh));
+        wr_le32(cdh + 0, 0x02014b50u);
+        wr_le16(cdh + 4, 20u); wr_le16(cdh + 6, 20u);
+        wr_le16(cdh + 10, methods[i]);
+        wr_le32(cdh + 16, crcs[i]);
+        wr_le32(cdh + 20, clens[i]);
+        wr_le32(cdh + 24, raw_lens[i]);
+        wr_le16(cdh + 28, nlen);
+        wr_le32(cdh + 42, offs[i]);
+        fwrite(cdh, 1u, 46u, zf);
+        fwrite(names[i], 1u, nlen, zf);
+    }
+    uint32_t cd_sz = (uint32_t)ftell(zf) - cd_start;
+    uint8_t eocd[22];
+    memset(eocd, 0, sizeof(eocd));
+    wr_le32(eocd + 0, 0x06054b50u);
+    wr_le16(eocd + 8, (uint16_t)count);
+    wr_le16(eocd + 10, (uint16_t)count);
+    wr_le32(eocd + 12, cd_sz);
+    wr_le32(eocd + 16, cd_start);
+    fwrite(eocd, 1u, 22u, zf);
+    fclose(zf);
+    free(offs); free(clens); free(crcs);
+}
+
+static void test_codecs_zip_crc_epub_cache_and_cli_regressions(void) {
+    char tmp_dir[] = "/tmp/kp_v401_rt_XXXXXX";
+    KP_CHECK(mkdtemp(tmp_dir) != NULL);
+
+    /* 1) Real libpng RGB & RGBA (transparent black -> composited on white 255!) + CRLF PNM */
+    {
+        uint8_t rgba[32 * 32 * 4];
+        for (int y = 0; y < 32; y++) {
+            for (int x = 0; x < 32; x++) {
+                size_t o = ((size_t)y * 32u + (size_t)x) * 4u;
+                if (x < 16) { rgba[o] = 0; rgba[o+1] = 0; rgba[o+2] = 0; rgba[o+3] = 0; }      /* fully transparent -> white */
+                else { rgba[o] = 20; rgba[o+1] = 20; rgba[o+2] = 20; rgba[o+3] = 255; }       /* opaque dark -> ~20 */
+            }
+        }
+        size_t png_len = 0u;
+        uint8_t *png_bytes = encode_test_png(rgba, 32, 32, PNG_COLOR_TYPE_RGBA, &png_len);
+        KP_CHECK(png_bytes != NULL && png_len > 32u);
+        uint8_t *gray = NULL; int gw = 0, gh = 0;
+        KP_CHECK_EQ(kp_decode_image_mem_to_gray(png_bytes, png_len, 0, &gray, &gw, &gh), 0);
+        KP_CHECK_EQ(gw, 32); KP_CHECK_EQ(gh, 32);
+        KP_CHECK(gray[16 * 32 + 4] >= 250u);  /* transparent -> white */
+        KP_CHECK(gray[16 * 32 + 24] <= 30u);  /* opaque dark -> dark */
+        kp_free_buf(gray);
+        free(png_bytes);
+
+        /* CRLF PNM header ("P5\r\n4 4\r\n255\r\n") must not lose the first pixel byte! */
+        uint8_t crlf_pgm[14 + 16];
+        memcpy(crlf_pgm, "P5\r\n4 4\r\n255\r\n", 14);
+        for (int i = 0; i < 16; i++) crlf_pgm[14 + i] = (uint8_t)(40 + i * 10);
+        KP_CHECK_EQ(kp_decode_image_mem_to_gray(crlf_pgm, sizeof(crlf_pgm), 0, &gray, &gw, &gh), 0);
+        KP_CHECK_EQ(gw, 4); KP_CHECK_EQ(gh, 4);
+        KP_CHECK_EQ((int)gray[0], 40);
+        KP_CHECK_EQ((int)gray[15], 190);
+        kp_free_buf(gray);
+    }
+
+#ifdef KP_HAVE_LIBJPEG
+    /* 2) Real libjpeg RGB, Gray, Adobe CMYK (inverted), AND non-Adobe CMYK (non-inverted)! */
+    {
+        for (int adobe = 0; adobe <= 1; adobe++) {
+            struct jpeg_compress_struct cj;
+            struct jpeg_error_mgr jerr;
+            unsigned char *jbuf = NULL;
+            unsigned long jlen = 0;
+            cj.err = jpeg_std_error(&jerr);
+            jpeg_create_compress(&cj);
+            jpeg_mem_dest(&cj, &jbuf, &jlen);
+            cj.image_width = 32;
+            cj.image_height = 32;
+            cj.input_components = 4;
+            cj.in_color_space = JCS_CMYK;
+            jpeg_set_defaults(&cj);
+            cj.write_Adobe_marker = adobe ? TRUE : FALSE;
+            jpeg_set_quality(&cj, 98, TRUE);
+            jpeg_start_compress(&cj, TRUE);
+            uint8_t row[32 * 4];
+            for (int y = 0; y < 32; y++) {
+                for (int x = 0; x < 32; x++) {
+                    /* Left half = pure WHITE paper; Right half = pure BLACK ink!
+                     * Adobe CMYK is inverted (255=no ink/white, 0=full ink/black);
+                     * Non-Adobe CMYK is direct (0=no ink/white, 255=full ink/black). */
+                    uint8_t v = (x < 16) ? (adobe ? 255u : 0u) : (adobe ? 0u : 255u);
+                    row[x * 4 + 0] = v; row[x * 4 + 1] = v; row[x * 4 + 2] = v; row[x * 4 + 3] = v;
+                }
+                JSAMPROW rp[1] = { row };
+                jpeg_write_scanlines(&cj, rp, 1);
+            }
+            jpeg_finish_compress(&cj);
+            jpeg_destroy_compress(&cj);
+            uint8_t *gray = NULL; int gw = 0, gh = 0;
+            KP_CHECK_EQ(kp_decode_image_mem_to_gray(jbuf, (size_t)jlen, 0, &gray, &gw, &gh), 0);
+            KP_CHECK_EQ(gw, 32); KP_CHECK_EQ(gh, 32);
+            KP_CHECK(gray[16 * 32 + 4] >= 220u);  /* left paper stays WHITE under both Adobe & non-Adobe CMYK! */
+            KP_CHECK(gray[16 * 32 + 24] <= 35u);  /* right ink stays BLACK under both Adobe & non-Adobe CMYK! */
+            kp_free_buf(gray);
+            free(jbuf);
+        }
+    }
+#endif
+
+    /* 3) Deflate (method 8) CBZ + valid "012..013.pgm" accepted + "../evil.pgm" & "__MACOSX" ignored
+     *    + corrupt ZIP CRC-32 rejected! */
+    {
+        uint8_t pgm[120 * 160 + 32];
+        int hdr_n = snprintf((char *)pgm, 32, "P5\n120 160\n255\n");
+        memset(pgm + hdr_n, 240u, 120u * 160u);
+        memset(pgm + hdr_n + 20u * 120u, 20u, 40u * 120u);
+        uint32_t plen = (uint32_t)(hdr_n + 120 * 160);
+
+        char ok_cbz[512], bad_crc_cbz[512];
+        snprintf(ok_cbz, sizeof(ok_cbz), "%s/deflate_ok.cbz", tmp_dir);
+        snprintf(bad_crc_cbz, sizeof(bad_crc_cbz), "%s/bad_crc.cbz", tmp_dir);
+
+        const char *ns[3] = { "012..013.pgm", "../evil.pgm", "sub/__MACOSX/._ghost.pgm" };
+        const uint8_t *ds[3] = { pgm, pgm, pgm };
+        uint32_t ls[3] = { plen, plen, plen };
+        uint16_t ms[3] = { 8u, 0u, 0u };
+        write_zip_file_multi(ok_cbz, ns, ds, ls, ms, NULL, 3);
+
+        kp_config_t cfg;
+        kp_config_default(&cfg);
+        cfg.layout_mode = 2; cfg.width = 120; cfg.height = 160; cfg.bit_depth = 1;
+        kp_blob_list_t bl = {0};
+        KP_CHECK_EQ(kp_encode_chapter_cached(ok_cbz, NULL, &cfg, NULL, 1, 1, &bl), 0);
+        KP_CHECK_EQ(bl.count, 1); /* ONLY valid deflated "012..013.pgm" decoded; traversal & __MACOSX rejected! */
+        kp_blob_list_free(&bl);
+
+        const char *ns1[1] = { "001.pgm" };
+        const uint8_t *ds1[1] = { pgm };
+        uint32_t ls1[1] = { plen };
+        uint16_t ms1[1] = { 8u };
+        uint32_t bad_crc[1] = { ((uint32_t)crc32(0UL, pgm, plen)) ^ 0x12345678u };
+        write_zip_file_multi(bad_crc_cbz, ns1, ds1, ls1, ms1, bad_crc, 1);
+        KP_CHECK(kp_encode_chapter_cached(bad_crc_cbz, NULL, &cfg, NULL, 1, 1, &bl) != 0);
+        kp_blob_list_free(&bl);
+    }
+
+    /* 4) EPUB case-insensitive container/HTML, XML &amp; unescaping, & duplicate <itemref> DoS dedup */
+    {
+        char epub_p[512];
+        snprintf(epub_p, sizeof(epub_p), "%s/hardened.epub", tmp_dir);
+        const char *cont = "<CONTAINER><ROOTFILES><ROOTFILE FULL-PATH=\"OEBPS/content.opf\"/></ROOTFILES></CONTAINER>";
+        const char *xhtml = "<html><body><IMG SRC=\"images/p1&amp;2.pgm\"/></body></html>";
+        /* Build OPF with 1,500 duplicate <itemref idref="x1"/> entries -> MUST deduplicate to 1 page! */
+        size_t opf_cap = 1500u * 32u + 512u;
+        char *opf = (char *)malloc(opf_cap);
+        KP_CHECK(opf != NULL);
+        int off = snprintf(opf, opf_cap,
+            "<package><manifest><item id=\"x1\" href=\"page1.xhtml\"/><item id=\"i1\" href=\"images/p1&amp;2.pgm\"/></manifest><spine>");
+        for (int k = 0; k < 1500; k++) {
+            off += snprintf(opf + off, opf_cap - (size_t)off, "<itemref idref=\"x1\"/>");
+        }
+        off += snprintf(opf + off, opf_cap - (size_t)off, "</spine></package>");
+
+        uint8_t pgm[120 * 160 + 32];
+        int hdr_n = snprintf((char *)pgm, 32, "P5\n120 160\n255\n");
+        memset(pgm + hdr_n, 240u, 120u * 160u);
+        memset(pgm + hdr_n + 20u * 120u, 20u, 40u * 120u);
+        uint32_t plen = (uint32_t)(hdr_n + 120 * 160);
+
+        const char *ns[4] = { "meta-inf/container.xml", "OEBPS/content.opf", "OEBPS/page1.xhtml", "OEBPS/images/p1&2.pgm" };
+        const uint8_t *ds[4] = { (const uint8_t *)cont, (const uint8_t *)opf, (const uint8_t *)xhtml, pgm };
+        uint32_t ls[4] = { (uint32_t)strlen(cont), (uint32_t)off, (uint32_t)strlen(xhtml), plen };
+        uint16_t ms[4] = { 8u, 8u, 8u, 8u };
+        write_zip_file_multi(epub_p, ns, ds, ls, ms, NULL, 4);
+        free(opf);
+
+        kp_config_t cfg;
+        kp_config_default(&cfg);
+        cfg.layout_mode = 2; cfg.width = 120; cfg.height = 160; cfg.bit_depth = 1;
+        kp_blob_list_t bl = {0};
+        KP_CHECK_EQ(kp_encode_chapter_cached(epub_p, NULL, &cfg, NULL, 1, 1, &bl), 0);
+        KP_CHECK_EQ(bl.count, 1); /* Case-insensitive + &amp; resolved + 1500 duplicates deduped to 1! */
+        kp_blob_list_free(&bl);
+    }
+
+    /* 5) Fail-closed on corrupt page (no silent drop, no truncated cache!) + .kp10 CRC-32 self-healing */
+    {
+        char ch_bad[512], ch_ok[512], cdir[512], p_good[560], p_bad[560], p_ok[560];
+        snprintf(ch_bad, sizeof(ch_bad), "%s/ch_corrupt", tmp_dir);
+        snprintf(ch_ok, sizeof(ch_ok), "%s/ch_clean", tmp_dir);
+        snprintf(cdir, sizeof(cdir), "%s/kp10_cache/nested", tmp_dir);
+        KP_CHECK_EQ(mkdir(ch_bad, 0755), 0);
+        KP_CHECK_EQ(mkdir(ch_ok, 0755), 0);
+        snprintf(p_good, sizeof(p_good), "%s/01.pgm", ch_bad);
+        snprintf(p_bad, sizeof(p_bad), "%s/02.png", ch_bad);
+        snprintf(p_ok, sizeof(p_ok), "%s/01.pgm", ch_ok);
+
+        kp_canvas_t cv = kp_canvas_new(200, 260, 255);
+        kp_canvas_draw_panel(&cv, 16, 16, 184, 244, 4, 160, 12);
+        FILE *f = fopen(p_good, "wb"); KP_CHECK(f != NULL);
+        fprintf(f, "P5\n200 260\n255\n"); fwrite(cv.px, 1u, 200u * 260u, f); fclose(f);
+        f = fopen(p_ok, "wb"); KP_CHECK(f != NULL);
+        fprintf(f, "P5\n200 260\n255\n"); fwrite(cv.px, 1u, 200u * 260u, f); fclose(f);
+        f = fopen(p_bad, "wb"); KP_CHECK(f != NULL);
+        fwrite("NOT_A_VALID_PNG_DATA", 1u, 20u, f); fclose(f);
+        kp_canvas_free(&cv);
+
+        kp_config_t cfg;
+        kp_config_default(&cfg);
+        cfg.layout_mode = 2; cfg.width = 200; cfg.height = 260; cfg.bit_depth = 1;
+        kp_blob_list_t bl = {0};
+        /* Corrupt page 02.png MUST fail closed (-1) and NOT write a cache file */
+        KP_CHECK(kp_encode_chapter_cached(ch_bad, cdir, &cfg, NULL, 2, 1, &bl) != 0);
+        kp_blob_list_free(&bl);
+
+        /* Clean chapter succeeds & creates nested cache directory recursively (.kp10) */
+        kp_blob_list_t b_ref = {0}, b_heal = {0};
+        KP_CHECK_EQ(kp_encode_chapter_cached(ch_ok, cdir, &cfg, NULL, 1, 1, &b_ref), 0);
+        KP_CHECK_EQ(b_ref.count, 1);
+
+        /* Locate .kp10 cache file, flip 1 payload byte, verify CRC-32 detects & self-heals! */
+        DIR *dp = opendir(cdir);
+        KP_CHECK(dp != NULL);
+        char cache_file[1024] = {0};
+        int kp10_cnt = 0;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            size_t nl = strlen(de->d_name);
+            if (nl > 5u && strcmp(de->d_name + nl - 5u, ".kp10") == 0) {
+                snprintf(cache_file, sizeof(cache_file), "%s/%s", cdir, de->d_name);
+                kp10_cnt++;
+            }
+        }
+        closedir(dp);
+        KP_CHECK_EQ(kp10_cnt, 1); /* Only ch_ok cached; ch_bad wrote 0 cache files! */
+        FILE *cf = fopen(cache_file, "r+b");
+        KP_CHECK(cf != NULL);
+        KP_CHECK_EQ(fseek(cf, 32L, SEEK_SET), 0);
+        int b0 = fgetc(cf);
+        KP_CHECK(b0 != EOF);
+        KP_CHECK_EQ(fseek(cf, 32L, SEEK_SET), 0);
+        fputc(b0 ^ 0xFF, cf);
+        fclose(cf);
+
+        KP_CHECK_EQ(kp_encode_chapter_cached(ch_ok, cdir, &cfg, NULL, 1, 1, &b_heal), 0);
+        KP_CHECK_EQ(b_heal.count, b_ref.count);
+        KP_CHECK_EQ(b_heal.data_len, b_ref.data_len);
+        KP_CHECK(memcmp(b_heal.data, b_ref.data, (size_t)b_ref.data_len) == 0);
+        kp_blob_list_free(&b_ref);
+        kp_blob_list_free(&b_heal);
+    }
+
+    /* 6) CLI --help, -- sentinel, --device-ml validation, explicit --model failure, trailing slash chapter title */
+    if (access("./build/komapress", X_OK) == 0) {
+        char cmd[2048], ch_slash[512], p_slash[560], out_slash[512];
+        KP_CHECK_EQ(system("./build/komapress --help >/dev/null 2>&1"), 0);
+        KP_CHECK_EQ(system("./build/komapress -h >/dev/null 2>&1"), 0);
+
+        snprintf(ch_slash, sizeof(ch_slash), "%s/my_chapter", tmp_dir);
+        KP_CHECK_EQ(mkdir(ch_slash, 0755), 0);
+        snprintf(p_slash, sizeof(p_slash), "%s/001.pgm", ch_slash);
+        snprintf(out_slash, sizeof(out_slash), "%s/slash.xtc", tmp_dir);
+        kp_canvas_t cv = kp_canvas_new(200, 260, 255);
+        kp_canvas_draw_panel(&cv, 16, 16, 184, 244, 4, 160, 12);
+        FILE *f = fopen(p_slash, "wb"); KP_CHECK(f != NULL);
+        fprintf(f, "P5\n200 260\n255\n"); fwrite(cv.px, 1u, 200u * 260u, f); fclose(f);
+        kp_canvas_free(&cv);
+
+        snprintf(cmd, sizeof(cmd), "./build/komapress encode --layout whole -o '%s' -- '%s/' '%s/' >/dev/null 2>&1",
+                 out_slash, ch_slash, ch_slash);
+        KP_CHECK_EQ(system(cmd), 0);
+        kp_xtc_info_t info;
+        kp_xtc_chapter_t *chaps = NULL;
+        int nc = 0;
+        KP_CHECK_EQ(kp_xtc_inspect_file(out_slash, &info, &chaps, &nc), 0);
+        KP_CHECK_EQ(nc, 2);
+        KP_CHECK(strcmp(chaps[0].name, "my_chapter") == 0);
+        KP_CHECK(strcmp(chaps[1].name, "my_chapter") == 0);
+        free(chaps);
+
+        snprintf(cmd, sizeof(cmd), "./build/komapress encode '%s' -o '%s/fail.xtc' --device-ml BOGUS >/dev/null 2>&1", ch_slash, tmp_dir);
+        KP_CHECK(system(cmd) != 0);
+        snprintf(cmd, sizeof(cmd), "./build/komapress encode '%s' -o '%s/fail.xtc' --model '%s/missing.onnx' >/dev/null 2>&1", ch_slash, tmp_dir, tmp_dir);
+        KP_CHECK(system(cmd) != 0);
+    }
+
+    /* 7) Thread-safe atomic_write_file must NEVER clobber process umask or emit world-writable files */
+    {
+        mode_t prev_um = umask(0022);
+        char out_a[512], out_b[512];
+        snprintf(out_a, sizeof(out_a), "%s/perm_a.xtc", tmp_dir);
+        snprintf(out_b, sizeof(out_b), "%s/perm_b.xtc", tmp_dir);
+        uint8_t dummy_page[22 + 8];
+        memset(dummy_page, 0, sizeof(dummy_page));
+        dummy_page[0] = 'X'; dummy_page[1] = 'T'; dummy_page[2] = 'G';
+        dummy_page[4] = 8; dummy_page[6] = 8; dummy_page[10] = 8;
+        const uint8_t *ptrs[1] = { dummy_page };
+        int szs[1] = { (int)sizeof(dummy_page) }, rots[1] = { 0 }, cnts[1] = { 1 };
+        const char *cns[1] = { "Ch1" };
+        kp_config_t wcfg;
+        kp_config_default(&wcfg);
+        wcfg.width = 8; wcfg.height = 8;
+        int tp = 0; int64_t tb = 0;
+        KP_CHECK_EQ(kp_xtc_build_file(out_a, "T", "A", "P", "en", cns, cnts, 1, ptrs, szs, rots, 1, &wcfg, &tp, &tb), 0);
+        KP_CHECK_EQ(kp_xtc_build_file(out_b, "T", "A", "P", "en", cns, cnts, 1, ptrs, szs, rots, 1, &wcfg, &tp, &tb), 0);
+        mode_t cur_um = umask(prev_um);
+        KP_CHECK_EQ((int)cur_um, 0022);
+        struct stat st_a, st_b;
+        KP_CHECK_EQ(stat(out_a, &st_a), 0);
+        KP_CHECK_EQ(stat(out_b, &st_b), 0);
+        KP_CHECK_EQ((int)(st_a.st_mode & 0022), 0);
+        KP_CHECK_EQ((int)(st_b.st_mode & 0022), 0);
+    }
+
+    char rm_cmd[600];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
+    if (system(rm_cmd) != 0) {}
+}
+
 int main(int argc, char **argv) {
     kp_test_init(argc, argv);
     KP_RUN_TEST(test_sha256_nist_vectors);
@@ -1030,5 +1462,6 @@ int main(int argc, char **argv) {
     KP_RUN_TEST(test_codec_chapter_cache_and_xtc_roundtrip);
     KP_RUN_TEST(test_codec_security_zip64_epub_and_cache_sig);
     KP_RUN_TEST(test_systems_hardening_resampler_epub_audit_and_bounds);
+    KP_RUN_TEST(test_codecs_zip_crc_epub_cache_and_cli_regressions);
     return kp_test_summary("test_hybrid_runtime");
 }

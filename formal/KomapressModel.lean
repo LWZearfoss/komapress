@@ -64,7 +64,7 @@ theorem rotInsets_perimeter_invariant (r : Rot) (ins : Insets) :
       ins.top + ins.right + ins.bottom + ins.left := by
   cases r <;> cases ins <;> simp [rotInsets] <;> omega
 
-/-- Visual-to-physical coordinate map matching `src/kp_dither.c:1720-1729`. -/
+/-- Visual-to-physical coordinate map matching `src/kp_dither.c:stamp_overlay_c`. -/
 def physOfVis (r : Rot) (w h vx vy : Nat) : Nat × Nat :=
   match r with
   | .upright => (vx, vy)
@@ -897,7 +897,7 @@ theorem PosRat.mul_le_mul_left (c : PosRat) {a b : PosRat} (hab : a.le b) :
   rw [h1, h2]
   exact Nat.mul_le_mul_left (c.num * c.den) hab
 
-/-- Harmony cap ratio ρ_max = 8/5 = 1.60 matching `src/kp_pack.c:526,587`. -/
+/-- Harmony cap ratio ρ_max = 8/5 = 1.60 matching `kp_solve_strip1d_c` (`src/kp_pack.c`). -/
 def harmonyRatio : PosRat := ⟨8, 5, by omega, by omega⟩
 
 theorem le_mul_harmony (x : PosRat) : x.le (harmonyRatio.mul x) := by
@@ -907,11 +907,11 @@ theorem le_mul_harmony (x : PosRat) : x.le (harmonyRatio.mul x) := by
   rw [h1, h2]
   omega
 
-/-- Exact Intra-Screen Scale Harmony Theorem (`kp_solve_vstack_c` / `kp_solve_hstack_c`):
+/-- Exact Intra-Screen Scale Harmony Theorem (`kp_solve_strip1d_c`):
     When `zOpt ≤ min(maxZ, (8/5) * minCap)` and every panel cap satisfies `minCap ≤ cap_i`,
     every pair of assigned panel scales `s_i = min(zOpt, cap_i)` and `s_j = min(zOpt, cap_j)`
     satisfies `s_i ≤ (8/5) * s_j` UNIVERSALLY! -/
-theorem vstack_harmony_bound
+theorem strip1d_harmony_bound
     (zOpt minCap capI capJ : PosRat)
     (hZ : zOpt.le (harmonyRatio.mul minCap))
     (hJ : minCap.le capJ) :
@@ -932,11 +932,11 @@ theorem vstack_harmony_bound
       PosRat.mul_le_mul_left harmonyRatio hminJ
     exact PosRat.le_trans h1 (PosRat.le_trans hZ h2)
 
-/-- Viewport Width Containment: `w * min(z, W / w) ≤ W`. -/
-theorem vstack_width_fit (W w : Nat) (hW : 0 < W) (hw : 0 < w) (z : PosRat) :
-    let cap : PosRat := ⟨W, w, hW, hw⟩
+/-- Axis-Agnostic Extent Containment: `d * min(z, T / d) ≤ T`. -/
+theorem extent_cap_fit (T d : Nat) (hT : 0 < T) (hd : 0 < d) (z : PosRat) :
+    let cap : PosRat := ⟨T, d, hT, hd⟩
     let s := z.minR cap
-    w * s.num ≤ W * s.den := by
+    d * s.num ≤ T * s.den := by
   intro cap s
   have hle : s.le cap := PosRat.minR_le_right z cap
   unfold PosRat.le at hle
@@ -946,7 +946,7 @@ theorem vstack_width_fit (W w : Nat) (hW : 0 < W) (hw : 0 < w) (z : PosRat) :
     4. E-Ink Quantization: Ostromoukhov Weight Conservation & BIBO Stability
     ========================================================================= -/
 
-/-- Exact 128-row Ostromoukhov (SIGGRAPH 2001) coefficient table from `src/src/kp_dither.c:242-275`. -/
+/-- Exact 128-row Ostromoukhov (SIGGRAPH 2001) coefficient table from `src/kp_dither.c`. -/
 def OSTRO_COEFF : List (Nat × Nat × Nat × Nat) := [
   ( 13,   0,   5,  18), ( 13,   0,   5,  18), ( 21,   0,  10,  31), (  7,   0,   4,  11),
   (  8,   0,   5,  13), ( 47,   3,  28,  78), ( 23,   3,  13,  39), ( 15,   3,   8,  26),
@@ -1011,7 +1011,7 @@ theorem quantize4_endpoints_exact (L0 L1 L2 L3 : Int)
     have h3 : ¬ (2 * L3 < L2 + L3) := by omega
     simp [h1, h2, h3]
 
-/-- Unclamped 1D Error-Diffusion Step (modeling `src/kp_dither.c:1498` when `iv > L3`). -/
+/-- Unclamped 1D Error-Diffusion Step (modeling `src/kp_dither.c` calibrated 2-bit XTH when `iv > L3`). -/
 def edStepUnclamped (L0 L1 L2 L3 x e : Int) : Int :=
   let y := x + e
   y - quantize4 L0 L1 L2 L3 y
@@ -1066,7 +1066,7 @@ theorem xth_clamped_bibo_invariant (L0 L1 L2 L3 x e : Int)
       · simp only [h1, h2, h3, ↓reduceIte]; omega
 
 /-! =========================================================================
-    6. Piecewise-Linear `vstack`/`hstack` Solver & Step-3b 2-Col Symmetry
+    4b. Unified 1D Strip, 2D Composite, 2D Grid & Step-3b 2-Col Symmetry
     ========================================================================= -/
 
 def PosRat.add (a b : PosRat) : PosRat :=
@@ -1123,7 +1123,7 @@ theorem PosRat.minR_mono_left {z1 z2 : PosRat} (hz : z1.le z2) (c : PosRat) :
   PosRat.le_minR (PosRat.le_trans (PosRat.minR_le_left z1 c) hz) (PosRat.minR_le_right z1 c)
 
 /-- Exact rational piecewise-linear total stacked extent `∑ (d_i * min(z, cap_i))`
-    for `kp_solve_vstack_c` (`d_i = h_i`) and `kp_solve_hstack_c` (`d_i = w_i`). -/
+    for `kp_solve_strip1d_c` (`d_i = h_i` vertical or `d_i = w_i` horizontal). -/
 def evalPack (z : PosRat) : List (Σ' d : Nat, 0 < d ×' PosRat) → PosRat
   | [] => ⟨1, 1, by omega, by omega⟩
   | [⟨d, hd, cap⟩] => (z.minR cap).natMul d hd
@@ -1140,76 +1140,137 @@ theorem evalPack_mono {z1 z2 : PosRat} (hz : z1.le z2) :
         (PosRat.natMul_le_natMul d hd (PosRat.minR_mono_left hz cap))
         (evalPack_mono hz (a :: rest))
 
-/-- Simultaneous Feasibility & Harmony Theorem for `kp_solve_vstack_c`:
-    Given `effMaxZ = min(maxZ, (8/5) * minCap)`, solved `zOpt ≤ effMaxZ`, and
-    `evalPack zOpt items ≤ availH` where `availH + totalGap ≤ H`:
-    (1) Every panel fits within target width `W`,
-    (2) Total stacked height plus gaps fits within target height `H`, and
-    (3) Every pair of panels satisfies exact intra-screen harmony `s_i ≤ (8/5) * s_j`! -/
-theorem solveVStack_fit_and_harmony
-    (W H totalGap : Nat) (hW : 0 < W) (hH : totalGap < H)
+/-- Unified Axis-Agnostic Feasibility & Harmony Theorem (`kp_solve_strip1d_c`):
+    Given minor axis `TMinor`, major axis `TMajor`, `totalGap < TMajor`,
+    `effMaxZ = min(maxZ, (8/5) * minCap)`, solved `zOpt ≤ effMaxZ`, and
+    `evalPack zOpt items ≤ TMajor - totalGap`:
+    (1) Every panel fits within `TMinor`,
+    (2) Total stacked major extent plus gaps fits within `TMajor`, and
+    (3) Every pair of panels satisfies exact intra-screen harmony `s_i ≤ (8/5) * s_j`!
+    Covers both vertical stacks (major=H, minor=W) and horizontal rows (major=W, minor=H). -/
+theorem solveStrip1D_fit_and_harmony
+    (TMinor TMajor totalGap : Nat) (hMin : 0 < TMinor) (hMaj : totalGap < TMajor)
     (maxZ minCap zOpt : PosRat)
     (hz : zOpt.le (maxZ.minR (harmonyRatio.mul minCap)))
     (items : List (Σ' d : Nat, 0 < d ×' PosRat))
-    (hpack : (evalPack zOpt items).le ⟨H - totalGap, 1, Nat.sub_pos_of_lt hH, by omega⟩)
-    (wI : Nat) (hwI : 0 < wI)
+    (hpack : (evalPack zOpt items).le ⟨TMajor - totalGap, 1, Nat.sub_pos_of_lt hMaj, by omega⟩)
+    (minorI : Nat) (hMinorI : 0 < minorI)
     (capJ : PosRat) (hJ : minCap.le capJ) :
-    let capI : PosRat := ⟨W, wI, hW, hwI⟩
+    let capI : PosRat := ⟨TMinor, minorI, hMin, hMinorI⟩
     let sI := zOpt.minR capI
     let sJ := zOpt.minR capJ
-    wI * sI.num ≤ W * sI.den ∧
-    (evalPack zOpt items).num + totalGap * (evalPack zOpt items).den ≤ H * (evalPack zOpt items).den ∧
+    minorI * sI.num ≤ TMinor * sI.den ∧
+    (evalPack zOpt items).num + totalGap * (evalPack zOpt items).den ≤ TMajor * (evalPack zOpt items).den ∧
     sI.le (harmonyRatio.mul sJ) := by
   intro capI sI sJ
   have hzh : zOpt.le (harmonyRatio.mul minCap) := PosRat.le_trans hz (PosRat.minR_le_right _ _)
-  refine ⟨vstack_width_fit W wI hW hwI zOpt, ?_, vstack_harmony_bound zOpt minCap capI capJ hzh hJ⟩
+  refine ⟨extent_cap_fit TMinor minorI hMin hMinorI zOpt, ?_, strip1d_harmony_bound zOpt minCap capI capJ hzh hJ⟩
   unfold PosRat.le at hpack
   simp only [Nat.mul_one] at hpack
-  have hsub : (H - totalGap) * (evalPack zOpt items).den + totalGap * (evalPack zOpt items).den =
-      H * (evalPack zOpt items).den := by
-    rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt hH)]
+  have hsub : (TMajor - totalGap) * (evalPack zOpt items).den + totalGap * (evalPack zOpt items).den =
+      TMajor * (evalPack zOpt items).den := by
+    rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt hMaj)]
   omega
 
-/-- Exact Dual Feasibility & Harmony Theorem for `kp_solve_hstack_c` (2 side-by-side panels):
-    Swapping `(w, h)` and `(W, H)` guarantees exact height fit, total width + gap fit, and
-    intra-screen scale harmony `s_i ≤ (8/5) * s_j`! -/
-theorem solveHStack_fit_and_harmony
-    (W H gap w0 w1 h0 h1 : Nat)
-    (hW : gap < W) (hH : 0 < H) (hw0 : 0 < w0) (hw1 : 0 < w1) (hh0 : 0 < h0) (hh1 : 0 < h1)
-    (maxZ zOpt : PosRat)
-    (cap0 cap1 : PosRat)
-    (hcap0 : cap0 = ⟨H, h0, hH, hh0⟩) (hcap1 : cap1 = ⟨H, h1, hH, hh1⟩)
-    (hz : zOpt.le (maxZ.minR (harmonyRatio.mul (cap0.minR cap1))))
-    (hpack : (evalPack zOpt [⟨w0, hw0, cap0⟩, ⟨w1, hw1, cap1⟩]).le ⟨W - gap, 1, Nat.sub_pos_of_lt hW, by omega⟩) :
-    let s0 := zOpt.minR cap0
-    let s1 := zOpt.minR cap1
-    h0 * s0.num ≤ H * s0.den ∧
-    h1 * s1.num ≤ H * s1.den ∧
-    (evalPack zOpt [⟨w0, hw0, cap0⟩, ⟨w1, hw1, cap1⟩]).num + gap * (evalPack zOpt [⟨w0, hw0, cap0⟩, ⟨w1, hw1, cap1⟩]).den ≤
-      W * (evalPack zOpt [⟨w0, hw0, cap0⟩, ⟨w1, hw1, cap1⟩]).den ∧
-    s0.le (harmonyRatio.mul s1) ∧
-    s1.le (harmonyRatio.mul s0) := by
-  intro s0 s1
-  subst hcap0; subst hcap1
-  have hzh : zOpt.le (harmonyRatio.mul (PosRat.minR ⟨H, h0, hH, hh0⟩ ⟨H, h1, hH, hh1⟩)) :=
-    PosRat.le_trans hz (PosRat.minR_le_right _ _)
-  have hf0 : h0 * s0.num ≤ H * s0.den := vstack_width_fit H h0 hH hh0 zOpt
-  have hf1 : h1 * s1.num ≤ H * s1.den := vstack_width_fit H h1 hH hh1 zOpt
-  have hh01 := vstack_harmony_bound zOpt (PosRat.minR ⟨H, h0, hH, hh0⟩ ⟨H, h1, hH, hh1⟩)
-      ⟨H, h0, hH, hh0⟩ ⟨H, h1, hH, hh1⟩ hzh (PosRat.minR_le_right _ _)
-  have hh10 := vstack_harmony_bound zOpt (PosRat.minR ⟨H, h0, hH, hh0⟩ ⟨H, h1, hH, hh1⟩)
-      ⟨H, h1, hH, hh1⟩ ⟨H, h0, hH, hh0⟩ hzh (PosRat.minR_le_left _ _)
-  refine ⟨hf0, hf1, ?_, hh01, hh10⟩
-  unfold PosRat.le at hpack
-  simp only [Nat.mul_one] at hpack
-  have hsub : (W - gap) * (evalPack zOpt [⟨w0, hw0, ⟨H, h0, hH, hh0⟩⟩, ⟨w1, hw1, ⟨H, h1, hH, hh1⟩⟩]).den +
-      gap * (evalPack zOpt [⟨w0, hw0, ⟨H, h0, hH, hh0⟩⟩, ⟨w1, hw1, ⟨H, h1, hH, hh1⟩⟩]).den =
-      W * (evalPack zOpt [⟨w0, hw0, ⟨H, h0, hH, hh0⟩⟩, ⟨w1, hw1, ⟨H, h1, hH, hh1⟩⟩]).den := by
-    rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt hW)]
-  omega
+/-- Exact Bounding-Box Union & Overlap Algebra (`kp_boxes_union_stats_c` & `kp_boxes_nonmember_intrusion_ok`). -/
+def Rect.union (a b : Rect) : Rect :=
+  { x0 := min a.x0 b.x0, y0 := min a.y0 b.y0, x1 := max a.x1 b.x1, y1 := max a.y1 b.y1 }
+
+def Rect.overlapX (a b : Rect) : Int :=
+  max 0 (min a.x1 b.x1 - max a.x0 b.x0)
+
+def Rect.overlapY (a b : Rect) : Int :=
+  max 0 (min a.y1 b.y1 - max a.y0 b.y0)
+
+def Rect.overlapArea (a b : Rect) : Int :=
+  a.overlapX b * a.overlapY b
+
+/-- Exact D1 Mirror Equivariance of Union Box & Exact Invariance of Overlap Area:
+    proves `kp_boxes_union_stats_c` and `kp_boxes_nonmember_intrusion_ok` are D1-invariant. -/
+theorem rect_union_and_overlap_mirrorX (M : Int) (a b : Rect) :
+    (a.mirrorX M).union (b.mirrorX M) = (a.union b).mirrorX M ∧
+    (a.mirrorX M).overlapArea (b.mirrorX M) = a.overlapArea b := by
+  constructor
+  · simp only [Rect.union, Rect.mirrorX, Rect.mk.injEq]
+    refine ⟨?_, trivial, ?_, trivial⟩ <;> omega
+  · simp only [Rect.overlapArea, Rect.overlapX, Rect.overlapY, Rect.mirrorX]
+    have hx : max 0 (min (M - a.x0) (M - b.x0) - max (M - a.x1) (M - b.x1)) =
+        max 0 (min a.x1 b.x1 - max a.x0 b.x0) := by omega
+    rw [hx]
+
+/-- Exact Containment & 1.0x Harmony Theorem for Native 2D Spatial Composite (`kp_solve_composite_c`):
+    `sc = min(maxZ, min(W / uw, H / uh))` fits inside `W × H` in both axes and satisfies `sc ≤ (8/5) * sc`. -/
+theorem solveComposite_fit_and_exact_harmony
+    (W H uw uh : Nat) (hW : 0 < W) (hH : 0 < H) (huw : 0 < uw) (huh : 0 < uh) (maxZ : PosRat) :
+    let sx : PosRat := ⟨W, uw, hW, huw⟩
+    let sy : PosRat := ⟨H, uh, hH, huh⟩
+    let sc : PosRat := maxZ.minR (sx.minR sy)
+    uw * sc.num ≤ W * sc.den ∧
+    uh * sc.num ≤ H * sc.den ∧
+    sc.le (harmonyRatio.mul sc) := by
+  intro sx sy sc
+  have hle_xy : sc.le (sx.minR sy) := PosRat.minR_le_right maxZ (sx.minR sy)
+  have hle_x : sc.le sx := PosRat.le_trans hle_xy (PosRat.minR_le_left sx sy)
+  have hle_y : sc.le sy := PosRat.le_trans hle_xy (PosRat.minR_le_right sx sy)
+  refine ⟨?_, ?_, le_mul_harmony sc⟩
+  · unfold PosRat.le at hle_x; simpa [sx, Nat.mul_comm] using hle_x
+  · unfold PosRat.le at hle_y; simpa [sy, Nat.mul_comm] using hle_y
+
+/-- General R-row 2D grid row descriptor `(rw, rh, rg)` (`kp_solve_rows_c`). -/
+structure GridRow where
+  rw  : Nat
+  rh  : Nat
+  rg  : Nat
+  hrw : 0 < rw
+
+def gridTotalHeight : List GridRow → Nat
+  | []      => 0
+  | r :: rs => r.rh + gridTotalHeight rs
+
+/-- Exact Dual-Axis Containment & 1.0x Harmony Theorem for ANY R-Row Repacked 2D Grid (`kp_solve_rows_c`):
+    Whenever uniform scale `sc` is bounded by every row's width cap `(W - r.rg) / r.rw` and the
+    combined height cap `(H - totalVGap) / ∑ r.rh`:
+    (1) Every row `r ∈ rows` satisfies `r.rw * sc + r.rg ≤ W`,
+    (2) Combined grid height + vertical gaps fits within `H`, and
+    (3) Exact 1.0x intra-screen harmony (`sc ≤ (8/5) * sc`) holds universally! -/
+theorem solveGridRows_fit_and_exact_harmony
+    (W H totalVGap : Nat) (hHv : totalVGap < H)
+    (rows : List GridRow) (hrh : 0 < gridTotalHeight rows)
+    (sc : PosRat)
+    (hRows : ∀ r ∈ rows, ∃ hW : r.rg < W, sc.le ⟨W - r.rg, r.rw, Nat.sub_pos_of_lt hW, r.hrw⟩)
+    (hHeight : sc.le ⟨H - totalVGap, gridTotalHeight rows, Nat.sub_pos_of_lt hHv, hrh⟩) :
+    (∀ r ∈ rows, r.rw * sc.num + r.rg * sc.den ≤ W * sc.den) ∧
+    gridTotalHeight rows * sc.num + totalVGap * sc.den ≤ H * sc.den ∧
+    sc.le (harmonyRatio.mul sc) := by
+  refine ⟨?_, ?_, le_mul_harmony sc⟩
+  · intro r hr
+    rcases hRows r hr with ⟨hW, hle⟩
+    unfold PosRat.le at hle
+    have hmul : r.rw * sc.num ≤ (W - r.rg) * sc.den := by simpa [Nat.mul_comm] using hle
+    have hsub : (W - r.rg) * sc.den + r.rg * sc.den = W * sc.den := by
+      rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt hW)]
+    omega
+  · unfold PosRat.le at hHeight
+    have hmul : gridTotalHeight rows * sc.num ≤ (H - totalVGap) * sc.den := by
+      simpa [Nat.mul_comm] using hHeight
+    have hsub : (H - totalVGap) * sc.den + totalVGap * sc.den = H * sc.den := by
+      rw [← Nat.add_mul, Nat.sub_add_cancel (Nat.le_of_lt hHv)]
+    omega
+
+/-- Exact D1 Horizontal Mirror Equivariance of `kp_pair_is_row_c` (`src/kp_pack.c`):
+    mirroring preserves panel widths, heights, and vertical overlap while exactly inverting horizontal order! -/
+theorem pairIsRow_mirror_equivariant (M : Int) (b0 b1 : Rect) :
+    let m0 := b0.mirrorX M
+    let m1 := b1.mirrorX M
+    (m0.x1 - m0.x0 = b0.x1 - b0.x0) ∧
+    (m1.x1 - m1.x0 = b1.x1 - b1.x0) ∧
+    (m0.overlapY m1 = b0.overlapY b1) ∧
+    ((m0.x0 + m0.x1 < m1.x0 + m1.x1) ↔ (b0.x0 + b0.x1 > b1.x0 + b1.x1)) := by
+  simp only [Rect.mirrorX, Rect.overlapY]
+  refine ⟨?_, ?_, trivial, ?_⟩ <;> omega
 
 /-- Exact D1 Horizontal Mirror Equivariance of Step-3b 2-Column Midpoint Ordering & Column Gap
-    (`src/kp_pack.c:506-571`): mirroring reverses `x0 + x1` order and preserves every inter-column gap! -/
+    (`src/kp_photometry.c`): mirroring reverses `x0 + x1` order and preserves every inter-column gap! -/
 theorem twoColSplit_mirror_equivariant (M : Int) (leftR rightR : Rect) :
     let mL := leftR.mirrorX M
     let mR := rightR.mirrorX M

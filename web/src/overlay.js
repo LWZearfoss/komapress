@@ -59,3 +59,108 @@ export function stampOverlayOnBlob(blob, pageIdx, totalPages, chapterStarts, opt
   out.set(stampedPayload, XTG_HEADER_SIZE);
   return out;
 }
+
+function resolveRegionMask(r) {
+  if (!r || !(r.mask instanceof Uint8Array)) return null;
+  const [bx0, by0, bx1, by1] = r.box;
+  const bw = (bx1 | 0) - (bx0 | 0);
+  const bh = (by1 | 0) - (by0 | 0);
+  if (bw > 0 && bh > 0 && r.mask.length === bw * bh) {
+    return { data: r.mask, w: bw, h: bh };
+  }
+  return null;
+}
+
+/**
+ * Downscale variational pixel masks into a compact `dbgW * dbgH` label map (0=bg, 1..N=panel),
+ * compute genuine overlap/non-rectangular mask flags, and anchor reading-order badges inside masks.
+ */
+export function buildPreviewRegionOverlay(dp, dbgW, dbgH) {
+  const sxScale = dbgW / Math.max(1, dp.w);
+  const syScale = dbgH / Math.max(1, dp.h);
+  const regions = Array.isArray(dp.regions) ? dp.regions : [];
+  const nRegs = regions.length;
+  const resolvedMasks = regions.map(resolveRegionMask);
+  const hasAnyMask = resolvedMasks.some(Boolean);
+  const srcLabels = hasAnyMask && dbgW > 0 && dbgH > 0 ? new Uint8Array(dbgW * dbgH) : null;
+  const rad = Math.max(13, Math.round(dbgW / 44));
+
+  const regionInfos = regions.map((r, ri) => {
+    const [bx0, by0, bx1, by1] = r.box;
+    let overlapsSibling = false;
+    for (let oi = 0; oi < nRegs; oi++) {
+      if (oi === ri) continue;
+      const ob = regions[oi].box;
+      if (Math.min(bx1, ob[2]) - Math.max(bx0, ob[0]) >= 4 && Math.min(by1, ob[3]) - Math.max(by0, ob[1]) >= 4) {
+        overlapsSibling = true;
+        break;
+      }
+    }
+
+    const maskObj = resolvedMasks[ri];
+    let hasNonRectMask = false;
+    let badgeX = bx0 * sxScale;
+    let badgeY = by0 * syScale;
+
+    if (srcLabels && maskObj) {
+      const { data: mdata, w: mw, h: mh } = maskObj;
+      let nz = 0;
+      for (let i = 0; i < mdata.length; i++) if (mdata[i]) nz++;
+      hasNonRectMask = overlapsSibling || nz < Math.floor(0.985 * mw * mh);
+
+      const dx0 = Math.max(0, Math.min(dbgW, Math.floor(bx0 * sxScale)));
+      const dy0 = Math.max(0, Math.min(dbgH, Math.floor(by0 * syScale)));
+      const dx1 = Math.max(dx0, Math.min(dbgW, Math.ceil(bx1 * sxScale)));
+      const dy1 = Math.max(dy0, Math.min(dbgH, Math.ceil(by1 * syScale)));
+      const lbl = Math.min(255, ri + 1);
+
+      if (dx1 > dx0 && dy1 > dy0) {
+        for (let dy = dy0; dy < dy1; dy++) {
+          const sy = Math.floor((dy + 0.5) * dp.h / dbgH) - (by0 | 0);
+          if (sy < 0 || sy >= mh) continue;
+          const mrow = sy * mw;
+          const lrow = dy * dbgW;
+          for (let dx = dx0; dx < dx1; dx++) {
+            const sx = Math.floor((dx + 0.5) * dp.w / dbgW) - (bx0 | 0);
+            if (sx < 0 || sx >= mw) continue;
+            if (mdata[mrow + sx]) srcLabels[lrow + dx] = lbl;
+          }
+        }
+        // Anchor badge cleanly inside the top-left of the actual mask (skipping overlapping diagonal corners)
+        const probeX = Math.max(dx0, Math.min(dx1 - 1, dx0 + rad + 5));
+        let foundAnchor = false;
+        for (let dy = dy0; dy < dy1; dy++) {
+          if (srcLabels[dy * dbgW + probeX] === lbl) {
+            badgeX = dx0;
+            badgeY = dy;
+            foundAnchor = true;
+            break;
+          }
+        }
+        if (!foundAnchor) {
+          for (let dy = dy0; dy < dy1 && !foundAnchor; dy++) {
+            const lrow = dy * dbgW;
+            for (let dx = dx0; dx < dx1; dx++) {
+              if (srcLabels[lrow + dx] === lbl) {
+                badgeX = dx;
+                badgeY = dy;
+                foundAnchor = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    return {
+      box: [bx0 * sxScale, by0 * syScale, bx1 * sxScale, by1 * syScale],
+      badgeAnchor: [badgeX, badgeY],
+      polygon: r.polygon ? r.polygon.map(([px, py]) => [px * sxScale, py * syScale]) : null,
+      hasMask: !!maskObj,
+      isOverlapMasked: hasNonRectMask,
+    };
+  });
+
+  return { srcLabels, regions: regionInfos };
+}

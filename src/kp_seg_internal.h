@@ -13,19 +13,26 @@
 #include "kp_internal.h"
 
 /* Freestanding deterministic exp(-x) for x >= 0 (no <math.h> dependency in wasm32/aarch64!).
- * Uses range reduction t = -x / 16 in [-0.75, 0] with 5th-order Horner Taylor + 4 squarings:
- * relative accuracy < 1e-6 on [0, 12], bit-exact across all IEEE-754 targets. */
+ * Uses range reduction t = -x / 64 in [-0.3125, 0] with 6th-order Horner Taylor + 6 squarings:
+ * relative accuracy < 5e-6 on [0, 12] (< 1.1e-5 on [0, 20)), NaN-safe, and bit-exact across IEEE-754 targets. */
 static inline float kp_seg_exp_neg_f(float x) {
-    if (x <= 0.0f) return 1.0f;
-    if (x >= 12.0f) return 0.0f;
-    float t = -x * 0.0625f;
-    float p = 1.0f + t * (1.0f + t * (0.5f + t * (0.16666667f + t * (0.04166667f + t * 0.00833333f))));
-    p *= p; p *= p; p *= p; p *= p;
+    if (!(x > 0.0f)) return (x == x) ? 1.0f : 0.0f;
+    if (x >= 20.0f) return 0.0f;
+    float t = -x * 0.015625f;
+    float p = 1.0f + t * (1.0f + t * (0.5f + t * (0.16666667f + t * (0.041666668f
+              + t * (0.0083333338f + t * 0.0013888889f)))));
+    p *= p; p *= p; p *= p; p *= p; p *= p; p *= p;
     return p;
 }
 
 static inline int64_t kp_seg_llround_d(double v) {
-    return (v >= 0.0) ? (int64_t)(v + 0.5) : -(int64_t)(-v + 0.5);
+    if (!(v == v)) return 0;
+    if (v >= 9223372036854774784.0) return INT64_MAX;
+    if (v <= -9223372036854774784.0) return INT64_MIN;
+    double a = (v >= 0.0) ? v : -v;
+    double f = kp_floor_d(a);
+    int64_t r = (int64_t)f + (((a - f) >= 0.5) ? 1 : 0);
+    return (v >= 0.0) ? r : -r;
 }
 
 enum {

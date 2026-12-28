@@ -1075,6 +1075,125 @@ static void test_c11_adversarial_memory_safety_and_ub_guards(void) {
     }
 }
 
+static void test_cache_signature_folio_and_hybrid_collapse_guard(void) {
+    /* 1) kp_config_cache_signature includes progress_bar_skip_cover & embed_thumbnail,
+     *    handles NaN deterministically, and returns -1 on tight buffer instead of silently truncating */
+    kp_config_t c1, c2;
+    kp_config_default(&c1);
+    c2 = c1;
+    char s1[256], s2[256], s3[256];
+    KP_CHECK(kp_config_cache_signature(&c1, s1, (int)sizeof(s1)) > 0);
+    KP_CHECK(strncmp(s1, "kp11:", 5) == 0);
+    c2.progress_bar_skip_cover = !c1.progress_bar_skip_cover;
+    KP_CHECK(kp_config_cache_signature(&c2, s2, (int)sizeof(s2)) > 0);
+    KP_CHECK(strcmp(s1, s2) != 0);
+    c2 = c1;
+    c2.embed_thumbnail = !c1.embed_thumbnail;
+    KP_CHECK(kp_config_cache_signature(&c2, s3, (int)sizeof(s3)) > 0);
+    KP_CHECK(strcmp(s1, s3) != 0);
+    c2 = c1;
+    c2.gamma = NAN;
+    KP_CHECK(kp_config_cache_signature(&c2, s2, (int)sizeof(s2)) > 0);
+    KP_CHECK(strstr(s2, "NaN") != NULL);
+    KP_CHECK_EQ(kp_config_cache_signature(&c1, s1, 20), -1); /* buffer too small -> fails closed */
+
+    /* 2) kp_audit_folio_u8 initializes all outputs cleanly even on tiny height (th < 12 -> bh_bot <= 0) */
+    uint8_t g10[64 * 10];
+    memset(g10, 255, sizeof(g10));
+    int ppx = -99, fpr = -99, surv = -99;
+    KP_CHECK_EQ(kp_audit_folio_u8(g10, g10, 64, 10, g10, 64, 10, &ppx, &fpr, &surv), 0);
+    KP_CHECK_EQ(ppx, 0);
+    KP_CHECK_EQ(fpr, 0);
+    KP_CHECK_EQ(surv, 0);
+
+    /* 2b) kp_audit_packing_geometry uses exact union area on overlapping uniform-scale composite screens
+     *     (no double-counting overlap inflation: 400*540 / (552*768) = 0.5095, NOT 0.7926!) */
+    {
+        const int ov_boxes[8] = { 0, 0, 400, 420, 0, 120, 400, 540 };
+        const float ov_sc[2] = { 1.0f, 1.0f };
+        const int st[1] = { 0 }, cnt[1] = { 2 };
+        double m_sc = 0.0, m_disp = 0.0, m_fill = 0.0;
+        KP_CHECK_EQ(kp_audit_packing_geometry(ov_boxes, ov_sc, st, cnt, 1, 552, 768, &m_sc, &m_disp, &m_fill), 0);
+        KP_CHECK_NEAR(m_fill, 216000.0 / (552.0 * 768.0), 0.002);
+        KP_CHECK_NEAR(m_disp, 1.0, 1e-6);
+
+        /* Extreme int32 overlapping boxes (INT_MIN..INT_MAX) MUST have zero int32/int64 overflow UB! */
+        const int ext_ov[8] = { -2147483647 - 1, -2147483647 - 1, 2147483647, 2147483647, 0, 0, 100, 100 };
+        const float ext_sc[2] = { 1e-6f, 1e-6f };
+        KP_CHECK_EQ(kp_audit_packing_geometry(ext_ov, ext_sc, st, cnt, 1, 800, 1200, &m_sc, &m_disp, &m_fill), 0);
+        KP_CHECK(isfinite(m_fill) && m_fill > 0.0);
+    }
+
+    /* 3) kp_hybrid_arbitrate_u8 MUST NOT collapse multi-panel neural output to whole-page (count==1)
+     *    over a minor empty-margin nit (ml_sc < 20), while negative control with severe defect (bisected
+     *    bubble / massive dropped ink, ml_sc >= 20) STILL falls back cleanly! */
+    {
+        /* Create a 2-panel page with a dark diagonal artwork bridge (so clean_gutters returns count == 1)
+         * and a minor 8.2% empty top strip (36px / 440px -> ml_sc ~ 12.3 < 20.0, while whole page has
+         * 36px / 900px = 4.0% < 5.5% -> sym_sc == 0.0!). */
+        const int W = 600, H = 900;
+        kp_canvas_t pg = kp_canvas_new(W, H, 255);
+        kp_canvas_draw_panel(&pg, 20, 36, 580, 420, 4, 165, 16);
+        kp_canvas_draw_panel(&pg, 20, 460, 580, 880, 4, 165, 16);
+        /* Thick diagonal art band (width=160, height=140) crossing y=440 so clean_gutters stays 1 box */
+        for (int k = 0; k < 140; k++) {
+            int bx = 220 + k, by = 370 + k;
+            kp_canvas_fill_rect(&pg, bx, by, bx + 40, by + 12, 18);
+        }
+        /* Neural boxes cover both panels cleanly; Panel 0 has 36px (8.2%) empty top margin -> minor nit */
+        int32_t ml_minor[18] = {
+            0, 0, W, 440, 0, 0, -1, 0, 0,
+            0, 440, W, H, 0, 0, -1, 0, 0,
+        };
+        kp_region_list_t ml_ok = {0}, out_ok = {0};
+        KP_CHECK_EQ(kp_region_list_build(&ml_ok, ml_minor, 2, NULL, 0, NULL, 0), 0);
+        int bg = 255;
+        KP_CHECK_EQ(kp_hybrid_arbitrate_u8(pg.px, W, H, &ml_ok, 255, 1, 552, 768, 1, 1, &out_ok, &bg), 0);
+        KP_CHECK_EQ(out_ok.count, 2); /* Minor margin nit MUST NOT collapse to whole-page! */
+        kp_region_list_free(&ml_ok);
+        kp_region_list_free(&out_ok);
+
+        /* Negative control: severely defective neural boxes that drop the entire bottom panel (> 100k ink!)
+         * -> ml_sc >> 20, MUST collapse to lossless whole page (count == 1)! */
+        int32_t ml_bad[18] = {
+            0, 80, 290, 420, 0, 0, -1, 0, 0,
+            290, 80, W, 420, 0, 0, -1, 0, 0,
+        };
+        kp_region_list_t ml_drop = {0}, out_drop = {0};
+        KP_CHECK_EQ(kp_region_list_build(&ml_drop, ml_bad, 2, NULL, 0, NULL, 0), 0);
+        KP_CHECK_EQ(kp_hybrid_arbitrate_u8(pg.px, W, H, &ml_drop, 255, 1, 552, 768, 1, 1, &out_drop, &bg), 0);
+        KP_CHECK_EQ(out_drop.count, 1); /* Severe dropped ink MUST fall back to lossless whole-page! */
+        kp_region_list_free(&ml_drop);
+        kp_region_list_free(&out_drop);
+        kp_canvas_free(&pg);
+    }
+
+    /* 4) progress_bar_skip_cover == 1 honors zero footer reserve on cover pages (is_cover == 1) */
+    {
+        kp_canvas_t cov = kp_canvas_new(600, 900, 255);
+        kp_canvas_draw_panel(&cov, 20, 20, 580, 880, 4, 150, 16);
+        kp_config_t c_skip, c_noskip;
+        kp_config_default(&c_skip);
+        c_skip.layout_mode = 2; /* whole */
+        c_skip.progress_bar = 1;
+        c_skip.progress_bar_height = 20;
+        c_skip.progress_bar_skip_cover = 1;
+        c_noskip = c_skip;
+        c_noskip.progress_bar_skip_cover = 0;
+        kp_page_result_t r_skip = {0}, r_noskip = {0};
+        KP_CHECK_EQ(kp_process_page_u8(cov.px, cov.w, cov.h, &c_skip, 1, 0, &r_skip), 0);
+        KP_CHECK_EQ(kp_process_page_u8(cov.px, cov.w, cov.h, &c_noskip, 1, 0, &r_noskip), 0);
+        KP_CHECK_EQ(r_skip.n_screens, 1);
+        KP_CHECK_EQ(r_noskip.n_screens, 1);
+        /* Cover with skip_cover=1 uses full height, producing strictly different pixels near bottom than skip_cover=0 */
+        KP_CHECK_EQ(r_skip.canvases_len, r_noskip.canvases_len);
+        KP_CHECK(memcmp(r_skip.canvases_u8, r_noskip.canvases_u8, (size_t)r_skip.canvases_len) != 0);
+        kp_page_result_free(&r_skip);
+        kp_page_result_free(&r_noskip);
+        kp_canvas_free(&cov);
+    }
+}
+
 int main(int argc, char **argv) {
     kp_test_init(argc, argv);
     KP_RUN_TEST(test_audit_all_10_orthogonal_metrics_and_pipeline);
@@ -1082,5 +1201,6 @@ int main(int argc, char **argv) {
     KP_RUN_TEST(test_photometry_trim_folio_and_spread_regressions);
     KP_RUN_TEST(test_audit_all_remaining_failure_injections_and_pipeline_modes);
     KP_RUN_TEST(test_c11_adversarial_memory_safety_and_ub_guards);
+    KP_RUN_TEST(test_cache_signature_folio_and_hybrid_collapse_guard);
     return kp_test_summary("test_audit_and_regress");
 }

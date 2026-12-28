@@ -4359,6 +4359,246 @@ static void test_t23_slanted_corner_double_border_3wall_bleed_dark_lut_and_roi_r
     }
 }
 
+/* T24: Top-2 geodesic k2 isolation (zero phantom affinity for distant panels k3..kK),
+ *      kp_region_list_build strict offset/dim validation, mask_w<=0 guard, & Otsu INT_MAX overflow guard */
+static void test_t24_top2_geodesic_isolation_and_bounds_hardening(void) {
+    /* 24A: 3-panel layout where Panels 0 & 1 share a top-row wide gutter containing an isolated
+     *      ink mark (x=232..248, y=120..150) outside Panels 0 & 1's masks; distant bottom Panel 2
+     *      has a faint residual probability blip (pm=16) there. With strict Top-2 (k1, k2) geodesic
+     *      reachability gating, Panel 2 gets zero geodesic affinity so top Panels 0/1 strictly own
+     *      the seam ink (whereas omitting the k2 check lets Panel 2 steal it!). Exact D1 verified. */
+    {
+        const int W = 480, H = 560;
+        const int mw = W / 8, mh = H / 8;
+        const size_t mp = (size_t)mw * (size_t)mh;
+        kp_canvas_t c = kp_canvas_new(W, H, 255u);
+        /* Two framed top panels + wide bottom panel + equidistant top-row SFX text atom (232..248, 110..170).
+         * Both top panels have faint tail overlap (pm=15) on the SFX atom and distant bottom Panel 2 has
+         * sub-threshold noise overlap (pm=75 < 128). With strict Top-2 (k1, k2) geodesic reachability gating
+         * (kp_geo_gate_reach_at), Bottom gets gr=0 so Top wins cleanly; omitting k2 gives Bottom phantom
+         * geodesic reachability votes so Bottom steals the top-row SFX! */
+        kp_canvas_draw_panel(&c, 24, 24, 212, 256, 4, 185u, 16u);
+        kp_canvas_draw_panel(&c, 268, 24, 456, 256, 4, 185u, 16u);
+        kp_canvas_draw_panel(&c, 24, 304, 456, 536, 4, 185u, 16u);
+        kp_canvas_fill_rect(&c, 232, 110, 248, 170, 20u);
+        int tbox[4] = { 232, 110, 248, 170 };
+        int tbox_m[4] = { W - 248, 110, W - 232, 170 };
+
+        uint8_t *pm = (uint8_t *)calloc(3u * mp, 1u);
+        KP_CHECK(pm != NULL);
+        fill_soft_rect_s8(pm + 0u * mp, mw, mh, W, H, 24, 24, 212, 256, 0.85, 240);
+        fill_soft_rect_s8(pm + 1u * mp, mw, mh, W, H, 268, 24, 456, 256, 0.85, 240);
+        fill_soft_rect_s8(pm + 2u * mp, mw, mh, W, H, 24, 304, 456, 536, 0.85, 240);
+        for (int gy = 13; gy <= 22; gy++) {
+            for (int gx = 28; gx <= 31; gx++) {
+                pm[0u * mp + (size_t)gy * (size_t)mw + (size_t)gx] = 15u;
+                pm[1u * mp + (size_t)gy * (size_t)mw + (size_t)gx] = 15u;
+                pm[2u * mp + (size_t)gy * (size_t)mw + (size_t)gx] = 75u;
+            }
+        }
+        float confs[3] = {0.93f, 0.93f, 0.93f};
+
+        kp_region_list_t r1 = {0}, r2 = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(c.px, W, H, pm, confs, 3, NULL, NULL, 0, tbox, 1, mw, mh, 255, 1, &r1), 0);
+        KP_CHECK_EQ(r1.count, 3);
+        int top_owners = 0, bot_owners = 0;
+        for (int i = 0; i < r1.count; i++) {
+            /* Identify bottom panel by y1 > 400 (cannot be disguised if bottom panel stretches y0 upward!) */
+            int is_bot = (r1.regions[i].y1 > 400);
+            if (is_bot) KP_CHECK(r1.regions[i].y0 >= 295);
+            if (region_owns_px(&r1, i, 240, 140)) {
+                if (is_bot) bot_owners++;
+                else top_owners++;
+            }
+        }
+        KP_CHECK_EQ(top_owners, 1);
+        KP_CHECK_EQ(bot_owners, 0);
+
+        kp_canvas_t cm = kp_canvas_mirror_x(&c);
+        uint8_t *pm_m = (uint8_t *)calloc(3u * mp, 1u);
+        KP_CHECK(pm_m != NULL);
+        mirror_masks_x(pm, pm_m, 3, mw, mh);
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(cm.px, W, H, pm_m, confs, 3, NULL, NULL, 0, tbox_m, 1, mw, mh, 255, 0, &r2), 0);
+        assert_d1_region_lists_exact(&r1, &r2, W, H);
+        kp_region_list_free(&r1); kp_region_list_free(&r2);
+        free(pm); free(pm_m); kp_canvas_free(&c); kp_canvas_free(&cm);
+    }
+
+    /* 24B: kp_region_list_build rejects OOB poly_offset/poly_count and OOB mask_offset/mask_dims */
+    {
+        kp_region_list_t rl = {0};
+        double poly[6] = {0, 0, 10, 0, 0, 10};
+        uint8_t mask[16];
+        memset(mask, 255, sizeof(mask));
+        int32_t bad_poly[9] = {0, 0, 10, 10, 2, 3, -1, 0, 0}; /* (2+3)*2 = 10 > poly_xy_len(6) */
+        int32_t bad_mask[9] = {0, 0, 4, 4, 0, 0, 8, 4, 4};    /* 8 + 16 = 24 > masks_len(16) */
+        int32_t bad_mdim[9] = {0, 0, 4, 4, 0, 0, 0, -4, 4};   /* negative mask_w */
+        int32_t ok_reg[9]   = {0, 0, 4, 4, 0, 3, 0, 4, 4};
+        KP_CHECK_EQ(kp_region_list_build(&rl, bad_poly, 1, poly, 6, NULL, 0), -1);
+        KP_CHECK_EQ(kp_region_list_build(&rl, bad_mask, 1, NULL, 0, mask, 16), -1);
+        KP_CHECK_EQ(kp_region_list_build(&rl, bad_mdim, 1, NULL, 0, mask, 16), -1);
+        KP_CHECK_EQ(kp_region_list_build(&rl, ok_reg, 1, poly, 6, mask, 16), 0);
+        kp_region_list_free(&rl);
+    }
+
+    /* 24C: kp_segment_ml_masks_u8 rejects non-positive mask_w / mask_h when n_panels > 0 */
+    {
+        uint8_t g[64 * 64];
+        memset(g, 255, sizeof(g));
+        uint8_t pm[16] = {255};
+        float cf[1] = {0.9f};
+        kp_region_list_t rl = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g, 64, 64, pm, cf, 1, NULL, NULL, 0, NULL, 0, 0, 8, 255, 1, &rl), -1);
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g, 64, 64, pm, cf, 1, NULL, NULL, 0, NULL, 0, 8, -1, 255, 1, &rl), -1);
+        kp_region_list_free(&rl);
+    }
+
+    /* 24D: kp_otsu_threshold_hist_c rejects total > INT_MAX / h_sum > INT_MAX cleanly (returns 128) */
+    {
+        int32_t h_big[256] = {0};
+        h_big[10] = 1500000000;
+        h_big[240] = 1500000000; /* h_sum = 3e9 > INT_MAX -> safely falls back to 128 without overflow! */
+        KP_CHECK_EQ(kp_otsu_threshold_hist_c(h_big, 2500000000LL), 128);
+        KP_CHECK_EQ(kp_otsu_threshold_hist_c(h_big, 1000LL), 128);
+        /* Negative control: valid histogram with total == 2000 still finds exact midpoint */
+        int32_t h_ok[256] = {0};
+        h_ok[30] = 1000;
+        h_ok[220] = 1000;
+        int t = kp_otsu_threshold_hist_c(h_ok, 2000LL);
+        KP_CHECK(t >= 30 && t <= 220);
+    }
+
+    /* 24E: Stage 5 shared-border hairline whisker reassignment + protruding-gutter negative control + exact D1 */
+    {
+        const int W = 400, H = 200;
+        kp_canvas_t g = kp_canvas_new(W, H, 255);
+        /* Two touching panels sharing vertical wall x=140 and continuous 4px bottom border y=176..180 */
+        kp_canvas_draw_panel(&g, 20, 20, 140, 180, 4, 170, 15);
+        kp_canvas_draw_panel(&g, 138, 20, 380, 180, 4, 170, 15);
+        /* Add a protruding sword/line sticking 28px into white gutter at right edge x=380..400, y=90..94
+         * (negative control: background on both sides -> MUST NOT be pruned or reassigned!) */
+        kp_canvas_fill_rect(&g, 378, 90, 396, 94, 15);
+
+        /* Synthetic ML masks: Panel 0 (right) over-extends a 4px bottom-border whisker 52px under Panel 1! */
+        uint8_t *pm = (uint8_t *)calloc(2u * (size_t)W * (size_t)H, 1u);
+        KP_CHECK(pm != NULL);
+        for (int y = 20; y < 180; y++) {
+            for (int x = 140; x < 396; x++) pm[(size_t)y * (size_t)W + (size_t)x] = 240u;
+            for (int x = 20; x < 140; x++) {
+                if (y >= 176 && x >= 88) pm[(size_t)y * (size_t)W + (size_t)x] = 245u; /* leaked 52px border whisker! */
+                else pm[(size_t)W * (size_t)H + (size_t)y * (size_t)W + (size_t)x] = 240u;
+            }
+        }
+        float pcf[2] = { 0.95f, 0.95f };
+        kp_region_list_t rl = {0}, rlm = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g.px, W, H, pm, pcf, 2, NULL, NULL, 0, NULL, 0, W, H, 255, 1, &rl), 0);
+        KP_CHECK_EQ(rl.count, 2);
+        /* Right panel (RTL index 0) MUST snap cleanly to x0 >= 134 (whisker at x=88..137 reassigned!)
+         * AND preserve its right gutter protrusion x1 >= 394 (negative control!) */
+        KP_CHECK(rl.regions[0].x0 >= 134);
+        KP_CHECK(rl.regions[0].x1 >= 394);
+        /* Left panel (RTL index 1) MUST keep its complete unbroken bottom border y1 >= 178 */
+        KP_CHECK(rl.regions[1].y1 >= 178);
+
+        /* Exact D1 horizontal mirror equivariance */
+        kp_canvas_t gm = kp_canvas_mirror_x(&g);
+        uint8_t *pmm = (uint8_t *)calloc(2u * (size_t)W * (size_t)H, 1u);
+        KP_CHECK(pmm != NULL);
+        for (int k = 0; k < 2; k++) {
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                    pmm[(size_t)k * (size_t)W * (size_t)H + (size_t)y * (size_t)W + (size_t)(W - 1 - x)] =
+                        pm[(size_t)k * (size_t)W * (size_t)H + (size_t)y * (size_t)W + (size_t)x];
+        }
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(gm.px, W, H, pmm, pcf, 2, NULL, NULL, 0, NULL, 0, W, H, 255, 0, &rlm), 0);
+        KP_CHECK_EQ(rlm.count, 2);
+        KP_CHECK_EQ(rlm.regions[0].x1, W - rl.regions[0].x0);
+        KP_CHECK_EQ(rlm.regions[0].x0, W - rl.regions[0].x1);
+        KP_CHECK_EQ(rlm.regions[1].y1, rl.regions[1].y1);
+        free(pm); free(pmm);
+        kp_region_list_free(&rl); kp_region_list_free(&rlm);
+        kp_canvas_free(&g); kp_canvas_free(&gm);
+    }
+
+    /* 24F: Stage 5 Pass 2 negative controls:
+     *   (a) Pass-1 blank-blob pruning on a thin touching 320x8 strip panel MUST NOT leave stale obox
+     *       that lets Pass 2 erase the strip panel (count must stay 2!);
+     *   (b) Pass-1 blank-blob pruning on a whiskered panel MUST NOT mask whisker cleanup;
+     *   (c) Touching 10-degree slanted diagonal panels MUST NOT have their acute corners chopped! */
+    {
+        /* (a) Thin 320x8 touching strip panel + detached blank-paper ML blob pruned by Pass 1 */
+        const int W = 400, H = 240;
+        kp_canvas_t g = kp_canvas_new(W, H, 255);
+        kp_canvas_draw_panel(&g, 40, 40, 360, 190, 4, 170, 15);
+        kp_canvas_fill_rect(&g, 40, 190, 360, 198, 20); /* genuine dark 320x8 touching strip panel */
+        uint8_t *pm = (uint8_t *)calloc(2u * (size_t)W * (size_t)H, 1u);
+        KP_CHECK(pm != NULL);
+        for (int y = 40; y < 190; y++)
+            for (int x = 40; x < 360; x++) pm[(size_t)y * (size_t)W + (size_t)x] = 240u;
+        for (int y = 190; y < 198; y++)
+            for (int x = 40; x < 360; x++) pm[(size_t)W * (size_t)H + (size_t)y * (size_t)W + (size_t)x] = 240u;
+        for (int y = 0; y < 34; y++)
+            for (int x = 40; x < 120; x++) pm[(size_t)W * (size_t)H + (size_t)y * (size_t)W + (size_t)x] = 240u;
+        float pcf[2] = { 0.95f, 0.95f };
+        kp_region_list_t rl = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g.px, W, H, pm, pcf, 2, NULL, NULL, 0, NULL, 0, W, H, 255, 1, &rl), 0);
+        KP_CHECK_EQ(rl.count, 2);
+        free(pm);
+        kp_region_list_free(&rl);
+        kp_canvas_free(&g);
+
+        /* (b) Touching whiskered panel + detached blank-paper ML blob pruned by Pass 1 */
+        const int W2 = 400, H2 = 200;
+        kp_canvas_t g2 = kp_canvas_new(W2, H2, 255);
+        kp_canvas_draw_panel(&g2, 120, 20, 240, 180, 4, 170, 15);
+        kp_canvas_draw_panel(&g2, 238, 20, 360, 180, 4, 170, 15);
+        uint8_t *pm2 = (uint8_t *)calloc(2u * (size_t)W2 * (size_t)H2, 1u);
+        KP_CHECK(pm2 != NULL);
+        for (int y = 20; y < 180; y++) {
+            for (int x = 240; x < 360; x++) pm2[(size_t)y * (size_t)W2 + (size_t)x] = 240u;
+            for (int x = 120; x < 240; x++) {
+                if (y >= 176 && x >= 188) pm2[(size_t)y * (size_t)W2 + (size_t)x] = 245u;
+                else pm2[(size_t)W2 * (size_t)H2 + (size_t)y * (size_t)W2 + (size_t)x] = 240u;
+            }
+        }
+        /* Detached zero-ink blank blob far left on Panel 0 (pruned by Pass 1) */
+        for (int y = 40; y < 120; y++)
+            for (int x = 10; x < 80; x++) pm2[(size_t)y * (size_t)W2 + (size_t)x] = 240u;
+        kp_region_list_t rl2 = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g2.px, W2, H2, pm2, pcf, 2, NULL, NULL, 0, NULL, 0, W2, H2, 255, 1, &rl2), 0);
+        KP_CHECK_EQ(rl2.count, 2);
+        KP_CHECK(rl2.regions[0].x0 >= 234); /* whisker at x=188..237 cleanly removed despite Pass-1 blank blob! */
+        free(pm2);
+        kp_region_list_free(&rl2);
+        kp_canvas_free(&g2);
+
+        /* (c) Touching 10-degree slanted diagonal panels MUST keep acute corners intact (zero corner chop!) */
+        const int W3 = 600, H3 = 400;
+        kp_canvas_t g3 = kp_canvas_new(W3, H3, 255);
+        kp_canvas_draw_panel(&g3, 30, 30, 570, 370, 4, 175, 15);
+        uint8_t *pm3 = (uint8_t *)calloc(2u * (size_t)W3 * (size_t)H3, 1u);
+        KP_CHECK(pm3 != NULL);
+        for (int y = 30; y < 370; y++) {
+            for (int x = 30; x < 570; x++) {
+                /* Diagonal divider y_div(x) = 368 - 0.18 * (x - 30): bottom-left acute corner at x=30 */
+                int y_div = 368 - (int)((x - 30) * 18 / 100);
+                if (y >= y_div - 2 && y <= y_div + 2) g3.px[(size_t)y * (size_t)W3 + (size_t)x] = 15u;
+                if (y < y_div) pm3[(size_t)y * (size_t)W3 + (size_t)x] = 240u;
+                else pm3[(size_t)W3 * (size_t)H3 + (size_t)y * (size_t)W3 + (size_t)x] = 240u;
+            }
+        }
+        kp_region_list_t rl3 = {0};
+        KP_CHECK_EQ(kp_segment_ml_masks_u8(g3.px, W3, H3, pm3, pcf, 2, NULL, NULL, 0, NULL, 0, W3, H3, 255, 1, &rl3), 0);
+        KP_CHECK_EQ(rl3.count, 2);
+        /* Bottom diagonal panel's acute left tip MUST reach <= 42 (not chopped to 68+!) */
+        int bot_idx = (rl3.regions[0].y1 >= rl3.regions[1].y1 && rl3.regions[0].y0 > rl3.regions[1].y0) ? 0 : 1;
+        KP_CHECK(rl3.regions[bot_idx].x0 <= 42);
+        free(pm3);
+        kp_region_list_free(&rl3);
+        kp_canvas_free(&g3);
+    }
+}
+
 int main(int argc, char **argv) {
     kp_test_init(argc, argv);
     KP_RUN_TEST(test_t01_exact_d1_mirror_equivariance);
@@ -4384,5 +4624,6 @@ int main(int argc, char **argv) {
     KP_RUN_TEST(test_t21_inset_bright_cavity_jordan_perp_corridor_cavity_and_peeler_dos);
     KP_RUN_TEST(test_t22_cavity_wavefront_inset_occlusion_tjunc_and_overhang_atomicity);
     KP_RUN_TEST(test_t23_slanted_corner_double_border_3wall_bleed_dark_lut_and_roi_resample);
+    KP_RUN_TEST(test_t24_top2_geodesic_isolation_and_bounds_hardening);
     return kp_test_summary("test_variational_segment");
 }

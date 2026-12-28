@@ -120,6 +120,11 @@ int main(void) {
         return 1;
     }
     int has_cvc5 = command_exists("cvc5");
+    const char *allow_no_cvc5 = getenv("KP_ALLOW_NO_CVC5");
+    if (!has_cvc5 && !(allow_no_cvc5 && strcmp(allow_no_cvc5, "1") == 0)) {
+        fprintf(stderr, "[FAIL] cvc5 binary not found in PATH (set KP_ALLOW_NO_CVC5=1 to override dual-solver check)\n");
+        return 1;
+    }
     int n_nonvac = count_checks(nonvac);
     int n_safety = count_checks(safety);
     if (n_nonvac <= 0 || n_safety <= 0 || n_nonvac != n_safety) {

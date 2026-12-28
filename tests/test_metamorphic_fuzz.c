@@ -145,20 +145,30 @@ static void test_property_dag_dp_bezel_500_seeds(void) {
             KP_CHECK_EQ(ord_rtl[i], ord_ltr[i]);
         }
 
-        /* Pack ordered boxes with DP solver & verify partition + finite positive scales */
-        int ord_boxes[10 * 4];
-        for (int i = 0; i < n; i++) memcpy(ord_boxes + i * 4, boxes + ord_rtl[i] * 4, 4 * sizeof(int));
-        int sc_st[10], sc_ct[10], sc_ly[10];
-        float p_sc[10];
+        /* Pack ordered boxes with DP solver & verify partition + exact D1 mirror equivariance */
+        int ord_boxes[10 * 4], mir_ord_boxes[10 * 4];
+        for (int i = 0; i < n; i++) {
+            memcpy(ord_boxes + i * 4, boxes + ord_rtl[i] * 4, 4 * sizeof(int));
+            memcpy(mir_ord_boxes + i * 4, mir + ord_ltr[i] * 4, 4 * sizeof(int));
+        }
+        int sc_st[10], sc_ct[10], sc_ly[10], sc_st_m[10], sc_ct_m[10], sc_ly_m[10];
+        float p_sc[10], p_sc_m[10];
         int ns = pack_upright_dp_c(ord_boxes, n, pw, ph, 1, 480, 800, 1.48f, 2.45f, 0.61f, 12, NULL, sc_st, sc_ct, sc_ly, p_sc);
+        int ns_m = pack_upright_dp_c(mir_ord_boxes, n, pw, ph, 0, 480, 800, 1.48f, 2.45f, 0.61f, 12, NULL, sc_st_m, sc_ct_m, sc_ly_m, p_sc_m);
         KP_CHECK(ns >= 0 && ns <= n);
+        KP_CHECK_EQ(ns, ns_m);
         if (ns > 0) {
             int cur = 0;
             for (int s = 0; s < ns; s++) {
                 KP_CHECK_EQ(sc_st[s], cur);
-                KP_CHECK(sc_ct[s] >= 1 && sc_ct[s] <= 4);
+                KP_CHECK_EQ(sc_st[s], sc_st_m[s]);
+                KP_CHECK_EQ(sc_ct[s], sc_ct_m[s]);
+                KP_CHECK_EQ(sc_ly[s], sc_ly_m[s]);
+                KP_CHECK(sc_ct[s] >= 1 && sc_ct[s] <= 6);
+                KP_CHECK(sc_ly[s] >= 1 && sc_ly[s] <= 6);
                 for (int m = 0; m < sc_ct[s]; m++) {
                     KP_CHECK(isfinite(p_sc[cur + m]) && p_sc[cur + m] > 0.0f);
+                    KP_CHECK(p_sc[cur + m] == p_sc_m[cur + m]);
                 }
                 cur += sc_ct[s];
             }

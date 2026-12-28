@@ -148,6 +148,7 @@ KP_API int kp_sha256_file(const char *path, char out_hex[65]) {
     size_t nr;
     while ((nr = fread(buf, 1u, 262144u, fp)) > 0u) {
         kp_sha256_update(&ctx, buf, nr);
+        if (nr < 262144u) break;
     }
     int err = ferror(fp);
     free(buf);
@@ -299,6 +300,17 @@ static void kp_inst_list_free(kp_inst_list_t *l) {
     l->items = NULL; l->len = 0; l->cap = 0;
 }
 
+static void kp_inst_list_move(kp_inst_list_t *dst, kp_inst_list_t *src) {
+    if (dst == src) return;
+    kp_inst_list_free(dst);
+    dst->items = src->items;
+    dst->len = src->len;
+    dst->cap = src->cap;
+    src->items = NULL;
+    src->len = 0;
+    src->cap = 0;
+}
+
 static int kp_inst_list_push(kp_inst_list_t *l, kp_inst_t it) {
     if (l->len >= l->cap) {
         int nc = l->cap ? l->cap * 2 : 16;
@@ -317,9 +329,10 @@ static int parse_raw_instances(
     kp_inst_list_t by_cls[4]
 ) {
     if (!raw || raw->n_dets < 0 || (raw->n_dets > 0 && (!raw->dets || !raw->labels))) return -1;
+    if (raw->masks && (raw->mask_dim <= 0 || raw->mask_dim > KOMAPRESS_MAX_DIM)) return -1;
     float thrs[4] = { balloon_conf, panel_conf, text_conf, text_conf };
     size_t m_plane = (size_t)nw * (size_t)nh;
-    size_t raw_plane = (size_t)raw->mask_dim * (size_t)raw->mask_dim;
+    size_t raw_plane = (raw->mask_dim > 0) ? ((size_t)raw->mask_dim * (size_t)raw->mask_dim) : 0u;
     for (int i = 0; i < raw->n_dets; i++) {
         int64_t lbl = raw->labels[i];
         if (lbl < 0 || lbl > 3) continue;
@@ -370,7 +383,11 @@ static int parse_raw_instances(
             }
         }
         kp_inst_t it = { x0, y0, x1, y1, sc, m };
-        if (kp_inst_list_push(&by_cls[c], it) != 0) return -1;
+        kp_inst_list_t *dst_l = (c == 0) ? &by_cls[0]
+                              : (c == 1) ? &by_cls[1]
+                              : (c == 2) ? &by_cls[2]
+                              : &by_cls[3];
+        if (kp_inst_list_push(dst_l, it) != 0) return -1;
     }
     return 0;
 }
@@ -447,7 +464,7 @@ static int fuse_d1_instances(
         const kp_inst_t *b = &mir->items[j];
         float *um = NULL;
         if (b->mask) {
-            um = (float *)malloc(m_plane * sizeof(float));
+            um = (float *)calloc(m_plane, sizeof(float));
             if (!um) { kp_inst_list_free(&unmir); return -1; }
             for (int y = 0; y < nh; y++) {
                 const float *sr = b->mask + (size_t)y * (size_t)nw;
@@ -587,6 +604,7 @@ struct kp_rtmdet_t {
     float balloon_conf;
     float text_conf;
     char device_name[64];
+    char cache_id[96];
 };
 
 static int resolve_model_path(const char *model_path, char *out, size_t cap) {
@@ -669,10 +687,15 @@ KP_API kp_rtmdet_t *kp_rtmdet_create(
     char resolved[1024];
     if (resolve_model_path(model_path, resolved, sizeof(resolved)) != 0) return NULL;
 
-    /* Verify SHA-256 digest of default official weights */
+    /* Compute SHA-256 of resolved weights (always verify official default weights; embed hash in cache ID) */
+    char hex[65] = "";
+    if (kp_sha256_file(resolved, hex) != 0) {
+        fprintf(stderr, "[komapress] Failed to read/hash neural model '%s'\n", resolved);
+        return NULL;
+    }
     if (!model_path || strstr(resolved, KOMAPRESS_DEFAULT_MODEL_FILENAME) != NULL) {
-        char hex[65];
-        if (kp_sha256_file(resolved, hex) != 0 || strcmp(hex, KOMAPRESS_DEFAULT_MODEL_SHA256) != 0) {
+        if (strcmp(hex, KOMAPRESS_DEFAULT_MODEL_SHA256) != 0) {
+            fprintf(stderr, "[komapress] Neural model SHA-256 mismatch for '%s' (got %.16s...)\n", resolved, hex);
             return NULL;
         }
     }
@@ -691,6 +714,14 @@ KP_API kp_rtmdet_t *kp_rtmdet_create(
     const char *dev = (device_pref && device_pref[0]) ? device_pref : getenv("KOMAPRESS_DEVICE");
     if (!dev || !dev[0]) dev = "AUTO";
     const char *cdir = (ov_cache_dir && ov_cache_dir[0]) ? ov_cache_dir : getenv("KOMAPRESS_OV_CACHE_DIR");
+    char default_cdir[1024] = "";
+    if (!cdir || !cdir[0]) {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            int cn = snprintf(default_cdir, sizeof(default_cdir), "%s/.cache/komapress/ov_cache", home);
+            if (cn > 0 && (size_t)cn < sizeof(default_cdir)) cdir = default_cdir;
+        }
+    }
 
     kp_rtmdet_t *det = (kp_rtmdet_t *)calloc(1u, sizeof(kp_rtmdet_t));
     if (!det) { dlclose(dl); return NULL; }
@@ -709,6 +740,7 @@ KP_API kp_rtmdet_t *kp_rtmdet_create(
         free(det);
         return NULL;
     }
+    snprintf(det->cache_id, sizeof(det->cache_id), "%s:tta%d:%.16s", det->device_name, det->d1_tta, hex);
     return det;
 }
 
@@ -729,11 +761,17 @@ KP_API kp_rtmdet_t *kp_rtmdet_create_mock(
     det->balloon_conf = 0.35f;
     det->text_conf = 0.32f;
     snprintf(det->device_name, sizeof(det->device_name), "Mock");
+    snprintf(det->cache_id, sizeof(det->cache_id), "Mock:tta%d", det->d1_tta);
     return det;
 }
 
 KP_API const char *kp_rtmdet_device_name(const kp_rtmdet_t *det) {
     return det ? det->device_name : "None";
+}
+
+const char *kp_rtmdet_cache_id(const kp_rtmdet_t *det) {
+    if (!det) return "Symbolic";
+    return det->cache_id[0] ? det->cache_id : det->device_name;
 }
 
 KP_API void kp_rtmdet_destroy(kp_rtmdet_t *det) {
@@ -821,13 +859,21 @@ KP_API int kp_rtmdet_detect_u8(
             rc = det->ov_one(det->ov_handle, t_orig, &raw1);
         }
         free(t_orig);
-        if (rc != 0) { kp_rtmdet_raw_free(&raw1); return -1; }
+        if (rc != 0) {
+            kp_rtmdet_raw_free(&raw1);
+            if (!det->mock_fn) {
+                /* Graceful symbolic fallback on transient hardware/OpenVINO runtime error */
+                return kp_hybrid_arbitrate_u8(gray, w, h, NULL, bg, rtl, target_w, target_h,
+                                              diagonal_panels, split_wide_panels, out_regions, out_bg);
+            }
+            return -1;
+        }
         rc = parse_raw_instances(&raw1, nw, nh, px, py, det->panel_conf, det->balloon_conf, det->text_conf, cls1);
         kp_rtmdet_raw_free(&raw1);
         if (rc != 0) goto cleanup;
-        p_final = cls1[1]; memset(&cls1[1], 0, sizeof(cls1[1]));
-        b_final = cls1[0]; memset(&cls1[0], 0, sizeof(cls1[0]));
-        t_final = cls1[2]; memset(&cls1[2], 0, sizeof(cls1[2]));
+        kp_inst_list_move(&p_final, &cls1[1]);
+        kp_inst_list_move(&b_final, &cls1[0]);
+        kp_inst_list_move(&t_final, &cls1[2]);
         for (int i = 0; i < cls1[3].len; i++) {
             kp_inst_t it = cls1[3].items[i];
             it.mask = NULL;
@@ -856,7 +902,14 @@ KP_API int kp_rtmdet_detect_u8(
             }
         }
         free(t_orig); free(t_mir);
-        if (rc != 0) { kp_rtmdet_raw_free(&raw1); kp_rtmdet_raw_free(&raw2); return -1; }
+        if (rc != 0) {
+            kp_rtmdet_raw_free(&raw1); kp_rtmdet_raw_free(&raw2);
+            if (!det->mock_fn) {
+                return kp_hybrid_arbitrate_u8(gray, w, h, NULL, bg, rtl, target_w, target_h,
+                                              diagonal_panels, split_wide_panels, out_regions, out_bg);
+            }
+            return -1;
+        }
         rc = parse_raw_instances(&raw1, nw, nh, px, py, det->panel_conf, det->balloon_conf, det->text_conf, cls1);
         if (rc == 0) rc = parse_raw_instances(&raw2, nw, nh, px, py, det->panel_conf, det->balloon_conf, det->text_conf, cls2);
         kp_rtmdet_raw_free(&raw1); kp_rtmdet_raw_free(&raw2);
@@ -870,7 +923,7 @@ KP_API int kp_rtmdet_detect_u8(
             kp_inst_list_free(&t2); kp_inst_list_free(&t3);
             rc = -1; goto cleanup;
         }
-        t_final = t2;
+        kp_inst_list_move(&t_final, &t2);
         for (int i = 0; i < t3.len; i++) {
             kp_inst_t it = t3.items[i]; it.mask = NULL;
             if (kp_inst_list_push(&t_final, it) != 0) { kp_inst_list_free(&t3); rc = -1; goto cleanup; }

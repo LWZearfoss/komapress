@@ -112,6 +112,41 @@ static void test_render_canvas_and_xtc_roundtrip(void) {
     memcpy(bad, xtc_buf, (size_t)xtc_len);
     KP_CHECK(kp_xtc_validate_mem(bad, 40, NULL) < 0); /* truncated header */
     KP_CHECK(kp_xtc_validate_mem(bad, xtc_len - 10, NULL) < 0); /* truncated thumbnail */
+
+    /* Strict header flag & offset validation regressions */
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    bad[8] = 2u; /* invalid readDirection (must be 0 or 1) */
+    KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    bad[11] = 2u; /* invalid hasChapters flag (must be 0 or 1) */
+    KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    memset(bad + 48, 0, 8); /* hasChapters == 1 but chapterOffset == 0 -> must reject */
+    KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    /* dataOffset = xtc_len + 16 (out of bounds!) -> must reject */
+    uint64_t bad_doff = xtc_len + 16u;
+    for (int k = 0; k < 8; k++) bad[32 + k] = (uint8_t)((bad_doff >> (k * 8)) & 0xFFu);
+    KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    /* Metadata claims 99 chapters (meta+246) while chapter table only holds 2 -> truncated chapter table rejected */
+    bad[56 + 246] = 99u; bad[56 + 247] = 0u;
+    KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+
+    memcpy(bad, xtc_buf, (size_t)xtc_len);
+    /* Corrupt index entry 0 offset to overlap header/metadata (< 56) -> rejected */
+    uint64_t idx_off = 0;
+    for (int k = 0; k < 8; k++) idx_off |= ((uint64_t)bad[24 + k] << (k * 8));
+    if (idx_off + 16u <= xtc_len) {
+        uint64_t overlap_off = 64u; /* inside metadata [56..312) */
+        for (int k = 0; k < 8; k++) bad[idx_off + (uint64_t)k] = (uint8_t)((overlap_off >> (k * 8)) & 0xFFu);
+        KP_CHECK(kp_xtc_validate_mem(bad, xtc_len, NULL) < 0);
+    }
+
     free(bad);
     kp_free_buf(xtc_buf);
 

@@ -181,7 +181,7 @@ function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config,
     const scr0 = { regions: [{ box: [0, 0, t0.w, t0.h], polygon: null, mask: null }], layout: "whole", scales: [sc0], zoom: 1.0 };
     debugPages.push({ gray: n0, w: t0.w, h: t0.h, regions: scr0.regions, bg: bg0 });
     const canvas0 = composeScreen(n0, t0.w, t0.h, scr0, vp.targetW, vp.targetH, bg0, 0, config.rtl, vp.footerReserve, vp.insets, vp.descreen);
-    screensOut.push({ gray: canvas0, w: vp.targetW, h: vp.targetH, zoom: 1.0, panelCount: 1, debugPageIdx: debugPages.length - 1 });
+    screensOut.push({ gray: canvas0, w: vp.targetW, h: vp.targetH, zoom: 1.0, panelCount: 1, layout: "whole", regionIndices: [0], debugPageIdx: debugPages.length - 1 });
     return;
   }
 
@@ -212,12 +212,17 @@ function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config,
       curGray, curW, curH, scr, vp.targetW, vp.targetH, bg,
       config.panelGap ?? 12, config.rtl, vp.footerReserve, vp.insets, vp.descreen
     );
+    const regionIndices = scr.regions
+      .map((rg) => regions.indexOf(rg))
+      .filter((idx) => idx >= 0);
     screensOut.push({
       gray: canvas,
       w: vp.targetW,
       h: vp.targetH,
       zoom: scr.zoom,
       panelCount: scr.regions.length,
+      layout: scr.layout || "solo",
+      regionIndices,
       debugPageIdx,
     });
     for (let ni = 0; ni < notes.length; ni++) {
@@ -232,6 +237,8 @@ function emitPackedScreens(curGray, curW, curH, regions, bg, packed, vp, config,
         h: vp.targetH,
         zoom: 1.0,
         panelCount: 1,
+        layout: "note",
+        regionIndices: [],
         debugPageIdx,
       });
     }
@@ -268,7 +275,7 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
       const bg = inferCanvasBg(prep.gray, prep.w, prep.h);
       const canvas = composeScreen(prep.gray, prep.w, prep.h, screen, vp.targetW, vp.targetH, bg, 0, config.rtl, vp.footerReserve, vp.insets, vp.descreen);
       debugPages.push({ gray: prep.gray, w: prep.w, h: prep.h, regions: screen.regions, bg });
-      screensOut.push({ gray: canvas, w: vp.targetW, h: vp.targetH, zoom: 1.0, panelCount: 1, debugPageIdx: debugPages.length - 1 });
+      screensOut.push({ gray: canvas, w: vp.targetW, h: vp.targetH, zoom: 1.0, panelCount: 1, layout: "whole", regionIndices: [0], debugPageIdx: debugPages.length - 1 });
       continue;
     }
 
@@ -293,7 +300,8 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
       const landRes = footerReservePx(config, landVisH);
       const landAvailH = Math.max(1, landVisH - landRes);
       const baseScale = Math.min(vp.visW / prep.w, vp.visH / prep.h);
-      for (const box of halvesBoxes) {
+      for (let hi = 0; hi < halvesBoxes.length; hi++) {
+        const box = halvesBoxes[hi];
         const bw = Math.max(1, box[2] - box[0]);
         const bh = Math.max(1, box[3] - box[1]);
         const slice = new Uint8Array(bw * bh);
@@ -318,6 +326,8 @@ export function processSourceImageToCanvases(rawGray, rawW, rawH, config) {
           visualH: landH,
           zoom: scale / baseScale,
           panelCount: 1,
+          layout: "landscape_half",
+          regionIndices: [hi],
           debugPageIdx: debugPages.length - 1,
         });
       }

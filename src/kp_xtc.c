@@ -393,12 +393,14 @@ KP_API int kp_xtc_validate_mem(
     int has_meta = (int)buf[9];
     int has_thumbs = (int)buf[10];
     int has_chapters = (int)buf[11];
+    if (read_dir > 1 || has_meta > 1 || has_thumbs > 1 || has_chapters > 1) return -3;
 
     uint64_t meta_off = kp_rd_u64_le(buf + 16);
     uint64_t pt_off = kp_rd_u64_le(buf + 24);
     uint64_t data_off = kp_rd_u64_le(buf + 32);
     uint64_t thumb_off = kp_rd_u64_le(buf + 40);
     uint64_t chap_off = kp_rd_u64_le(buf + 48);
+    if (data_off != 0ULL && (data_off < KP_XTC_HEADER_SIZE || data_off > size)) return -7;
 
     kp_xtc_info_t info;
     memset(&info, 0, sizeof(info));
@@ -429,6 +431,7 @@ KP_API int kp_xtc_validate_mem(
 
     uint64_t pt_sz = (uint64_t)page_count * KP_XTC_PAGE_ENTRY_SIZE;
     if (pt_off < KP_XTC_HEADER_SIZE || pt_off > size || size - pt_off < pt_sz) return -7;
+    if (has_meta && !(pt_off + pt_sz <= meta_off || meta_off + KP_XTC_METADATA_SIZE <= pt_off)) return -7;
 
     uint8_t exp_m2 = (bit_depth == 1) ? (uint8_t)'G' : (uint8_t)'H';
     for (int i = 0; i < page_count; i++) {
@@ -441,6 +444,9 @@ KP_API int kp_xtc_validate_mem(
         if (p_off < KP_XTC_HEADER_SIZE || p_sz < KP_XTC_PAGE_HDR_SIZE || p_off > size || size - p_off < (uint64_t)p_sz) {
             return -9;
         }
+        /* Reject page blobs overlapping metadata or page table */
+        if (!(p_off + (uint64_t)p_sz <= pt_off || pt_off + pt_sz <= p_off)) return -9;
+        if (has_meta && !(p_off + (uint64_t)p_sz <= meta_off || meta_off + KP_XTC_METADATA_SIZE <= p_off)) return -9;
         const uint8_t *phdr = buf + p_off;
         if (phdr[0] != 'X' || phdr[1] != 'T' || phdr[2] != exp_m2 || phdr[3] != 0) return -10;
         uint64_t hw64 = (uint64_t)kp_rd_u16_le(phdr + 4);
@@ -462,21 +468,30 @@ KP_API int kp_xtc_validate_mem(
     }
 
     int valid_chaps = 0;
-    if (has_chapters == 1 && pt_off >= KP_XTC_HEADER_SIZE && chap_off != 0ULL) {
+    if (has_chapters == 1) {
         if (chap_off < KP_XTC_HEADER_SIZE || chap_off >= size) return -11;
         uint64_t max_off = (pt_off > chap_off) ? pt_off : ((data_off > chap_off) ? data_off : size);
         uint64_t raw_cc = (max_off > chap_off) ? ((max_off - chap_off) / KP_XTC_CHAPTER_SIZE) : 0ULL;
         int chap_cnt = (raw_cc > 65535ULL) ? 65535 : (int)raw_cc;
-        if (meta_chap_count > 0 && meta_chap_count < chap_cnt) chap_cnt = meta_chap_count;
+        if (meta_chap_count > 0) {
+            if (chap_cnt < meta_chap_count) return -11;
+            chap_cnt = meta_chap_count;
+        }
         for (int i = 0; i < chap_cnt; i++) {
             uint64_t coff = chap_off + (uint64_t)i * KP_XTC_CHAPTER_SIZE;
-            if (size - coff < KP_XTC_CHAPTER_SIZE) break;
+            if (size - coff < KP_XTC_CHAPTER_SIZE) {
+                if (meta_chap_count > 0) return -11;
+                break;
+            }
             const uint8_t *ce = buf + coff;
             size_t nl = kp_cstr_field_len(ce, 80u);
             if (!kp_utf8_is_valid(ce, nl)) return -12;
             int s1 = (int)kp_rd_u16_le(ce + 80);
             int e1 = (int)kp_rd_u16_le(ce + 82);
-            if (nl == 0u && s1 == 0 && e1 == 0) break;
+            if (nl == 0u && s1 == 0 && e1 == 0) {
+                if (meta_chap_count > 0) return -12;
+                break;
+            }
             if (s1 == 0 || e1 == 0 || s1 > e1 || e1 > page_count) return -12;
             valid_chaps++;
         }

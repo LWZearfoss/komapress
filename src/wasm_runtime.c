@@ -14,14 +14,18 @@ extern unsigned char __heap_base;
 
 #define WASM_PAGE_SIZE 65536u
 #define ALIGN16(x) (((x) + 15u) & ~(size_t)15u)
-#define MAX_ALLOC_BYTES ((size_t)0x30000000u)
+#define MAX_ALLOC_BYTES ((size_t)0x20000000u)
+#define BLOCK_MAGIC_LIVE 0x4B504C56u /* 'KPLV' */
+#define BLOCK_MAGIC_FREE 0x4B504652u /* 'KPFR' */
 
 typedef struct Block {
     uint32_t size;     /* usable payload bytes (always 16-byte aligned) */
-    uint32_t is_free;  /* 1 = free, 0 = allocated */
+    uint32_t state;    /* BLOCK_MAGIC_LIVE or BLOCK_MAGIC_FREE */
     struct Block *next;
     struct Block *prev;
 } Block;
+
+_Static_assert(sizeof(Block) % 16u == 0u, "WASM Block header must be 16-byte aligned for SIMD128");
 
 static Block *g_head = NULL;
 static Block *g_tail = NULL;
@@ -78,9 +82,11 @@ void *memcpy(void *dst, const void *src, size_t n) {
 void *memmove(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
-    if (d < s) {
+    uintptr_t ud = (uintptr_t)d;
+    uintptr_t us = (uintptr_t)s;
+    if (ud < us) {
         for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
+    } else if (ud > us) {
         for (size_t i = n; i > 0; i--) d[i - 1u] = s[i - 1u];
     }
     return dst;
@@ -99,7 +105,7 @@ static void block_split_if_excess(Block *b, size_t req) {
     if ((size_t)b->size >= req + sizeof(Block) + 16u) {
         Block *rem = (Block *)((uint8_t *)(b + 1) + req);
         rem->size = (uint32_t)((size_t)b->size - req - sizeof(Block));
-        rem->is_free = 1u;
+        rem->state = BLOCK_MAGIC_FREE;
         rem->next = b->next;
         rem->prev = b;
         if (b->next) {
@@ -118,24 +124,24 @@ void *malloc(size_t size) {
     size_t req = ALIGN16(size == 0 ? 16u : size);
     heap_init();
 
-    /* First-fit search in free list */
+    /* First-fit search */
     for (Block *b = g_head; b != NULL; b = b->next) {
-        if (b->is_free && b->size >= req) {
+        if (b->state == BLOCK_MAGIC_FREE && b->size >= req) {
             block_split_if_excess(b, req);
-            b->is_free = 0u;
+            b->state = BLOCK_MAGIC_LIVE;
             return (void *)(b + 1);
         }
     }
 
     /* Reuse free tail block in-place by extending it to `req` instead of leaking it behind a new block */
-    if (g_tail && g_tail->is_free &&
+    if (g_tail && g_tail->state == BLOCK_MAGIC_FREE &&
         (uintptr_t)((uint8_t *)(g_tail + 1) + g_tail->size) == g_brk &&
         req > (size_t)g_tail->size) {
         size_t extra = req - (size_t)g_tail->size;
         if (!heap_ensure(extra)) return NULL;
         g_brk += extra;
         g_tail->size = (uint32_t)req;
-        g_tail->is_free = 0u;
+        g_tail->state = BLOCK_MAGIC_LIVE;
         return (void *)(g_tail + 1);
     }
 
@@ -145,7 +151,7 @@ void *malloc(size_t size) {
     Block *b = (Block *)g_brk;
     g_brk += total;
     b->size = (uint32_t)req;
-    b->is_free = 0u;
+    b->state = BLOCK_MAGIC_LIVE;
     b->next = NULL;
     b->prev = g_tail;
     if (g_tail) {
@@ -160,15 +166,20 @@ void *malloc(size_t size) {
 __attribute__((export_name("wasm_free")))
 void free(void *ptr) {
     if (!ptr) return;
+    uintptr_t up = (uintptr_t)ptr;
+    if (g_brk == 0 || up < ALIGN16((uintptr_t)&__heap_base) + sizeof(Block) || up > g_brk) return;
     Block *b = ((Block *)ptr) - 1;
-    b->is_free = 1u;
+    /* Guard against double-free or corrupt header */
+    if (b->state != BLOCK_MAGIC_LIVE) return;
+    b->state = BLOCK_MAGIC_FREE;
 
     /* Coalesce with next free block if adjacent */
-    if (b->next && b->next->is_free &&
+    if (b->next && b->next->state == BLOCK_MAGIC_FREE &&
         (uint8_t *)(b + 1) + b->size == (uint8_t *)b->next) {
         Block *nxt = b->next;
         b->size += (uint32_t)sizeof(Block) + nxt->size;
         b->next = nxt->next;
+        nxt->state = 0u;
         if (b->next) {
             b->next->prev = b;
         } else {
@@ -177,11 +188,12 @@ void free(void *ptr) {
     }
 
     /* Coalesce with previous free block if adjacent */
-    if (b->prev && b->prev->is_free &&
+    if (b->prev && b->prev->state == BLOCK_MAGIC_FREE &&
         (uint8_t *)(b->prev + 1) + b->prev->size == (uint8_t *)b) {
         Block *prv = b->prev;
         prv->size += (uint32_t)sizeof(Block) + b->size;
         prv->next = b->next;
+        b->state = 0u;
         if (prv->next) {
             prv->next->prev = prv;
         } else {
@@ -198,19 +210,23 @@ void *realloc(void *ptr, size_t size) {
         return NULL;
     }
     if (size > MAX_ALLOC_BYTES) return NULL;
+    uintptr_t up = (uintptr_t)ptr;
+    if (g_brk == 0 || up < ALIGN16((uintptr_t)&__heap_base) + sizeof(Block) || up > g_brk) return NULL;
     size_t req = ALIGN16(size);
     Block *b = ((Block *)ptr) - 1;
+    if (b->state != BLOCK_MAGIC_LIVE) return NULL;
 
     /* Already large enough: shrink in-place if substantial slack exists */
     if ((size_t)b->size >= req) {
         block_split_if_excess(b, req);
         /* Coalesce newly created remainder with a following free block if present */
-        if (b->next && b->next->is_free && b->next->next && b->next->next->is_free &&
+        if (b->next && b->next->state == BLOCK_MAGIC_FREE && b->next->next && b->next->next->state == BLOCK_MAGIC_FREE &&
             (uint8_t *)(b->next + 1) + b->next->size == (uint8_t *)b->next->next) {
             Block *rem = b->next;
             Block *nxt = rem->next;
             rem->size += (uint32_t)sizeof(Block) + nxt->size;
             rem->next = nxt->next;
+            nxt->state = 0u;
             if (rem->next) {
                 rem->next->prev = rem;
             } else {
@@ -220,14 +236,15 @@ void *realloc(void *ptr, size_t size) {
         return ptr;
     }
 
-    /* Absorb adjacent free next block in-place when combined capacity suffices */
-    if (b->next && b->next->is_free &&
+    /* Absorb adjacent free next block in-place (and extend g_brk if it is the tail!) */
+    if (b->next && b->next->state == BLOCK_MAGIC_FREE &&
         (uint8_t *)(b + 1) + b->size == (uint8_t *)b->next) {
         size_t combined = (size_t)b->size + sizeof(Block) + (size_t)b->next->size;
         if (combined >= req) {
             Block *nxt = b->next;
             b->size = (uint32_t)combined;
             b->next = nxt->next;
+            nxt->state = 0u;
             if (b->next) {
                 b->next->prev = b;
             } else {
@@ -235,6 +252,18 @@ void *realloc(void *ptr, size_t size) {
             }
             block_split_if_excess(b, req);
             return ptr;
+        } else if (b->next == g_tail &&
+                   (uintptr_t)((uint8_t *)(b->next + 1) + b->next->size) == g_brk) {
+            size_t extra = req - combined;
+            if (heap_ensure(extra)) {
+                Block *nxt = b->next;
+                g_brk += extra;
+                b->size = (uint32_t)req;
+                b->next = NULL;
+                nxt->state = 0u;
+                g_tail = b;
+                return ptr;
+            }
         }
     }
 
@@ -267,6 +296,7 @@ void *calloc(size_t nmemb, size_t size) {
 __attribute__((export_name("wasm_heap_bytes")))
 uint32_t wasm_heap_bytes(void) {
     heap_init();
+    g_end = (uintptr_t)__builtin_wasm_memory_size(0) * (uintptr_t)WASM_PAGE_SIZE;
     return (uint32_t)(g_end - (uintptr_t)&__heap_base);
 }
 
@@ -275,7 +305,7 @@ __attribute__((export_name("wasm_active_bytes")))
 uint32_t wasm_active_bytes(void) {
     uint32_t active = 0u;
     for (Block *b = g_head; b != NULL; b = b->next) {
-        if (!b->is_free) active += b->size;
+        if (b->state == BLOCK_MAGIC_LIVE) active += b->size;
     }
     return active;
 }

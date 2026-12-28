@@ -118,18 +118,22 @@ KP_API void kp_config_default(kp_config_t *cfg) {
     cfg->contrast_preserving_color = 1;
 }
 
-static int kp_append_str(char *buf, int cap, int pos, const char *s) {
-    while (*s && pos + 1 < cap) buf[pos++] = *s++;
+static int kp_append_str(char *buf, int cap, int pos, const char *s, int *overflow) {
+    while (*s) {
+        if (pos + 1 < cap) buf[pos++] = *s++;
+        else { if (overflow) *overflow = 1; break; }
+    }
     if (cap > 0) buf[pos] = '\0';
     return pos;
 }
 
-static int kp_append_i32(char *buf, int cap, int pos, int32_t v) {
+static int kp_append_i32(char *buf, int cap, int pos, int32_t v, int *overflow) {
     char tmp[24];
     int n = 0;
     uint32_t uv;
     if (v < 0) {
         if (pos + 1 < cap) buf[pos++] = '-';
+        else if (overflow) *overflow = 1;
         uv = (uint32_t)(-(int64_t)v);
     } else {
         uv = (uint32_t)v;
@@ -138,75 +142,85 @@ static int kp_append_i32(char *buf, int cap, int pos, int32_t v) {
         tmp[n++] = (char)('0' + (uv % 10u));
         uv /= 10u;
     } while (uv > 0u);
-    while (n > 0 && pos + 1 < cap) buf[pos++] = tmp[--n];
+    while (n > 0) {
+        if (pos + 1 < cap) buf[pos++] = tmp[--n];
+        else { if (overflow) *overflow = 1; break; }
+    }
     if (cap > 0) buf[pos] = '\0';
     return pos;
 }
 
+static int kp_append_scaled_d(char *buf, int cap, int pos, double v, double scale, int *overflow) {
+    if (!kp_is_finite_d(v)) return kp_append_str(buf, cap, pos, "NaN", overflow);
+    return kp_append_i32(buf, cap, pos, (int32_t)kp_round_half_even_d(v * scale), overflow);
+}
+
 KP_API int kp_config_cache_signature(const kp_config_t *cfg, char *out_buf, int max_bytes) {
     if (!cfg || !out_buf || max_bytes < 16) return -1;
-    int p = 0;
-    p = kp_append_str(out_buf, max_bytes, p, "kp10:");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->width);
-    p = kp_append_str(out_buf, max_bytes, p, "x");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->height);
-    p = kp_append_str(out_buf, max_bytes, p, ":b");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->bit_depth);
-    p = kp_append_str(out_buf, max_bytes, p, ":r");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->rtl ? 1 : 0);
-    p = kp_append_str(out_buf, max_bytes, p, ":l");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->layout_mode);
-    p = kp_append_str(out_buf, max_bytes, p, ":rot");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->landscape_rotation);
-    p = kp_append_str(out_buf, max_bytes, p, ":sp");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->spread_mode);
-    p = kp_append_str(out_buf, max_bytes, p, ":d");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->dither_mode);
-    p = kp_append_str(out_buf, max_bytes, p, ":g");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d(cfg->gamma * 1000.0));
-    p = kp_append_str(out_buf, max_bytes, p, ":s");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->dither_strength * 1000.0));
-    p = kp_append_str(out_buf, max_bytes, p, ":f");
+    int p = 0, ovf = 0;
+    p = kp_append_str(out_buf, max_bytes, p, "kp11:", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->width, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, "x", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->height, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":b", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->bit_depth, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":r", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->rtl ? 1 : 0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":l", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->layout_mode, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":rot", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->landscape_rotation, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":sp", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->spread_mode, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":d", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->dither_mode, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":g", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, cfg->gamma, 1000.0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":s", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->dither_strength, 1000.0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":f", &ovf);
     int32_t flags = (cfg->split_spreads ? 1 : 0) | ((cfg->skip_blank_pages ? 1 : 0) << 1)
                   | ((cfg->prune_page_numbers ? 1 : 0) << 2) | ((cfg->flat_field_illumination ? 1 : 0) << 3)
                   | ((cfg->auto_deskew ? 1 : 0) << 4) | ((cfg->diagonal_panels ? 1 : 0) << 5)
                   | ((cfg->split_wide_panels ? 1 : 0) << 6) | ((cfg->typography_aware_pack ? 1 : 0) << 7)
                   | ((cfg->descreen_halftones ? 1 : 0) << 8) | ((cfg->keep_cover_upright ? 1 : 0) << 9)
                   | ((cfg->contrast_preserving_color ? 1 : 0) << 10) | ((cfg->progress_bar ? 1 : 0) << 11)
-                  | ((cfg->page_numbers ? 1 : 0) << 12);
-    p = kp_append_i32(out_buf, max_bytes, p, flags);
-    p = kp_append_str(out_buf, max_bytes, p, ":i");
+                  | ((cfg->page_numbers ? 1 : 0) << 12) | ((cfg->progress_bar_skip_cover ? 1 : 0) << 13)
+                  | ((cfg->embed_thumbnail ? 1 : 0) << 14);
+    p = kp_append_i32(out_buf, max_bytes, p, flags, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":i", &ovf);
     for (int k = 0; k < 4; k++) {
-        if (k) p = kp_append_str(out_buf, max_bytes, p, ",");
-        p = kp_append_i32(out_buf, max_bytes, p, cfg->bezel_insets[k]);
+        if (k) p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+        p = kp_append_i32(out_buf, max_bytes, p, cfg->bezel_insets[k], &ovf);
     }
-    p = kp_append_str(out_buf, max_bytes, p, ":sb");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->status_bar_reserve_top);
-    p = kp_append_str(out_buf, max_bytes, p, ",");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->status_bar_reserve_bottom);
-    p = kp_append_str(out_buf, max_bytes, p, ":pb");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->progress_bar_height);
-    p = kp_append_str(out_buf, max_bytes, p, ":cp");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->footer_corner_pad);
-    p = kp_append_str(out_buf, max_bytes, p, ":mp");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->margin_pad);
-    p = kp_append_str(out_buf, max_bytes, p, ",");
-    p = kp_append_i32(out_buf, max_bytes, p, cfg->panel_gap);
-    p = kp_append_str(out_buf, max_bytes, p, ":th");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->threshold * 10.0));
-    p = kp_append_str(out_buf, max_bytes, p, ":z");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->target_zoom * 100.0));
-    p = kp_append_str(out_buf, max_bytes, p, ",");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->max_zoom * 100.0));
-    p = kp_append_str(out_buf, max_bytes, p, ",");
-    p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->min_solo_ratio * 100.0));
+    p = kp_append_str(out_buf, max_bytes, p, ":sb", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->status_bar_reserve_top, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->status_bar_reserve_bottom, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":pb", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->progress_bar_height, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":cp", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->footer_corner_pad, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":mp", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->margin_pad, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+    p = kp_append_i32(out_buf, max_bytes, p, cfg->panel_gap, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":th", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->threshold, 10.0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ":z", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->target_zoom, 100.0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->max_zoom, 100.0, &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+    p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->min_solo_ratio, 100.0, &ovf);
     if (cfg->has_xth_levels) {
-        p = kp_append_str(out_buf, max_bytes, p, ":xl");
+        p = kp_append_str(out_buf, max_bytes, p, ":xl", &ovf);
         for (int k = 0; k < 4; k++) {
-            if (k) p = kp_append_str(out_buf, max_bytes, p, ",");
-            p = kp_append_i32(out_buf, max_bytes, p, (int32_t)kp_round_half_even_d((double)cfg->xth_levels[k] * 10.0));
+            if (k) p = kp_append_str(out_buf, max_bytes, p, ",", &ovf);
+            p = kp_append_scaled_d(out_buf, max_bytes, p, (double)cfg->xth_levels[k], 10.0, &ovf);
         }
     }
+    if (ovf) return -1;
     return p;
 }
 
@@ -944,8 +958,7 @@ KP_API int kp_process_page_with_detector_u8(
     }
     int vis_w = kp_clamp_i64_to_i((int64_t)cfg->width - (int64_t)eff_ins[3] - (int64_t)eff_ins[1], 1, cfg->width);
     int vis_h = kp_clamp_i64_to_i((int64_t)cfg->height - (int64_t)eff_ins[0] - (int64_t)eff_ins[2], 1, cfg->height);
-    int footer_res = kp_footer_reserve_px(cfg->progress_bar, cfg->progress_bar_height, cfg->page_numbers, vis_h);
-    int pack_h = kp_max_i(1, vis_h - footer_res);
+    int base_footer_res = kp_footer_reserve_px(cfg->progress_bar, cfg->progress_bar_height, cfg->page_numbers, vis_h);
 
     kp_page_acc_t acc;
     memset(&acc, 0, sizeof(acc));
@@ -953,6 +966,9 @@ KP_API int kp_process_page_with_detector_u8(
     int rc = 0;
 
     for (int hi = 0; hi < n_halves && rc == 0; hi++) {
+        int half_is_cover = (is_cover && hi == 0) ? 1 : 0;
+        int footer_res = (half_is_cover && cfg->progress_bar_skip_cover) ? 0 : base_footer_res;
+        int pack_h = kp_max_i(1, vis_h - footer_res);
         int hx0 = spread_boxes[hi * 4 + 0];
         int hy0 = spread_boxes[hi * 4 + 1];
         int hx1 = spread_boxes[hi * 4 + 2];
@@ -980,8 +996,14 @@ KP_API int kp_process_page_with_detector_u8(
             uint8_t *tmp = (uint8_t *)malloc((size_t)hw * (size_t)hh);
             if (!tmp) { free(half_owned); rc = -1; break; }
             int prc = prune_page_numbers_u8(cur, tmp, hw, hh);
-            if (prc == 1) { pruned_owned = tmp; cur = tmp; }
-            else free(tmp);
+            if (prc == 1) {
+                pruned_owned = tmp;
+                cur = tmp;
+                free(half_owned);
+                half_owned = NULL;
+            } else {
+                free(tmp);
+            }
         }
 
         uint8_t *ff_owned = NULL;
@@ -989,11 +1011,15 @@ KP_API int kp_process_page_with_detector_u8(
             uint8_t *tmp = (uint8_t *)malloc((size_t)hw * (size_t)hh);
             if (!tmp) { free(pruned_owned); free(half_owned); rc = -1; break; }
             int frc = flat_field_spine_u8(cur, tmp, hw, hh);
-            if (frc == 1) { ff_owned = tmp; cur = tmp; }
-            else free(tmp);
+            if (frc == 1) {
+                ff_owned = tmp;
+                cur = tmp;
+                free(pruned_owned); pruned_owned = NULL;
+                free(half_owned); half_owned = NULL;
+            } else {
+                free(tmp);
+            }
         }
-
-        int half_is_cover = (is_cover && hi == 0) ? 1 : 0;
 
         /* Extract confirmed 90-degree rotated outer-margin footnotes in smart_panels mode
          * (skipped on covers so cover art is untouched; reverted if page stays whole-page). */
@@ -1037,6 +1063,25 @@ KP_API int kp_process_page_with_detector_u8(
         }
         int nrc = normalize_levels_u8(cur, norm_owned, bw, bh);
         const uint8_t *bp = (nrc == 1) ? norm_owned : cur;
+        if (nrc == 1) {
+            free(trim_owned); trim_owned = NULL;
+            free(note_clean_owned); note_clean_owned = NULL;
+            if (n_notes == 0) {
+                free(ff_owned); ff_owned = NULL;
+                free(pruned_owned); pruned_owned = NULL;
+                free(half_owned); half_owned = NULL;
+            }
+        } else {
+            free(norm_owned); norm_owned = NULL;
+            if (trim_owned) {
+                free(note_clean_owned); note_clean_owned = NULL;
+                if (n_notes == 0) {
+                    free(ff_owned); ff_owned = NULL;
+                    free(pruned_owned); pruned_owned = NULL;
+                    free(half_owned); half_owned = NULL;
+                }
+            }
+        }
 
         if (cfg->skip_blank_pages && is_blank_page_u8(bp, bw, bh) == 1) {
             blanks_pruned++;

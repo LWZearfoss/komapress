@@ -33,7 +33,7 @@ static float read_f32(const uint8_t *p) {
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (size < 16) return 0;
 
-    int op = (int)(data[0] % 17u);
+    int op = (int)(data[0] % 20u);
     int w = 1 + (int)(data[1] % 96u);
     int h = 1 + (int)(data[2] % 96u);
     int mode = (int)(data[3] % 6u);
@@ -209,21 +209,70 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     } else if (op == 15) {
         kp_xtc_info_t info;
         (void)kp_xtc_validate_mem(data, (uint64_t)size, &info);
-    } else {
-        int32_t reg9[9] = {0, 0, w, h, 0, 0, -1, 0, 0};
+    } else if (op == 16) {
+        int lay_id = (int)(data[3] % 7u);
+        int32_t regs36[36] = {
+            0, 0, w, h, 0, 0, -1, 0, 0,
+            w / 4, h / 4, w, h, 0, 0, -1, 0, 0,
+            0, h / 3, w, h, 0, 0, -1, 0, 0,
+            w / 3, 0, w, h, 0, 0, -1, 0, 0
+        };
+        int cnt_r = 1;
+        if (w >= 4 && h >= 4) {
+            if (lay_id == 4) cnt_r = 2 + (int)(data[4] % 3u);
+            else if (lay_id == 5) cnt_r = 3 + (int)(data[4] & 1u);
+            else if (lay_id == 6) cnt_r = 3;
+            else if (lay_id == 3) cnt_r = 2;
+        }
         kp_region_list_t lst;
-        if (kp_region_list_build(&lst, reg9, 1, NULL, 0, NULL, 0) == 0) {
+        if (kp_region_list_build(&lst, regs36, cnt_r, NULL, 0, NULL, 0) == 0) {
             int dw = 8 + (int)(data[4] % 48u);
             int dh = 8 + (int)(data[5] % 48u);
             uint8_t *cv = (uint8_t *)malloc((size_t)dw * (size_t)dh);
-            float sc = 0.5f;
+            float sc[4] = {0.5f, 0.5f, 0.5f, 0.5f};
             int ins[4] = {(int)(data[6] % 8u), (int)(data[7] % 8u), 2, 2};
             if (cv) {
-                (void)kp_compose_screen_u8(src, w, h, &lst, 0, 1, &sc, (int)(data[3] % 4u),
+                (void)kp_compose_screen_u8(src, w, h, &lst, 0, cnt_r, sc, lay_id,
                                            data[5] & 1, dw, dh, 4, (int)data[6], 4, ins, data[7] & 1, cv);
                 free(cv);
             }
             kp_region_list_free(&lst);
+        }
+    } else if (op == 17) {
+        int tw = 1 + (int)(data[4] % 64u);
+        int th = 1 + (int)(data[5] % 64u);
+        int ins[4] = {(int)(data[6] % 24u), (int)(data[7] % 24u), (int)(data[3] % 24u), (int)(data[5] % 24u)};
+        uint8_t *cv = (uint8_t *)malloc((size_t)tw * (size_t)th);
+        if (cv) {
+            (void)kp_compose_margin_note_screen_u8(
+                src, w, h, 0, 0, w, h, (int)(data[3] % 3u),
+                tw, th, (data[6] & 1) ? 0 : 255, (int)(data[7] % 16u), ins, cv
+            );
+            free(cv);
+        }
+    } else if (op == 18) {
+        /* Fuzz kp_region_list_build with arbitrary/malformed offsets & lengths */
+        int32_t reg9[9] = {
+            (int32_t)(int8_t)data[4], (int32_t)(int8_t)data[5],
+            (int32_t)data[6], (int32_t)data[7],
+            (int32_t)(int8_t)data[8], (int32_t)(int8_t)data[9],
+            (int32_t)(int8_t)data[10], (int32_t)(int8_t)data[11], (int32_t)(int8_t)data[12]
+        };
+        double poly[8] = {0, 0, 10, 0, 10, 10, 0, 10};
+        kp_region_list_t lst;
+        if (kp_region_list_build(&lst, reg9, 1, poly, 8, src, (int)n) == 0) {
+            kp_region_list_free(&lst);
+        }
+    } else {
+        /* Valid-magic XTC header prefix fuzzing to penetrate deeper into kp_xtc_validate_mem */
+        uint8_t xbuf[256];
+        size_t xlen = (size < sizeof(xbuf)) ? size : sizeof(xbuf);
+        memcpy(xbuf, data, xlen);
+        if (xlen >= 56) {
+            memcpy(xbuf, (data[3] & 1) ? "XTCH" : "XTC\0", 4);
+            xbuf[4] = 1; xbuf[5] = 0;
+            kp_xtc_info_t info;
+            (void)kp_xtc_validate_mem(xbuf, (uint64_t)xlen, &info);
         }
     }
 
@@ -243,8 +292,8 @@ int main(void) {
             state = state * 1664525u + 1013904223u;
             buf[i] = (uint8_t)(state >> 24);
         }
-        /* Force deterministic coverage of all 17 ops + raw NaN/Inf bits */
-        buf[0] = (uint8_t)(iter % 17);
+        /* Force deterministic coverage of all 20 ops + raw NaN/Inf bits */
+        buf[0] = (uint8_t)(iter % 20);
         if ((iter & 7) == 0) {
             buf[7] |= 14u;
             buf[8] = 0x00u; buf[9] = 0x00u; buf[10] = 0xC0u; buf[11] = 0x7Fu; /* quiet NaN */
@@ -252,7 +301,7 @@ int main(void) {
         }
         (void)LLVMFuzzerTestOneInput(buf, len);
     }
-    printf("[PASS] Standalone ASan/UBSan fuzz smoke (512 seeded inputs across all 17 kernel groups)!\n");
+    printf("[PASS] Standalone ASan/UBSan fuzz smoke (512 seeded inputs across all 20 kernel groups)!\n");
     return 0;
 }
 #endif

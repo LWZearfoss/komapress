@@ -128,8 +128,8 @@ export function prunePageNumbers(gray, w, h) {
 /** Trim outer scanner margins (white, yellowed, or black) via single-source C11-WASM. */
 export function trimMargins(gray, w, h, pad = 2) {
   const box = trimMarginsBoxU8Wasm(gray, w, h, 1.5, pad);
-  if (!box) return { gray, w, h };
-  return cropGray(gray, w, h, box);
+  if (!box) return { gray, w, h, box: [0, 0, w, h] };
+  return { ...cropGray(gray, w, h, box), box };
 }
 
 /** O(256) histogram-LUT clamped auto-levels + lifted-black shadow-floor taper via single-source C11-WASM. */

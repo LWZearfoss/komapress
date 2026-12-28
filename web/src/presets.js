@@ -22,12 +22,13 @@ const CROSSPOINT_DEFAULTS = Object.freeze({
   marginPad: 2,
   targetZoom: 1.48,
   maxZoom: 2.45,
+  minSoloRatio: 0.61,
   bezelSafeArea: false,
   bezelInsets: [0, 0, 0, 0],
   footerCornerPad: 0,
 });
 
-const LARGE_EINK_DEFAULTS = Object.freeze({
+const LARGE_EINK_BASE = Object.freeze({
   bitDepth: 1,
   ditherMode: "hybrid_ostro",
   layoutMode: "smart_panels",
@@ -41,13 +42,9 @@ const LARGE_EINK_DEFAULTS = Object.freeze({
   progressBarHeight: 4,
   pageNumbers: false,
   embedThumbnail: false,
-  gamma: 1.04,
   ditherStrength: 0.94,
   ditherThreshold: 128.0,
-  panelGap: 10,
   marginPad: 2,
-  targetZoom: 1.35,
-  maxZoom: 2.25,
   bezelSafeArea: false,
   bezelInsets: [0, 0, 0, 0],
   footerCornerPad: 0,
@@ -77,6 +74,12 @@ function makeCrosspointPreset(id, name, width, height, ppi, note, bezelInsets = 
 }
 
 function makeLargePreset(group, id, name, width, height, ppi, note, format) {
+  const widthIn = ppi > 0 ? width / ppi : 2.3;
+  const tier = widthIn >= 4.6
+    ? { targetZoom: 1.18, maxZoom: 1.75, minSoloRatio: 0.52, panelGap: 10, gamma: 1.04 }
+    : widthIn >= 3.2
+      ? { targetZoom: 1.32, maxZoom: 2.15, minSoloRatio: 0.56, panelGap: 10, gamma: 1.04 }
+      : { targetZoom: 1.48, maxZoom: 2.45, minSoloRatio: 0.61, panelGap: 12, gamma: 1.06 };
   return {
     id,
     group,
@@ -88,7 +91,8 @@ function makeLargePreset(group, id, name, width, height, ppi, note, format) {
     bezelInsets: [0, 0, 0, 0],
     footerCornerPad: 0,
     defaults: {
-      ...LARGE_EINK_DEFAULTS,
+      ...LARGE_EINK_BASE,
+      ...tier,
       width,
       height,
       format,

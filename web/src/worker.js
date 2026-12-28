@@ -11,7 +11,7 @@ import {
   resetMlSession,
   setMobileHint,
 } from "./hybrid_detector.js";
-import { stampOverlayOnBlob } from "./overlay.js";
+import { buildPreviewRegionOverlay, stampOverlayOnBlob } from "./overlay.js";
 import { processSourceImageToCanvases, processSourceImageToCanvasesAsync } from "./packer.js";
 import { getWasmInfo, initWasm, renderCanvasToPageWasm } from "./wasm.js";
 import { extractArchivePages, naturalCompare } from "./zip.js";
@@ -84,6 +84,7 @@ async function renderPagesParallel(tasks, config, gen, onProgress) {
       if (settled) return;
       settled = true;
       cleanup();
+      destroyRenderPool();
       resolve(null);
     };
     _abortActivePool = abort;
@@ -221,6 +222,10 @@ async function handleLoadFiles(files) {
   }
 
   if (gen !== _renderGen) return;
+  if (totalPages === 0) {
+    self.postMessage({ type: "error", message: "No readable manga pages found in the selected file(s)." });
+    return;
+  }
   if (!detectedMeta.title && loadedChapters.length) {
     detectedMeta.title = loadedChapters[0].name;
   }
@@ -272,6 +277,7 @@ async function handleRender(config) {
         },
       });
       if (gen !== _renderGen) return;
+      destroyRenderPool();
       neuralActive = true;
       neuralLabel = state.providerLabel;
       self.postMessage({
@@ -367,14 +373,43 @@ async function handleRender(config) {
           try {
             pageOut = await processSourceImageToCanvasesAsync(p.gray, p.w, p.h, config, detectPanelRegionsHybrid);
           } catch (rtErr) {
-            resetMlSession();
-            neuralActive = false;
-            self.postMessage({
-              type: "ml_status",
-              active: false,
-              offlineReason: rtErr?.message || String(rtErr),
-            });
-            pageOut = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+            // Runtime WebNN/WebGPU failure: step down through remaining EPs until ORT WASM before symbolic fallback
+            resetMlSession({ blockCurrentProvider: true });
+            let recovered = false;
+            let lastErr = rtErr;
+            for (let attempt = 0; attempt < 4 && neuralLabel !== "ORT WASM"; attempt++) {
+              try {
+                const retryState = await ensureMlSession({
+                  onProgress: (text, current, total) => {
+                    if (gen !== _renderGen) return;
+                    self.postMessage({ type: "progress", phase: "ml_init", current, total, text });
+                  },
+                });
+                if (gen !== _renderGen) return;
+                neuralLabel = retryState.providerLabel;
+                self.postMessage({
+                  type: "ml_status",
+                  active: true,
+                  provider: retryState.providerLabel,
+                  fromCache: !!retryState.fromCache,
+                });
+                pageOut = await processSourceImageToCanvasesAsync(p.gray, p.w, p.h, config, detectPanelRegionsHybrid);
+                recovered = true;
+                break;
+              } catch (stepErr) {
+                lastErr = stepErr;
+                resetMlSession({ blockCurrentProvider: true });
+              }
+            }
+            if (!recovered) {
+              neuralActive = false;
+              self.postMessage({
+                type: "ml_status",
+                active: false,
+                offlineReason: lastErr?.message || String(lastErr),
+              });
+              pageOut = processSourceImageToCanvases(p.gray, p.w, p.h, config);
+            }
           }
         } else {
           pageOut = processSourceImageToCanvases(p.gray, p.w, p.h, config);
@@ -437,10 +472,31 @@ async function handleRender(config) {
   const avgZoom = allScreensMeta.reduce((a, m) => a + m.screen.zoom, 0) / totalScreens;
   const estBytes = previewBlobs.reduce((a, b) => a + b.length, 0) + 512 + chaptersOut.length * 96 + totalScreens * 16;
 
+  // Build unique source-page index so "Detected Panels" paginates cleanly by source page (never repeating screens)
+  const debugPageMap = new Map();
+  const uniqueDebugPages = [];
+  const debugPageFirstScreen = [];
+  const screenDebugPageIdx = [];
+  for (let i = 0; i < allScreensMeta.length; i++) {
+    const m = allScreensMeta[i];
+    let dpIdx = debugPageMap.get(m.debugPage);
+    if (dpIdx === undefined) {
+      dpIdx = uniqueDebugPages.length;
+      debugPageMap.set(m.debugPage, dpIdx);
+      uniqueDebugPages.push(m.debugPage);
+      debugPageFirstScreen.push(i);
+    }
+    m.debugPageGlobalIdx = dpIdx;
+    screenDebugPageIdx.push(dpIdx);
+  }
+
   _lastResult = {
     config: { ...config },
     chaptersOut,
     allScreensMeta,
+    uniqueDebugPages,
+    debugPageFirstScreen,
+    screenDebugPageIdx,
     previewBlobs,
     landRot,
   };
@@ -452,12 +508,17 @@ async function handleRender(config) {
     sourceName: m.sourceName,
     zoom: m.screen.zoom,
     panelCount: m.screen.panelCount,
+    layout: m.screen.layout || "solo",
+    debugPageIndex: m.debugPageGlobalIdx,
     hasPolygon: m.debugPage.regions.some((r) => !!r.polygon),
   }));
 
   self.postMessage({
     type: "rendered",
     totalScreens,
+    totalDebugPages: uniqueDebugPages.length,
+    debugPageFirstScreen,
+    screenDebugPageIdx,
     totalSourcePages,
     blanksPruned,
     avgZoom,
@@ -481,29 +542,62 @@ function sendPreview(index) {
 
   // Build source debug image RGBA (downscaled to <= 900px tall for fast transfer)
   const dp = meta.debugPage;
-  const srcRgba = new Uint8ClampedArray(dp.w * dp.h * 4);
-  for (let i = 0, j = 0; i < dp.gray.length; i++, j += 4) {
-    const v = dp.gray[i];
-    srcRgba[j] = v; srcRgba[j + 1] = v; srcRgba[j + 2] = v; srcRgba[j + 3] = 255;
+  let dbgW = dp.w;
+  let dbgH = dp.h;
+  let srcRgba;
+  if (dp.h > 900 && dp.w > 0) {
+    const sc = 900 / dp.h;
+    dbgW = Math.max(1, Math.round(dp.w * sc));
+    dbgH = 900;
+    srcRgba = new Uint8ClampedArray(dbgW * dbgH * 4);
+    for (let y = 0; y < dbgH; y++) {
+      const sy = Math.min(dp.h - 1, Math.floor((y + 0.5) * dp.h / dbgH));
+      const srow = sy * dp.w;
+      const drow = y * dbgW * 4;
+      for (let x = 0; x < dbgW; x++) {
+        const sx = Math.min(dp.w - 1, Math.floor((x + 0.5) * dp.w / dbgW));
+        const v = dp.gray[srow + sx];
+        const j = drow + x * 4;
+        srcRgba[j] = v; srcRgba[j + 1] = v; srcRgba[j + 2] = v; srcRgba[j + 3] = 255;
+      }
+    }
+  } else {
+    srcRgba = new Uint8ClampedArray(dp.w * dp.h * 4);
+    for (let i = 0, j = 0; i < dp.gray.length; i++, j += 4) {
+      const v = dp.gray[i];
+      srcRgba[j] = v; srcRgba[j + 1] = v; srcRgba[j + 2] = v; srcRgba[j + 3] = 255;
+    }
   }
+
+  const { srcLabels, regions: regionInfos } = buildPreviewRegionOverlay(dp, dbgW, dbgH);
+
+  const transfers = [decoded.rgba.buffer, srcRgba.buffer];
+  if (srcLabels) transfers.push(srcLabels.buffer);
 
   self.postMessage(
     {
       type: "preview",
       index: idx,
+      debugPageIndex: meta.debugPageGlobalIdx ?? 0,
+      totalDebugPages: _lastResult.uniqueDebugPages.length,
       outW: decoded.w,
       outH: decoded.h,
       outRgba: decoded.rgba.buffer,
-      srcW: dp.w,
-      srcH: dp.h,
+      srcW: dbgW,
+      srcH: dbgH,
+      srcOrigW: dp.w,
+      srcOrigH: dp.h,
       srcRgba: srcRgba.buffer,
-      regions: dp.regions.map((r) => ({ box: r.box, polygon: r.polygon, hasMask: !!r.mask })),
+      srcLabels: srcLabels ? srcLabels.buffer : null,
+      regions: regionInfos,
+      activeRegionIndices: meta.screen.regionIndices || [],
+      layout: meta.screen.layout || "solo",
       zoom: meta.screen.zoom,
       panelCount: meta.screen.panelCount,
       chapterName: meta.chapterName,
       sourceName: meta.sourceName,
     },
-    [decoded.rgba.buffer, srcRgba.buffer]
+    transfers
   );
 }
 
@@ -552,35 +646,43 @@ async function handleExport(overrides) {
   );
 }
 
-self.onmessage = async (ev) => {
+// Serialize async worker messages so concurrent load/render never invoke overlapping ORT session.run()
+let _msgQueue = Promise.resolve();
+
+self.onmessage = (ev) => {
   const msg = ev.data;
-  try {
-    if (msg.type === "init") {
-      try {
-        if (msg.mobileSafe) {
-          setMobileHint(true);
-          _nestedWorkersDisabled = true;
-        }
-        await initWasm();
-        self.postMessage({
-          type: "ready",
-          ...getWasmInfo(),
-          accelerators: probeBrowserAccelerators(),
-          mlProvider: getActiveMlProvider(),
-        });
-      } catch (initErr) {
-        self.postMessage({ type: "init_error", message: initErr?.message || String(initErr) });
-      }
-    } else if (msg.type === "load") {
-      await handleLoadFiles(msg.files);
-    } else if (msg.type === "render") {
-      await handleRender(msg.config);
-    } else if (msg.type === "preview") {
-      sendPreview(msg.index);
-    } else if (msg.type === "export") {
-      await handleExport(msg.overrides || {});
-    }
-  } catch (err) {
-    self.postMessage({ type: "error", message: err?.message || String(err) });
+  if (msg && (msg.type === "load" || msg.type === "render")) {
+    cancelActiveJob();
   }
+  _msgQueue = _msgQueue.then(async () => {
+    try {
+      if (msg.type === "init") {
+        try {
+          if (msg.mobileSafe) {
+            setMobileHint(true);
+            _nestedWorkersDisabled = true;
+          }
+          await initWasm();
+          self.postMessage({
+            type: "ready",
+            ...getWasmInfo(),
+            accelerators: probeBrowserAccelerators(),
+            mlProvider: getActiveMlProvider(),
+          });
+        } catch (initErr) {
+          self.postMessage({ type: "init_error", message: initErr?.message || String(initErr) });
+        }
+      } else if (msg.type === "load") {
+        await handleLoadFiles(msg.files);
+      } else if (msg.type === "render") {
+        await handleRender(msg.config);
+      } else if (msg.type === "preview") {
+        sendPreview(msg.index);
+      } else if (msg.type === "export") {
+        await handleExport(msg.overrides || {});
+      }
+    } catch (err) {
+      self.postMessage({ type: "error", message: err?.message || String(err) });
+    }
+  });
 };

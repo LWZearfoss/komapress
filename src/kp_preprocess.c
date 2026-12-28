@@ -157,11 +157,26 @@ KP_API int estimate_skew_angle_u8(const uint8_t *gray, int w, int h, double *out
         return -1;
     }
     int fill_bg = ph.bg_val;
+    int did_canon = 0;
+    /* Canonicalize downsampled image for yellowed newsprint / lifted-black scans so
+     * skew_gutter_scores_u8 operates in page-relative luminance space. */
+    if (ph.needs_lut || ph.plane_valid) {
+        uint8_t *sm_canon = (uint8_t *)malloc((size_t)tw * (size_t)th);
+        if (sm_canon) {
+            if (kp_canonicalize_photometry_u8(sm, tw, th, &ph, sm_canon) == 1) {
+                free(sm);
+                sm = sm_canon;
+                did_canon = 1;
+            } else {
+                free(sm_canon);
+            }
+        }
+    }
 
     int64_t n_px = (int64_t)tw * (int64_t)th;
     int64_t content_cnt = 0;
-    int dark_c_thr = ph.l_ink + (ph.dyn_range * 13) / 100;
-    int light_c_thr = ph.l_ink + (ph.dyn_range * 80) / 100;
+    int dark_c_thr = did_canon ? 33 : (ph.l_ink + (ph.dyn_range * 13) / 100);
+    int light_c_thr = did_canon ? 204 : (ph.l_ink + (ph.dyn_range * 80) / 100);
     if (fill_bg == 0) {
         for (int64_t i = 0; i < n_px; i++) content_cnt += ((int)sm[i] > dark_c_thr);
     } else {
@@ -203,13 +218,25 @@ KP_API int estimate_skew_angle_u8(const uint8_t *gray, int w, int h, double *out
     }
     double best_ang = 0.0;
     int best_score = base_score;
+    /* Exact D1-symmetric angle selection: mirror-paired tie breaks to 0.0 instead of negative bias */
+    int tie_opposite = 0;
     for (int i = 0; i < 16; i++) {
         if (scores[i] > best_score) {
             best_score = scores[i];
             best_ang = coarse_ang[i];
+            tie_opposite = 0;
+        } else if (scores[i] == best_score && best_ang != 0.0) {
+            double aa = kp_abs_d(coarse_ang[i]);
+            double ba = kp_abs_d(best_ang);
+            if (aa < ba - 1e-6) {
+                best_ang = coarse_ang[i];
+                tie_opposite = 0;
+            } else if (kp_abs_d(aa - ba) <= 1e-6 && coarse_ang[i] == -best_ang) {
+                tie_opposite = 1;
+            }
         }
     }
-    if (best_ang == 0.0 || best_score <= base_score + 2) {
+    if (tie_opposite || best_ang == 0.0 || best_score <= base_score + 2) {
         free(sm);
         return 0;
     }
@@ -230,10 +257,16 @@ KP_API int estimate_skew_angle_u8(const uint8_t *gray, int w, int h, double *out
     }
     double refined_ang = best_ang;
     int refined_score = best_score;
+    double refined_abs = kp_abs_d(refined_ang);
+    /* Exact D1-symmetric tie-break: coarse step is 0.5 deg, so all 5 fine candidates around
+     * best_ang != 0 have strictly distinct |angle| magnitudes; pick smallest |angle| on score ties. */
     for (int i = 0; i < 4; i++) {
-        if (fscores[i] > refined_score) {
+        double fa = kp_abs_d(fine_ang[i]);
+        if (fscores[i] > refined_score
+            || (fscores[i] == refined_score && fa < refined_abs - 1e-9)) {
             refined_score = fscores[i];
             refined_ang = fine_ang[i];
+            refined_abs = fa;
         }
     }
     free(sm);
@@ -747,10 +780,9 @@ static int kp_band_has_clean_seam(const uint8_t *gray, int w, int h, int x0, int
 /* Find a nearby bubble-free seam column that avoids bisecting clustered text-like CCs on bright
  * ground (exact D1-symmetric search around `mid` / center when splitting continuous spreads). */
 static int kp_shift_seam_off_text_ccs_u8(
-    const uint8_t *gray, const uint8_t *raw_gray, int w, int h, int mid, int lo_lim, int hi_lim, int rtl
+    const uint8_t *gray, int w, int h, int mid, int lo_lim, int hi_lim, int rtl
 ) {
     if (!gray || w < 64 || h < 64) return mid;
-    const uint8_t *src_g = raw_gray ? raw_gray : gray;
     int cx0 = kp_max_i(0, lo_lim - (int)(0.04 * (double)w));
     int cx1 = kp_min_i(w, hi_lim + (int)(0.04 * (double)w));
     int sw = cx1 - cx0;
@@ -766,7 +798,7 @@ static int kp_shift_seam_off_text_ccs_u8(
         return mid;
     }
     for (int y = 0; y < h; y++) {
-        const uint8_t *sr = src_g + (size_t)y * (size_t)w + (size_t)cx0;
+        const uint8_t *sr = gray + (size_t)y * (size_t)w + (size_t)cx0;
         uint8_t *dr = dark + (size_t)y * (size_t)sw;
         for (int x = 0; x < sw; x++) dr[x] = (sr[x] < 145u) ? 1u : 0u;
     }
@@ -804,7 +836,7 @@ static int kp_shift_seam_off_text_ccs_u8(
         int px0 = kp_max_i(0, x0 - 6), px1 = kp_min_i(sw, x1 + 6);
         int64_t br = 0, tot = (int64_t)(py1 - py0) * (int64_t)(px1 - px0);
         for (int yy = py0; yy < py1; yy++) {
-            const uint8_t *sr = src_g + (size_t)yy * (size_t)w + (size_t)cx0;
+            const uint8_t *sr = gray + (size_t)yy * (size_t)w + (size_t)cx0;
             for (int xx = px0; xx < px1; xx++) br += (sr[xx] >= 210u);
         }
         if (tot > 0 && br * 100LL >= 55LL * tot) {
@@ -815,23 +847,55 @@ static int kp_shift_seam_off_text_ccs_u8(
     free(bboxes);
 
     int nbr_d = kp_max_i(40, kp_round_half_even_d(0.045 * (double)sh_d));
-    /* Filter to clustered text-like CCs (>= 2 neighbors within nbr_d) */
+    /* Filter to clustered text-like CCs (>= 2 neighbors within nbr_d) via Y-sorted sweep (O(nt log nt) vs O(nt^2)!) */
     uint8_t *is_cl = (uint8_t *)calloc((size_t)kp_max_i(1, nt), 1u);
-    if (!is_cl) {
-        free(tx0); free(ty0); free(tx1); free(ty1);
+    int *ord = (int *)kp_malloc_n((size_t)kp_max_i(1, nt), sizeof(int));
+    if (!is_cl || !ord) {
+        free(ord); free(is_cl); free(tx0); free(ty0); free(tx1); free(ty1);
         return mid;
     }
-    for (int i = 0; i < nt; i++) {
-        int nbrs = 0;
-        for (int j = 0; j < nt; j++) {
-            if (j != i
-                && kp_abs_i((tx0[j] + tx1[j]) - (tx0[i] + tx1[i])) <= 2 * nbr_d
-                && kp_abs_i((ty0[j] + ty1[j]) - (ty0[i] + ty1[i])) <= 2 * nbr_d) {
-                nbrs++;
-                if (nbrs >= 2) { is_cl[i] = 1u; break; }
+    for (int i = 0; i < nt; i++) ord[i] = i;
+    /* Shell sort by y-center ascending (deterministic, freestanding, zero qsort dependency) */
+    for (int gap = nt / 2; gap > 0; gap /= 2) {
+        for (int i = gap; i < nt; i++) {
+            int oi = ord[i];
+            int yci = ty0[oi] + ty1[oi];
+            int j = i;
+            while (j >= gap) {
+                int oj = ord[j - gap];
+                if (ty0[oj] + ty1[oj] > yci) {
+                    ord[j] = oj;
+                    j -= gap;
+                } else {
+                    break;
+                }
             }
+            ord[j] = oi;
         }
     }
+    for (int a = 0; a < nt; a++) {
+        int i = ord[a];
+        int xci = tx0[i] + tx1[i], yci = ty0[i] + ty1[i];
+        int nbrs = 0;
+        for (int b = a - 1; b >= 0; b--) {
+            int j = ord[b];
+            if (yci - (ty0[j] + ty1[j]) > 2 * nbr_d) break;
+            if (kp_abs_i((tx0[j] + tx1[j]) - xci) <= 2 * nbr_d) {
+                if (++nbrs >= 2) break;
+            }
+        }
+        if (nbrs < 2) {
+            for (int b = a + 1; b < nt; b++) {
+                int j = ord[b];
+                if ((ty0[j] + ty1[j]) - yci > 2 * nbr_d) break;
+                if (kp_abs_i((tx0[j] + tx1[j]) - xci) <= 2 * nbr_d) {
+                    if (++nbrs >= 2) break;
+                }
+            }
+        }
+        if (nbrs >= 2) is_cl[i] = 1u;
+    }
+    free(ord);
 
     int *cross_cnt = (int *)calloc((size_t)sw, sizeof(int));
     if (cross_cnt) {
@@ -886,7 +950,6 @@ static int kp_shift_seam_off_text_ccs_u8(
 /* mode: 0 = always split (`split_spread_smart`), 1 = `auto_rotate` (split only if clean seam >= 0.90). */
 static int kp_split_spread_boxes_canon(
     const uint8_t *gray,
-    const uint8_t *raw_gray,
     int w,
     int h,
     int rtl,
@@ -945,9 +1008,9 @@ static int kp_split_spread_boxes_canon(
         int c2 = find_best_vertical_seam_u8(gray, w, h, 2.0 * (double)w / 3.0, gf_lo2, gf_hi2, &clean2);
         c1 = shift_seam_off_bubble_u8(gray, w, h, c1, b_lo1, b_hi1, rtl, &sh1, &clr1);
         c2 = shift_seam_off_bubble_u8(gray, w, h, c2, kp_max_i(c1 + 4, b_lo2), b_hi2, rtl, &sh2, &clr2);
-        int c1_txt = kp_shift_seam_off_text_ccs_u8(gray, raw_gray, w, h, c1, gf_lo1, gf_hi1, rtl);
+        int c1_txt = kp_shift_seam_off_text_ccs_u8(gray, w, h, c1, gf_lo1, gf_hi1, rtl);
         if (c1_txt != c1) { c1 = c1_txt; sh1 = 1; }
-        int c2_txt = kp_shift_seam_off_text_ccs_u8(gray, raw_gray, w, h, c2, kp_max_i(c1 + 4, gf_lo2), gf_hi2, rtl);
+        int c2_txt = kp_shift_seam_off_text_ccs_u8(gray, w, h, c2, kp_max_i(c1 + 4, gf_lo2), gf_hi2, rtl);
         if (c2_txt != c2) { c2 = c2_txt; sh2 = 1; }
         int ov1 = (sh1 || (clean1 && clr1)) ? 0 : kp_round_half_even_d((double)w * 0.012);
         int ov2 = (sh2 || (clean2 && clr2)) ? 0 : kp_round_half_even_d((double)w * 0.012);
@@ -982,7 +1045,7 @@ static int kp_split_spread_boxes_canon(
     int t_lo = kp_max_i(1, (int)((double)w * 0.45)), t_hi = kp_min_i(w - 2, w - t_lo);
     int mid = find_best_vertical_seam_u8(gray, w, h, (double)w * 0.5, s_lo, s_hi, &clean_seam);
     mid = shift_seam_off_bubble_u8(gray, w, h, mid, b_lo, b_hi, rtl, &shifted, &mid_clear);
-    int mid_txt = kp_shift_seam_off_text_ccs_u8(gray, raw_gray, w, h, mid, t_lo, t_hi, rtl);
+    int mid_txt = kp_shift_seam_off_text_ccs_u8(gray, w, h, mid, t_lo, t_hi, rtl);
     if (mid_txt != mid) {
         mid = mid_txt;
         shifted = 1;
@@ -1031,22 +1094,15 @@ KP_API int split_spread_boxes_u8(
     if (!rtl) {
         size_t np = (size_t)w * (size_t)h;
         uint8_t *mir = (uint8_t *)malloc(np);
-        uint8_t *mir_raw = (g_eff != gray) ? (uint8_t *)malloc(np) : NULL;
-        if (!mir || (g_eff != gray && !mir_raw)) { free(mir); free(mir_raw); free(canon_owned); return -1; }
+        if (!mir) { free(canon_owned); return -1; }
         for (int y = 0; y < h; y++) {
             const uint8_t *sr = g_eff + (size_t)y * (size_t)w;
             uint8_t *dr = mir + (size_t)y * (size_t)w;
             for (int x = 0; x < w; x++) dr[w - 1 - x] = sr[x];
-            if (mir_raw) {
-                const uint8_t *rr = gray + (size_t)y * (size_t)w;
-                uint8_t *drr = mir_raw + (size_t)y * (size_t)w;
-                for (int x = 0; x < w; x++) drr[w - 1 - x] = rr[x];
-            }
         }
         int m_boxes[12];
-        rc = kp_split_spread_boxes_canon(mir, mir_raw ? mir_raw : mir, w, h, 1, mode, m_boxes);
+        rc = kp_split_spread_boxes_canon(mir, w, h, 1, mode, m_boxes);
         free(mir);
-        free(mir_raw);
         if (rc > 0) {
             for (int i = 0; i < rc; i++) {
                 out_boxes4[i * 4 + 0] = w - m_boxes[i * 4 + 2];
@@ -1056,7 +1112,7 @@ KP_API int split_spread_boxes_u8(
             }
         }
     } else {
-        rc = kp_split_spread_boxes_canon(g_eff, gray, w, h, 1, mode, out_boxes4);
+        rc = kp_split_spread_boxes_canon(g_eff, w, h, 1, mode, out_boxes4);
     }
     free(canon_owned);
     return rc;

@@ -6,20 +6,42 @@
  * (order_panel_boxes_c lives in L1 src/kp_photometry.c for strict DAG layering.)
  * ========================================================================= */
 
-static int kp_solve_vstack_c(
-    const int *ws, const int *hs, int k,
-    double max_z, int target_w, int target_h, int gap,
+#define KP_DP_MAX_K 6
+
+typedef struct {
+    int ux0, uy0, ux1, uy1;
+    int64_t union_area;
+    int64_t overlap_area;
+    int64_t min_panel_area;
+    int connected;
+    int has_side_by_side;
+} kp_union_stats_t;
+
+typedef struct {
+    int layout;
+    int is_overlap;
+    double fill;
+    double scales[KP_DP_MAX_K];
+} kp_dp_cand_t;
+
+/* Unified axis-agnostic 1D piecewise-linear strip solver (Lean 4 `solveStrip1D_fit_and_harmony`).
+ * Serves both vertical stacks (major=hs, minor=ws) and horizontal rows (major=ws, minor=hs)
+ * with exact <= 1.60x intra-screen scale harmony. */
+static int kp_solve_strip1d_c(
+    const int *major, const int *minor, int k,
+    double max_z, int target_major, int target_minor, int gap,
     double *out_scales, double *out_fill
 ) {
-    double avail_h = (double)target_h - (double)(k - 1) * (double)gap;
-    if (avail_h <= 0.0) return 0;
+    if (k < 1 || k > 4) return 0;
+    double avail_maj = (double)target_major - (double)(k - 1) * (double)gap;
+    if (avail_maj <= 0.0) return 0;
     double caps[4], bps[5];
     double min_cap = max_z;
     for (int i = 0; i < k; i++) {
-        caps[i] = (double)target_w / (double)(ws[i] > 1 ? ws[i] : 1);
+        caps[i] = (double)target_minor / (double)(minor[i] > 1 ? minor[i] : 1);
         if (caps[i] < min_cap) min_cap = caps[i];
     }
-    /* Intra-screen scale harmony (Lean 4 `vstack_harmony_bound`): strictly cap eff_max_z <= 1.60 * min_cap
+    /* Intra-screen scale harmony (Lean 4 `solveStrip1D_fit_and_harmony`): strictly cap eff_max_z <= 1.60 * min_cap
      * so mismatched panels never exceed 1.60x disparity; small-text panels isolate via DP typography cost. */
     double eff_max_z = max_z;
     if (k > 1 && 1.60 * min_cap < eff_max_z) eff_max_z = 1.60 * min_cap;
@@ -34,24 +56,24 @@ static int kp_solve_vstack_c(
         bps[j + 1] = key;
     }
     double eval_max = 0.0;
-    for (int i = 0; i < k; i++) eval_max += (double)hs[i] * (eff_max_z < caps[i] ? eff_max_z : caps[i]);
+    for (int i = 0; i < k; i++) eval_max += (double)major[i] * (eff_max_z < caps[i] ? eff_max_z : caps[i]);
     double z_opt = 0.0;
     int found = 0;
-    if (eval_max <= avail_h) {
+    if (eval_max <= avail_maj) {
         z_opt = eff_max_z; found = 1;
     } else {
         double z_lo = 0.0;
         for (int bi = 0; bi < nbps; bi++) {
             double z_hi = bps[bi];
             double ev = 0.0;
-            for (int i = 0; i < k; i++) ev += (double)hs[i] * (z_hi < caps[i] ? z_hi : caps[i]);
-            if (ev >= avail_h) {
-                double fixed_h = 0.0, slope = 0.0;
+            for (int i = 0; i < k; i++) ev += (double)major[i] * (z_hi < caps[i] ? z_hi : caps[i]);
+            if (ev >= avail_maj) {
+                double fixed_m = 0.0, slope = 0.0;
                 for (int i = 0; i < k; i++) {
-                    if (caps[i] < z_hi - 1e-9) fixed_h += (double)hs[i] * caps[i];
-                    else slope += (double)hs[i];
+                    if (caps[i] < z_hi - 1e-9) fixed_m += (double)major[i] * caps[i];
+                    else slope += (double)major[i];
                 }
-                z_opt = (slope > 1e-9) ? ((avail_h - fixed_h) / slope) : z_lo;
+                z_opt = (slope > 1e-9) ? ((avail_maj - fixed_m) / slope) : z_lo;
                 found = 1;
                 break;
             }
@@ -63,93 +85,283 @@ static int kp_solve_vstack_c(
     for (int i = 0; i < k; i++) {
         double s = (z_opt < caps[i]) ? z_opt : caps[i];
         out_scales[i] = s;
-        used += ((double)ws[i] * s) * ((double)hs[i] * s);
+        used += ((double)major[i] * s) * ((double)minor[i] * s);
     }
-    *out_fill = used / ((double)target_w * (double)target_h);
+    *out_fill = used / ((double)target_major * (double)target_minor);
     return 1;
 }
 
-static int kp_solve_hstack_c(
-    const int *ws, const int *hs,
+/* Unified exact-int64 horizontal-row reading-order predicate (Lean 4 `pairIsRow_mirror_equivariant`).
+ * is_grid == 0: 1-row hstack pair (permits tall vertical sidebars & reaction slivers).
+ * is_grid == 1: 2-panel row inside a multi-row 2D grid (enforces balanced row geometry). */
+static int kp_pair_is_row_c(const int *b0, const int *b1, int rtl, int is_grid) {
+    int64_t w0 = (int64_t)kp_max_i(1, b0[2] - b0[0]);
+    int64_t h0 = (int64_t)kp_max_i(1, b0[3] - b0[1]);
+    int64_t w1 = (int64_t)kp_max_i(1, b1[2] - b1[0]);
+    int64_t h1 = (int64_t)kp_max_i(1, b1[3] - b1[1]);
+    int64_t max_h = (h0 > h1) ? h0 : h1, min_h = (h0 < h1) ? h0 : h1;
+    int64_t max_w = (w0 > w1) ? w0 : w1, min_w = (w0 < w1) ? w0 : w1;
+    if (max_h * 100LL > 150LL * min_h) return 0;
+    int64_t y_ov = (int64_t)kp_min_i(b0[3], b1[3]) - (int64_t)kp_max_i(b0[1], b1[1]);
+    int64_t cx0_2 = (int64_t)b0[0] + (int64_t)b0[2];
+    int64_t cx1_2 = (int64_t)b1[0] + (int64_t)b1[2];
+    if (rtl && cx0_2 <= cx1_2) return 0;
+    if (!rtl && cx0_2 >= cx1_2) return 0;
+
+    if (is_grid) {
+        if (y_ov * 100LL < 35LL * min_h) return 0;
+        if (max_w * 100LL > 260LL * min_w) return 0;
+        if (w0 * 100LL > 150LL * h0 || w1 * 100LL > 150LL * h1) return 0;
+    } else {
+        if (y_ov * 100LL < 40LL * min_h) return 0;
+        int is_vert_sidebar = ((h0 * 10LL >= 55LL * w0 && h1 * 100LL >= 70LL * w1)
+                               || (h1 * 10LL >= 55LL * w1 && h0 * 100LL >= 70LL * w0))
+                              && (y_ov * 100LL >= 65LL * min_h);
+        if (!is_vert_sidebar) {
+            if (h0 * 100LL < 105LL * w0 || h1 * 100LL < 105LL * w1) return 0;
+            int is_sliver = (h0 * 10LL >= 28LL * w0) || (h1 * 10LL >= 28LL * w1);
+            int64_t max_wr_10 = (is_sliver && y_ov * 100LL >= 80LL * min_h) ? 55LL
+                              : (y_ov * 100LL >= 70LL * min_h ? 32LL : 22LL);
+            if (max_w * 10LL > max_wr_10 * min_w) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Single source of truth mapping repacked layout IDs to row-count descriptors summing to k.
+ * Returns number of rows (> 0), or 0 when (layout_id, k) is not a valid repacked shape. */
+static int kp_dp_layout_rows(int layout_id, int k, int *out_row_counts) {
+    if (layout_id == KP_LAYOUT_SOLO && k == 1) {
+        out_row_counts[0] = 1;
+        return 1;
+    }
+    if (layout_id == KP_LAYOUT_VSTACK && k >= 2 && k <= 4) {
+        for (int i = 0; i < k; i++) out_row_counts[i] = 1;
+        return k;
+    }
+    if (layout_id == KP_LAYOUT_HSTACK && k == 2) {
+        out_row_counts[0] = 2;
+        return 1;
+    }
+    if (layout_id == KP_LAYOUT_GRID_TOP2 && (k == 3 || k == 4)) {
+        out_row_counts[0] = 2;
+        out_row_counts[1] = k - 2;
+        return 2;
+    }
+    if (layout_id == KP_LAYOUT_GRID_BOT2 && k == 3) {
+        out_row_counts[0] = 1;
+        out_row_counts[1] = 2;
+        return 2;
+    }
+    return 0;
+}
+
+/* Paradigm 1 Solver: Unified Row-Major Grid solver covering solo, vstack, hstack, and any R-row
+ * 2D grid (Lean 4 `solveStrip1D_fit_and_harmony` + `solveGridRows_fit_and_exact_harmony`). */
+static int kp_solve_rows_c(
+    const int *boxes4, const int *ws, const int *hs, int k,
+    const int *row_counts, int n_rows, int rtl,
     double max_z, int target_w, int target_h, int gap,
     double *out_scales, double *out_fill
 ) {
-    double avail_w = (double)target_w - (double)gap;
-    if (avail_w <= 0.0) return 0;
-    double caps[2], bps[3];
-    double min_cap = max_z;
-    for (int i = 0; i < 2; i++) {
-        caps[i] = (double)target_h / (double)(hs[i] > 1 ? hs[i] : 1);
-        if (caps[i] < min_cap) min_cap = caps[i];
+    int max_cols = 1;
+    for (int r = 0; r < n_rows; r++) {
+        if (row_counts[r] > max_cols) max_cols = row_counts[r];
     }
-    double eff_max_z = max_z;
-    if (1.60 * min_cap < eff_max_z) eff_max_z = 1.60 * min_cap;
-    int nbps = 0;
-    for (int i = 0; i < 2; i++) {
-        if (caps[i] < eff_max_z) bps[nbps++] = caps[i];
+    if (n_rows == 1 && k == 1) {
+        double sx = (double)target_w / (double)(ws[0] > 1 ? ws[0] : 1);
+        double sy = (double)target_h / (double)(hs[0] > 1 ? hs[0] : 1);
+        double sc = (sx < sy) ? sx : sy;
+        if (max_z < sc) sc = max_z;
+        out_scales[0] = sc;
+        *out_fill = ((double)ws[0] * sc) * ((double)hs[0] * sc) / ((double)target_w * (double)target_h);
+        return 1;
     }
-    bps[nbps++] = eff_max_z;
-    for (int i = 1; i < nbps; i++) {
-        double key = bps[i]; int j = i - 1;
-        while (j >= 0 && bps[j] > key) { bps[j + 1] = bps[j]; j--; }
-        bps[j + 1] = key;
+    if (max_cols == 1) {
+        return kp_solve_strip1d_c(hs, ws, k, max_z, target_h, target_w, gap, out_scales, out_fill);
     }
-    double eval_max = (double)ws[0] * (eff_max_z < caps[0] ? eff_max_z : caps[0])
-                    + (double)ws[1] * (eff_max_z < caps[1] ? eff_max_z : caps[1]);
-    double z_opt = 0.0;
-    int found = 0;
-    if (eval_max <= avail_w) {
-        z_opt = eff_max_z; found = 1;
-    } else {
-        double z_lo = 0.0;
-        for (int bi = 0; bi < nbps; bi++) {
-            double z_hi = bps[bi];
-            double ev = (double)ws[0] * (z_hi < caps[0] ? z_hi : caps[0])
-                      + (double)ws[1] * (z_hi < caps[1] ? z_hi : caps[1]);
-            if (ev >= avail_w) {
-                double fixed_w = 0.0, slope = 0.0;
-                for (int i = 0; i < 2; i++) {
-                    if (caps[i] < z_hi - 1e-9) fixed_w += (double)ws[i] * caps[i];
-                    else slope += (double)ws[i];
-                }
-                z_opt = (slope > 1e-9) ? ((avail_w - fixed_w) / slope) : z_lo;
-                found = 1;
-                break;
-            }
-            z_lo = z_hi;
+    if (n_rows == 1) {
+        if (k != 2 || !kp_pair_is_row_c(boxes4, boxes4 + 4, rtl, 0)) return 0;
+        return kp_solve_strip1d_c(ws, hs, 2, max_z, target_w, target_h, gap, out_scales, out_fill);
+    }
+
+    /* General R-row 2D repacked grid: never tear overlapping panels apart (composite handles overlaps). */
+    for (int a = 0; a < k; a++) {
+        const int *ba = boxes4 + (size_t)a * 4u;
+        for (int b = a + 1; b < k; b++) {
+            const int *bb = boxes4 + (size_t)b * 4u;
+            int ox = kp_min_i(ba[2], bb[2]) - kp_max_i(ba[0], bb[0]);
+            int oy = kp_min_i(ba[3], bb[3]) - kp_max_i(ba[1], bb[1]);
+            if (ox > 0 && oy > 0) return 0;
         }
     }
-    if (!found) return 0;
+    double avail_h = (double)target_h - (double)(n_rows - 1) * (double)gap;
+    if (avail_h <= 0.0) return 0;
+    double sc = max_z;
+    double sum_rh = 0.0;
+    int off = 0;
+    for (int r = 0; r < n_rows; r++) {
+        int rn = row_counts[r];
+        if (rn == 2 && !kp_pair_is_row_c(boxes4 + (size_t)off * 4u, boxes4 + (size_t)(off + 1) * 4u, rtl, 1)) {
+            return 0;
+        }
+        double aw = (double)target_w - (double)(rn - 1) * (double)gap;
+        if (aw <= 0.0) return 0;
+        double rw = 0.0, rh = 0.0;
+        for (int c = 0; c < rn; c++) {
+            rw += (double)ws[off + c];
+            if ((double)hs[off + c] > rh) rh = (double)hs[off + c];
+        }
+        double sw = aw / rw;
+        if (sw < sc) sc = sw;
+        sum_rh += rh;
+        off += rn;
+    }
+    double sh = avail_h / sum_rh;
+    if (sh < sc) sc = sh;
+    if (sc <= 0.0) return 0;
+
     double used = 0.0;
-    for (int i = 0; i < 2; i++) {
-        double s = (z_opt < caps[i]) ? z_opt : caps[i];
-        out_scales[i] = s;
-        used += ((double)ws[i] * s) * ((double)hs[i] * s);
+    for (int m = 0; m < k; m++) {
+        out_scales[m] = sc;
+        used += ((double)ws[m] * sc) * ((double)hs[m] * sc);
     }
     *out_fill = used / ((double)target_w * (double)target_h);
     return 1;
 }
 
-static int kp_can_hstack_pair_c(const int *b0, const int *b1, int rtl) {
-    double w0 = (double)b0[2] - (double)b0[0], h0 = (double)b0[3] - (double)b0[1];
-    double w1 = (double)b1[2] - (double)b1[0], h1 = (double)b1[3] - (double)b1[1];
-    double max_h = (h0 > h1) ? h0 : h1, min_h = (h0 < h1) ? h0 : h1;
-    if (max_h > 1.50 * min_h) return 0;
-    double y_ov = (double)(b0[3] < b1[3] ? b0[3] : b1[3]) - (double)(b0[1] > b1[1] ? b0[1] : b1[1]);
-    if (y_ov < 0.40 * min_h) return 0;
-    int is_vert_sidebar = ((h0 >= 5.5 * w0 && h1 >= 0.70 * w1) || (h1 >= 5.5 * w1 && h0 >= 0.70 * w0))
-                          && (y_ov >= 0.65 * min_h);
-    if (!is_vert_sidebar) {
-        if (h0 < 1.05 * w0 || h1 < 1.05 * w1) return 0;
-        int is_sliver = (h0 >= 2.8 * w0) || (h1 >= 2.8 * w1);
-        double max_wr = (is_sliver && y_ov >= 0.80 * min_h) ? 5.5 : (y_ov >= 0.70 * min_h ? 3.2 : 2.2);
-        double max_w = (w0 > w1) ? w0 : w1, min_w = (w0 < w1) ? w0 : w1;
-        if (max_w > max_wr * min_w) return 0;
+/* Compute exact union bounding box, exact union area, overlap area, overlap-graph connectivity,
+ * and side-by-side multiplicity across k in [2..6] boxes via O(k^2) coordinate compression
+ * (Lean 4 `rect_union_and_overlap_mirrorX`: 100% exact-D1 mirror invariant). */
+static int kp_boxes_union_stats_c(const int *boxes4, int k, kp_union_stats_t *out) {
+    if (k < 2 || k > KP_DP_MAX_K || !out) return 0;
+    int ux0 = boxes4[0], uy0 = boxes4[1], ux1 = boxes4[2], uy1 = boxes4[3];
+    int64_t min_pa = (int64_t)kp_max_i(1, ux1 - ux0) * (int64_t)kp_max_i(1, uy1 - uy0);
+    for (int m = 0; m < k; m++) {
+        const int *b = boxes4 + (size_t)m * 4u;
+        if (b[0] < ux0) ux0 = b[0];
+        if (b[1] < uy0) uy0 = b[1];
+        if (b[2] > ux1) ux1 = b[2];
+        if (b[3] > uy1) uy1 = b[3];
+        int64_t pa = (int64_t)kp_max_i(1, b[2] - b[0]) * (int64_t)kp_max_i(1, b[3] - b[1]);
+        if (pa < min_pa) min_pa = pa;
     }
-    double cx0 = 0.5 * ((double)b0[0] + (double)b0[2]);
-    double cx1 = 0.5 * ((double)b1[0] + (double)b1[2]);
-    if (rtl && cx0 <= cx1) return 0;
-    if (!rtl && cx0 >= cx1) return 0;
+    if (ux1 <= ux0 || uy1 <= uy0) return 0;
+
+    double uni_d = 0.0, ov_d = 0.0;
+    kp_boxes_union_area_d(boxes4, k, &uni_d, &ov_d);
+    int64_t uni_a = (int64_t)uni_d, ov_a = (int64_t)ov_d;
+
+    uint8_t vis = 1u;
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        for (int a = 0; a < k; a++) {
+            if (!(vis & (1u << (unsigned)a))) continue;
+            const int *ba = boxes4 + (size_t)a * 4u;
+            for (int b = 0; b < k; b++) {
+                if (vis & (1u << (unsigned)b)) continue;
+                const int *bb = boxes4 + (size_t)b * 4u;
+                int ox = kp_min_i(ba[2], bb[2]) - kp_max_i(ba[0], bb[0]);
+                int oy = kp_min_i(ba[3], bb[3]) - kp_max_i(ba[1], bb[1]);
+                if (ox > 0 && oy > 0) {
+                    vis |= (uint8_t)(1u << (unsigned)b);
+                    changed = 1;
+                }
+            }
+        }
+    }
+
+    int has_sbs = 0;
+    for (int a = 0; a < k && !has_sbs; a++) {
+        const int *ba = boxes4 + (size_t)a * 4u;
+        int64_t wa = (int64_t)kp_max_i(1, ba[2] - ba[0]);
+        int64_t ha = (int64_t)kp_max_i(1, ba[3] - ba[1]);
+        int64_t cxa2 = (int64_t)ba[0] + (int64_t)ba[2];
+        for (int b = a + 1; b < k; b++) {
+            const int *bb = boxes4 + (size_t)b * 4u;
+            int64_t wb = (int64_t)kp_max_i(1, bb[2] - bb[0]);
+            int64_t hb = (int64_t)kp_max_i(1, bb[3] - bb[1]);
+            int64_t cxb2 = (int64_t)bb[0] + (int64_t)bb[2];
+            int64_t min_h = (ha < hb) ? ha : hb;
+            int64_t min_w = (wa < wb) ? wa : wb;
+            int64_t y_ov = (int64_t)kp_min_i(ba[3], bb[3]) - (int64_t)kp_max_i(ba[1], bb[1]);
+            int64_t x_ov = (int64_t)kp_min_i(ba[2], bb[2]) - (int64_t)kp_max_i(ba[0], bb[0]);
+            if (x_ov < 0) x_ov = 0;
+            if (y_ov * 100LL >= 35LL * min_h && x_ov * 100LL <= 35LL * min_w && cxa2 != cxb2) {
+                has_sbs = 1;
+                break;
+            }
+        }
+    }
+
+    out->ux0 = ux0; out->uy0 = uy0; out->ux1 = ux1; out->uy1 = uy1;
+    out->union_area = uni_a;
+    out->overlap_area = ov_a;
+    out->min_panel_area = min_pa;
+    out->connected = (vis == (uint8_t)((1u << (unsigned)k) - 1u)) ? 1 : 0;
+    out->has_side_by_side = has_sbs;
+    return 1;
+}
+
+/* Reject composites whose union rectangle encloses a significant non-member panel (exact-D1 invariant). */
+static int kp_boxes_nonmember_intrusion_ok(
+    const int *all_boxes4, int n, int start, int k,
+    int ux0, int uy0, int ux1, int uy1,
+    int max_panel_pm, int max_tot_pm
+) {
+    int64_t urect = (int64_t)(ux1 - ux0) * (int64_t)(uy1 - uy0);
+    if (urect <= 0) return 0;
+    int64_t tot_intr = 0;
+    for (int m = 0; m < n; m++) {
+        if (m >= start && m < start + k) continue;
+        const int *b = all_boxes4 + (size_t)m * 4u;
+        int64_t ox = (int64_t)kp_min_i(b[2], ux1) - (int64_t)kp_max_i(b[0], ux0);
+        int64_t oy = (int64_t)kp_min_i(b[3], uy1) - (int64_t)kp_max_i(b[1], uy0);
+        if (ox <= 0 || oy <= 0) continue;
+        int64_t intr = ox * oy;
+        int64_t pa = (int64_t)kp_max_i(1, b[2] - b[0]) * (int64_t)kp_max_i(1, b[3] - b[1]);
+        if (intr * 1000LL >= (int64_t)max_panel_pm * pa) return 0;
+        tot_intr += intr;
+        if (tot_intr * 1000LL > (int64_t)max_tot_pm * urect) return 0;
+    }
+    return 1;
+}
+
+/* Paradigm 2 Solver: Native 2D Spatial Composite (KP_LAYOUT_COMPOSITE, Lean 4 `solveComposite_fit_and_exact_harmony`):
+ * - Overlapping regime: slanted diagonals, overhanging speech bubbles/text boxes, interlocking groups.
+ * - Clean-gutter regime: compact 2D clusters (2-over-1, 1-over-2, 2x2, 3-across, column+stack, 2x3). */
+static int kp_solve_composite_c(
+    const int *all_boxes4, int n, int start, int k, int rtl,
+    double max_z, int target_w, int target_h,
+    double *out_scales, double *out_fill, int *out_is_overlap
+) {
+    const int *boxes4 = all_boxes4 + (size_t)start * 4u;
+    kp_union_stats_t st;
+    if (!kp_boxes_union_stats_c(boxes4, k, &st)) return 0;
+    int64_t uw = (int64_t)st.ux1 - (int64_t)st.ux0;
+    int64_t uh = (int64_t)st.uy1 - (int64_t)st.uy0;
+    if (uw <= 0 || uh <= 0 || uw > KOMAPRESS_MAX_DIM || uh > KOMAPRESS_MAX_DIM) return 0;
+    int64_t urect = uw * uh;
+
+    int is_ov = (st.connected && st.overlap_area > 0 && st.overlap_area * 200LL >= st.min_panel_area) ? 1 : 0;
+    if (is_ov) {
+        if (st.union_area * 100LL < 72LL * urect) return 0;
+        if (!kp_boxes_nonmember_intrusion_ok(all_boxes4, n, start, k, st.ux0, st.uy0, st.ux1, st.uy1, 350, 180)) return 0;
+    } else {
+        if (!st.has_side_by_side) return 0;
+        if (k == 2 && kp_pair_is_row_c(boxes4, boxes4 + 4, rtl, 0)) return 0;
+        if (st.union_area * 100LL < 76LL * urect) return 0;
+        if (!kp_boxes_nonmember_intrusion_ok(all_boxes4, n, start, k, st.ux0, st.uy0, st.ux1, st.uy1, 120, 60)) return 0;
+    }
+
+    double sx = (double)target_w / (double)uw;
+    double sy = (double)target_h / (double)uh;
+    double sc = (sx < sy) ? sx : sy;
+    if (max_z < sc) sc = max_z;
+    for (int m = 0; m < k; m++) out_scales[m] = sc;
+    *out_fill = ((double)st.union_area * sc * sc) / ((double)target_w * (double)target_h);
+    if (out_is_overlap) *out_is_overlap = is_ov;
     return 1;
 }
 
@@ -202,7 +414,7 @@ KP_API int pack_upright_dp_c(
             if (s0 > max_z1) s0 = max_z1;
             out_screen_start[0] = 0;
             out_screen_count[0] = 1;
-            out_screen_layout[0] = 1;
+            out_screen_layout[0] = KP_LAYOUT_SOLO;
             out_panel_scales[0] = (float)s0;
             return 1;
         }
@@ -225,7 +437,10 @@ KP_API int pack_upright_dp_c(
             if (i > 0 && b[1] < boxes4[(size_t)(i - 1) * 4u + 1u]) uniform_col = 0;
         }
         if (uniform_col) {
+            double wt_max_z = base_scale * (double)max_zoom_f;
+            if ((double)target_w / (double)page_w > wt_max_z) wt_max_z = (double)target_w / (double)page_w;
             double col_s = (double)target_w / (double)(max_bw > 1 ? max_bw : 1);
+            if (col_s > wt_max_z) col_s = wt_max_z;
             int n_scr_wt = 0;
             int idx = 0;
             while (idx < n) {
@@ -234,6 +449,7 @@ KP_API int pack_upright_dp_c(
                 double bh0 = (double)(b0[3] - b0[1] > 1 ? b0[3] - b0[1] : 1);
                 double s_solo0 = ((double)target_w / bw0 < (double)target_h / bh0)
                     ? ((double)target_w / bw0) : ((double)target_h / bh0);
+                if (s_solo0 > wt_max_z) s_solo0 = wt_max_z;
                 double sum_h = bh0 * col_s;
                 int cnt = 1;
                 if (bh0 * col_s <= (double)target_h + 1e-6) {
@@ -251,7 +467,7 @@ KP_API int pack_upright_dp_c(
                 }
                 out_screen_start[n_scr_wt] = idx;
                 out_screen_count[n_scr_wt] = cnt;
-                out_screen_layout[n_scr_wt] = (cnt == 1) ? 1 : 2;
+                out_screen_layout[n_scr_wt] = (cnt == 1) ? KP_LAYOUT_SOLO : KP_LAYOUT_VSTACK;
                 if (cnt == 1) {
                     out_panel_scales[idx] = (float)s_solo0;
                 } else {
@@ -277,7 +493,7 @@ KP_API int pack_upright_dp_c(
     double *dp          = (double *)malloc((size_t)(n + 1) * sizeof(double));
     int    *ch_prev     = (int *)malloc((size_t)(n + 1) * sizeof(int));
     int    *ch_layout   = (int *)malloc((size_t)(n + 1) * sizeof(int));
-    double *ch_scales   = (double *)malloc((size_t)(n + 1) * 4u * sizeof(double));
+    double *ch_scales   = (double *)malloc((size_t)(n + 1) * (size_t)KP_DP_MAX_K * sizeof(double));
     if (!solo_scales || !solo_fills || !dp || !ch_prev || !ch_layout || !ch_scales) {
         free(solo_scales); free(solo_fills); free(dp); free(ch_prev); free(ch_layout); free(ch_scales);
         return -1;
@@ -310,39 +526,42 @@ KP_API int pack_upright_dp_c(
 
     for (int i = 0; i < n; i++) {
         if (dp[i] >= INF) continue;
-        int j_max = (i + 4 < n) ? (i + 4) : n;
+        int j_max = (i + KP_DP_MAX_K < n) ? (i + KP_DP_MAX_K) : n;
         for (int j = i + 1; j <= j_max; j++) {
             int k = j - i;
-            int ws[4], hs[4];
+            int ws[KP_DP_MAX_K], hs[KP_DP_MAX_K];
             for (int m = 0; m < k; m++) {
                 const int *b = boxes4 + (size_t)(i + m) * 4u;
                 ws[m] = (b[2] - b[0] > 1) ? (b[2] - b[0]) : 1;
                 hs[m] = (b[3] - b[1] > 1) ? (b[3] - b[1]) : 1;
             }
-            int cand_layouts[2];
-            double cand_scales[2][4];
-            double cand_fills[2];
+            static const int ROW_LAYOUTS[5] = {
+                KP_LAYOUT_SOLO, KP_LAYOUT_VSTACK, KP_LAYOUT_HSTACK,
+                KP_LAYOUT_GRID_TOP2, KP_LAYOUT_GRID_BOT2
+            };
+            kp_dp_cand_t cands[6];
             int nc = 0;
-            if (k == 1) {
-                cand_layouts[0] = 1;
-                cand_scales[0][0] = solo_scales[i];
-                cand_fills[0] = solo_fills[i];
-                nc = 1;
-            } else {
-                if (kp_solve_vstack_c(ws, hs, k, max_z, target_w, target_h, gap, cand_scales[nc], &cand_fills[nc])) {
-                    cand_layouts[nc] = 2; nc++;
+            for (int li = 0; li < 5; li++) {
+                int rc_rows[4];
+                int nr = kp_dp_layout_rows(ROW_LAYOUTS[li], k, rc_rows);
+                if (nr > 0 && kp_solve_rows_c(boxes4 + (size_t)i * 4u, ws, hs, k, rc_rows, nr, rtl,
+                                              max_z, target_w, target_h, gap, cands[nc].scales, &cands[nc].fill)) {
+                    cands[nc].layout = ROW_LAYOUTS[li];
+                    cands[nc].is_overlap = 0;
+                    nc++;
                 }
-                if (k == 2 && kp_can_hstack_pair_c(boxes4 + (size_t)i * 4u, boxes4 + (size_t)(i + 1) * 4u, rtl)) {
-                    if (kp_solve_hstack_c(ws, hs, max_z, target_w, target_h, gap, cand_scales[nc], &cand_fills[nc])) {
-                        cand_layouts[nc] = 3; nc++;
-                    }
-                }
+            }
+            if (k >= 2 && kp_solve_composite_c(boxes4, n, i, k, rtl, max_z, target_w, target_h,
+                                               cands[nc].scales, &cands[nc].fill, &cands[nc].is_overlap)) {
+                cands[nc].layout = KP_LAYOUT_COMPOSITE;
+                nc++;
             }
 
             for (int ci = 0; ci < nc; ci++) {
-                int lay = cand_layouts[ci];
-                const double *scs = cand_scales[ci];
-                double fill = cand_fills[ci];
+                int lay = cands[ci].layout;
+                int is_ov = cands[ci].is_overlap;
+                const double *scs = cands[ci].scales;
+                double fill = cands[ci].fill;
                 int ok = 1;
                 for (int m = 0; m < k; m++) {
                     if (scs[m] < base_scale * 0.99) { ok = 0; break; }
@@ -360,16 +579,24 @@ KP_API int pack_upright_dp_c(
                 }
 
                 double min_gf = solo_fills[i], max_gf = solo_fills[i];
-                for (int m = 1; m < k; m++) {
+                int has_true_sliver = 0;
+                for (int m = 0; m < k; m++) {
                     if (solo_fills[i + m] < min_gf) min_gf = solo_fills[i + m];
                     if (solo_fills[i + m] > max_gf) max_gf = solo_fills[i + m];
+                    int mx_d = kp_max_i(ws[m], hs[m]), mn_d = kp_max_i(1, kp_min_i(ws[m], hs[m]));
+                    if (solo_fills[i + m] < 0.25 && (int64_t)mx_d * 10LL >= 22LL * (int64_t)mn_d) {
+                        has_true_sliver = 1;
+                    }
                 }
-                int sliver_ok = ((lay == 2 || lay == 3) && k == 2 && min_gf < 0.25 && max_gf >= 0.35);
+                int sliver_ok = ((lay == KP_LAYOUT_VSTACK || lay == KP_LAYOUT_HSTACK)
+                                 && k == 2 && has_true_sliver && max_gf >= 0.35);
                 double min_pack_zoom = (target_zoom < 1.40) ? target_zoom : 1.40;
                 for (int m = 0; m < k; m++) {
                     if (sliver_ok && solo_fills[i + m] < 0.25) continue;
                     if (scs[m] < min_solo_ratio * solo_scales[i + m]) { ok = 0; break; }
-                    if (k > 1 && solo_scales[i + m] >= base_scale * target_zoom && scs[m] < base_scale * min_pack_zoom) { ok = 0; break; }
+                    double eff_min_pz = (lay == KP_LAYOUT_COMPOSITE && is_ov && scs[m] >= 0.78 * solo_scales[i + m])
+                        ? (min_pack_zoom * 0.85) : min_pack_zoom;
+                    if (k > 1 && solo_scales[i + m] >= base_scale * target_zoom && scs[m] < base_scale * eff_min_pz) { ok = 0; break; }
                 }
                 if (!ok) continue;
 
@@ -397,13 +624,16 @@ KP_API int pack_upright_dp_c(
                         }
                     }
                 }
-                if (lay == 3) cost += 0.04;
+                if (lay == KP_LAYOUT_HSTACK || lay == KP_LAYOUT_GRID_TOP2 || lay == KP_LAYOUT_GRID_BOT2) cost += 0.04;
+                /* Prefer native 2D composite over separated/repacked layouts when scale is competitive:
+                 * stronger bonus for overlapping diagonals/bubbles, gentle bonus for clean 2D blocks. */
+                if (lay == KP_LAYOUT_COMPOSITE) cost -= (is_ov ? 0.12 : 0.03);
 
                 if (dp[i] + cost < dp[j]) {
                     dp[j] = dp[i] + cost;
                     ch_prev[j] = i;
                     ch_layout[j] = lay;
-                    for (int m = 0; m < k; m++) ch_scales[(size_t)j * 4u + (size_t)m] = scs[m];
+                    for (int m = 0; m < k; m++) ch_scales[(size_t)j * (size_t)KP_DP_MAX_K + (size_t)m] = scs[m];
                 }
             }
         }
@@ -422,7 +652,7 @@ KP_API int pack_upright_dp_c(
         out_screen_count[n_scr] = cur - prev;
         out_screen_layout[n_scr] = ch_layout[cur];
         for (int m = 0; m < cur - prev; m++) {
-            out_panel_scales[prev + m] = (float)ch_scales[(size_t)cur * 4u + (size_t)m];
+            out_panel_scales[prev + m] = (float)ch_scales[(size_t)cur * (size_t)KP_DP_MAX_K + (size_t)m];
         }
         n_scr++;
         cur = prev;
@@ -445,10 +675,20 @@ KP_API int pack_upright_dp_c(
         for (int s = 0; s < n_scr; s++) {
             double used = 0.0;
             int st = out_screen_start[s], cnt = out_screen_count[s];
-            for (int m = 0; m < cnt; m++) {
-                const int *b = boxes4 + (size_t)(st + m) * 4u;
-                double sc = (double)out_panel_scales[st + m];
-                used += ((double)(b[2] - b[0]) * sc) * ((double)(b[3] - b[1]) * sc);
+            if (out_screen_layout[s] == KP_LAYOUT_COMPOSITE && cnt >= 2 && cnt <= KP_DP_MAX_K) {
+                kp_union_stats_t ust;
+                double sc = (double)out_panel_scales[st];
+                if (kp_boxes_union_stats_c(boxes4 + (size_t)st * 4u, cnt, &ust)) {
+                    used = (double)ust.union_area * sc * sc;
+                }
+            } else {
+                for (int m = 0; m < cnt; m++) {
+                    const int *b = boxes4 + (size_t)(st + m) * 4u;
+                    double sc = (double)out_panel_scales[st + m];
+                    double bw_m = (double)kp_max_i(1, b[2] - b[0]);
+                    double bh_m = (double)kp_max_i(1, b[3] - b[1]);
+                    used += (bw_m * sc) * (bh_m * sc);
+                }
             }
             double fl = used / tgt_area;
             if (fl < min_fill) min_fill = fl;
@@ -742,6 +982,250 @@ typedef struct {
     int nh;
 } kp_comp_item_t;
 
+/* Copy rect [x0, y0, x1, y1] from gray (gw x gh), filling out-of-bounds pixels with substrate bg_u8. */
+static void kp_copy_rect_padded_u8(
+    const uint8_t *gray, int gw, int gh,
+    int x0, int y0, int x1, int y1, uint8_t bg_u8, uint8_t *dst
+) {
+    int cw = x1 - x0, ch = y1 - y0;
+    if (x0 >= 0 && y0 >= 0 && x1 <= gw && y1 <= gh) {
+        for (int r = 0; r < ch; r++) {
+            memcpy(dst + (size_t)r * (size_t)cw,
+                   gray + (size_t)(y0 + r) * (size_t)gw + (size_t)x0, (size_t)cw);
+        }
+        return;
+    }
+    memset(dst, bg_u8, (size_t)cw * (size_t)ch);
+    int rx0 = kp_max_i(0, x0), ry0 = kp_max_i(0, y0);
+    int rx1 = kp_min_i(gw, x1), ry1 = kp_min_i(gh, y1);
+    if (rx1 > rx0 && ry1 > ry0) {
+        int ox = rx0 - x0, oy = ry0 - y0, cw_in = rx1 - rx0;
+        for (int r = ry0; r < ry1; r++) {
+            memcpy(dst + (size_t)(oy + (r - ry0)) * (size_t)cw + (size_t)ox,
+                   gray + (size_t)r * (size_t)gw + (size_t)rx0, (size_t)cw_in);
+        }
+    }
+}
+
+/* Descreen a panel/composite crop BEFORE masking so halftone blur never bleeds bg across mask edges. */
+static int kp_maybe_descreen_u8(uint8_t **crop_io, int cw, int ch, int nw, int nh, int descreen) {
+    if (!descreen || cw < 32 || ch < 32) return 0;
+    if (!(nw < (int)((double)cw * 0.92) || nh < (int)((double)ch * 0.92))) return 0;
+    uint8_t *desc = (uint8_t *)malloc((size_t)cw * (size_t)ch);
+    if (!desc) return -1;
+    if (descreen_halftone_u8(*crop_io, desc, cw, ch, 256) == 1) {
+        free(*crop_io);
+        *crop_io = desc;
+    } else {
+        free(desc);
+    }
+    return 0;
+}
+
+/* Rasterize a region's combined polygon and/or binary pixel ownership mask into out_mask (cw x ch). */
+static void kp_rasterize_region_mask_u8(
+    const kp_region_list_t *regions, const kp_region_t *reg, int cw, int ch, uint8_t *out_mask
+) {
+    size_t csz = (size_t)cw * (size_t)ch;
+    if (reg->poly_count >= 3 && reg->poly_offset >= 0 && regions->poly_xy
+        && (int64_t)reg->poly_offset * 2LL + (int64_t)reg->poly_count * 2LL <= (int64_t)regions->poly_xy_len) {
+        if (kp_rasterize_poly_u8(regions->poly_xy + (size_t)reg->poly_offset * 2u,
+                                 reg->poly_count, reg->x0, reg->y0, cw, ch, out_mask) != 0) {
+            memset(out_mask, 1, csz);
+        }
+    } else {
+        memset(out_mask, 1, csz);
+    }
+    if (reg->mask_offset >= 0 && regions->masks_u8
+        && reg->mask_w == cw && reg->mask_h == ch
+        && (int64_t)reg->mask_offset + (int64_t)csz <= (int64_t)regions->masks_len) {
+        const uint8_t *mk = regions->masks_u8 + (size_t)reg->mask_offset;
+        for (size_t k = 0; k < csz; k++) if (!mk[k]) out_mask[k] = 0u;
+    }
+}
+
+/* Primitive 1: Native 2D Spatial Composite compositor (KP_LAYOUT_COMPOSITE).
+ * Renders member panels [start_idx .. start_idx + count - 1] in exact native page coordinates
+ * inside their bounding union while masking out any non-member panels. */
+static int kp_compose_composite_u8(
+    const uint8_t *gray, int gw, int gh,
+    const kp_region_list_t *regions, int start_idx, int count, const float *scales,
+    int target_w, int target_h, int il, int it, int avail_w, int avail_h,
+    uint8_t bg_u8, int descreen_halftones, uint8_t *out_canvas
+) {
+    int ux0 = regions->regions[start_idx].x0, uy0 = regions->regions[start_idx].y0;
+    int ux1 = regions->regions[start_idx].x1, uy1 = regions->regions[start_idx].y1;
+    for (int i = 0; i < count; i++) {
+        const kp_region_t *reg = &regions->regions[start_idx + i];
+        if (!kp_is_finite_f(scales[i]) || scales[i] <= 0.0f) return -1;
+        int64_t cw64 = (int64_t)reg->x1 - (int64_t)reg->x0;
+        int64_t ch64 = (int64_t)reg->y1 - (int64_t)reg->y0;
+        if (cw64 <= 0 || ch64 <= 0 || cw64 > KOMAPRESS_MAX_DIM || ch64 > KOMAPRESS_MAX_DIM) return -1;
+        if (reg->x0 < ux0) ux0 = reg->x0;
+        if (reg->y0 < uy0) uy0 = reg->y0;
+        if (reg->x1 > ux1) ux1 = reg->x1;
+        if (reg->y1 > uy1) uy1 = reg->y1;
+    }
+    int64_t uw64 = (int64_t)ux1 - (int64_t)ux0, uh64 = (int64_t)uy1 - (int64_t)uy0;
+    size_t usz = 0;
+    if (uw64 <= 0 || uh64 <= 0 || uw64 > KOMAPRESS_MAX_DIM || uh64 > KOMAPRESS_MAX_DIM
+        || !kp_mul_size((size_t)uw64, (size_t)uh64, &usz) || usz > (128u * 1024u * 1024u)) {
+        return -1;
+    }
+    int uw = (int)uw64, uh = (int)uh64;
+    uint8_t *comp_crop = (uint8_t *)malloc(usz);
+    uint8_t *comp_mask = (uint8_t *)calloc(usz, 1u);
+    if (!comp_crop || !comp_mask) { free(comp_crop); free(comp_mask); return -1; }
+
+    kp_copy_rect_padded_u8(gray, gw, gh, ux0, uy0, ux1, uy1, bg_u8, comp_crop);
+    for (int i = 0; i < count; i++) {
+        const kp_region_t *reg = &regions->regions[start_idx + i];
+        int cw_b = reg->x1 - reg->x0, ch_b = reg->y1 - reg->y0;
+        uint8_t *sub = (uint8_t *)malloc((size_t)cw_b * (size_t)ch_b);
+        if (!sub) { free(comp_crop); free(comp_mask); return -1; }
+        kp_rasterize_region_mask_u8(regions, reg, cw_b, ch_b, sub);
+        int ox = reg->x0 - ux0, oy = reg->y0 - uy0;
+        for (int r = 0; r < ch_b; r++) {
+            uint8_t *dst_m = comp_mask + (size_t)(oy + r) * (size_t)uw + (size_t)ox;
+            const uint8_t *src_m = sub + (size_t)r * (size_t)cw_b;
+            for (int c = 0; c < cw_b; c++) if (src_m[c]) dst_m[c] = 1u;
+        }
+        free(sub);
+    }
+
+    double sc_fit = kp_min_d((double)scales[0], kp_min_d((double)avail_w / (double)uw, (double)avail_h / (double)uh));
+    int nw = kp_clamp_i(kp_round_half_even_d((double)uw * sc_fit), 1, avail_w);
+    int nh = kp_clamp_i(kp_round_half_even_d((double)uh * sc_fit), 1, avail_h);
+    if (kp_maybe_descreen_u8(&comp_crop, uw, uh, nw, nh, descreen_halftones) != 0) {
+        free(comp_crop); free(comp_mask);
+        return -1;
+    }
+    for (size_t k = 0; k < usz; k++) if (!comp_mask[k]) comp_crop[k] = bg_u8;
+    free(comp_mask);
+
+    int x = il + kp_max_i(0, (avail_w - nw) / 2);
+    int y = it + kp_max_i(0, (avail_h - nh) / 2);
+    double sc_eff = (double)nw / (double)kp_max_i(1, uw);
+    int crc = kp_resize_into_canvas(
+        comp_crop, uw, uh, out_canvas, target_w, target_h,
+        x, y, nw, nh, (sc_eff <= 1.0) ? 1 : 0,
+        il, it, il + avail_w, it + avail_h
+    );
+    free(comp_crop);
+    return crc;
+}
+
+/* Primitive 2: Unified Row-Major Grid compositor covering whole, solo, vstack, hstack,
+ * grid_top2, and grid_bot2 with graceful gap tightening, uniform proportional fit scaling,
+ * RTL/LTR per-row ordering, and safe bezel-inset clamping. */
+static int kp_compose_rows_u8(
+    kp_comp_item_t *items, int count, const int *row_counts, int n_rows, int rtl,
+    int target_w, int target_h, int il, int it, int avail_w, int avail_h,
+    int gap, uint8_t *out_canvas
+) {
+    int eff_gap = kp_clamp_i(gap, 0, KOMAPRESS_MAX_DIM);
+    int row_off[64];
+    int max_cols = 1, off = 0;
+    for (int r = 0; r < n_rows; r++) {
+        row_off[r] = off;
+        off += row_counts[r];
+        if (row_counts[r] > max_cols) max_cols = row_counts[r];
+    }
+
+    int64_t row_w[64], row_h[64];
+    int64_t tot_h64 = 0, max_rw64 = 0, req_red = 0;
+    for (int r = 0; r < n_rows; r++) {
+        int rn = row_counts[r], ro = row_off[r];
+        int64_t sw = (int64_t)eff_gap * (int64_t)(rn - 1), mh = 0;
+        for (int c = 0; c < rn; c++) {
+            sw += (int64_t)items[ro + c].nw;
+            if ((int64_t)items[ro + c].nh > mh) mh = (int64_t)items[ro + c].nh;
+        }
+        row_w[r] = sw; row_h[r] = mh;
+        if (sw > max_rw64) max_rw64 = sw;
+        if (sw > (int64_t)avail_w && rn > 1) {
+            int64_t hr = (sw - (int64_t)avail_w + (int64_t)(rn - 2)) / (int64_t)(rn - 1);
+            if (hr > req_red) req_red = hr;
+        }
+        tot_h64 += mh;
+    }
+    tot_h64 += (int64_t)eff_gap * (int64_t)(n_rows - 1);
+    if (tot_h64 > (int64_t)avail_h && n_rows > 1) {
+        int64_t vr = (tot_h64 - (int64_t)avail_h + (int64_t)(n_rows - 2)) / (int64_t)(n_rows - 1);
+        if (vr > req_red) req_red = vr;
+    }
+    if (req_red > 0) {
+        eff_gap -= (int)kp_min_i64((int64_t)kp_max_i(0, eff_gap - 2), req_red);
+        tot_h64 = (int64_t)eff_gap * (int64_t)(n_rows - 1);
+        max_rw64 = 0;
+        for (int r = 0; r < n_rows; r++) {
+            int rn = row_counts[r], ro = row_off[r];
+            int64_t sw = (int64_t)eff_gap * (int64_t)(rn - 1);
+            for (int c = 0; c < rn; c++) sw += (int64_t)items[ro + c].nw;
+            row_w[r] = sw;
+            if (sw > max_rw64) max_rw64 = sw;
+            tot_h64 += row_h[r];
+        }
+    }
+
+    if (max_rw64 > (int64_t)avail_w || tot_h64 > (int64_t)avail_h) {
+        /* Uniform floor scaling guarantees exact containment in both axes & preserves visual harmony */
+        double ratio = 1.0;
+        for (int r = 0; r < n_rows; r++) {
+            int64_t rg = (int64_t)eff_gap * (int64_t)(row_counts[r] - 1);
+            int64_t sum_w = row_w[r] - rg;
+            if (sum_w > 0 && row_w[r] > (int64_t)avail_w) {
+                double rr = (double)kp_max_i64(1LL, (int64_t)avail_w - rg) / (double)sum_w;
+                if (rr < ratio) ratio = rr;
+            }
+        }
+        int64_t sum_rh = tot_h64 - (int64_t)eff_gap * (int64_t)(n_rows - 1);
+        if (sum_rh > 0 && tot_h64 > (int64_t)avail_h) {
+            double rr = (double)kp_max_i64(1LL, (int64_t)avail_h - (int64_t)eff_gap * (int64_t)(n_rows - 1)) / (double)sum_rh;
+            if (rr < ratio) ratio = rr;
+        }
+        for (int i = 0; i < count; i++) {
+            items[i].nw = kp_max_i(1, kp_min_i(avail_w, (int)((double)items[i].nw * ratio)));
+            items[i].nh = kp_max_i(1, kp_min_i(avail_h, (int)((double)items[i].nh * ratio)));
+        }
+        tot_h64 = (int64_t)eff_gap * (int64_t)(n_rows - 1);
+        for (int r = 0; r < n_rows; r++) {
+            int rn = row_counts[r], ro = row_off[r];
+            int64_t sw = (int64_t)eff_gap * (int64_t)(rn - 1), mh = 0;
+            for (int c = 0; c < rn; c++) {
+                sw += (int64_t)items[ro + c].nw;
+                if ((int64_t)items[ro + c].nh > mh) mh = (int64_t)items[ro + c].nh;
+            }
+            row_w[r] = sw; row_h[r] = mh;
+            tot_h64 += mh;
+        }
+    }
+
+    int y = it + (int)kp_max_i64(0LL, ((int64_t)avail_h - tot_h64) / 2LL);
+    for (int r = 0; r < n_rows; r++) {
+        int rn = row_counts[r], ro = row_off[r];
+        int x = il + (int)kp_max_i64(0LL, ((int64_t)avail_w - row_w[r]) / 2LL);
+        for (int c = 0; c < rn; c++) {
+            int idx = (rtl && rn > 1) ? (ro + rn - 1 - c) : (ro + c);
+            const kp_comp_item_t *it_p = &items[idx];
+            double sc_eff = (max_cols == 1)
+                ? ((double)it_p->nh / (double)kp_max_i(1, it_p->ch))
+                : ((double)it_p->nw / (double)kp_max_i(1, it_p->cw));
+            int py = y + (int)kp_max_i64(0LL, (row_h[r] - (int64_t)it_p->nh) / 2LL);
+            if (kp_resize_into_canvas(
+                    it_p->crop, it_p->cw, it_p->ch,
+                    out_canvas, target_w, target_h,
+                    x, py, it_p->nw, it_p->nh, (sc_eff <= 1.0) ? 1 : 0,
+                    il, it, il + avail_w, it + avail_h) != 0) {
+                return -1;
+            }
+            x += it_p->nw + eff_gap;
+        }
+        y += (int)row_h[r] + eff_gap;
+    }
+    return 0;
+}
+
 KP_API int kp_compose_screen_u8(
     const uint8_t *gray,
     int gw,
@@ -750,7 +1234,7 @@ KP_API int kp_compose_screen_u8(
     int start_idx,
     int count,
     const float *scales,
-    int layout_id, /* 0=whole, 1=solo, 2=vstack, 3=hstack */
+    int layout_id, /* KP_LAYOUT_* (0=whole..6=grid_bot2) */
     int rtl,
     int target_w,
     int target_h,
@@ -783,16 +1267,24 @@ KP_API int kp_compose_screen_u8(
     int res = kp_max_i(0, kp_min_i(bottom_reserve, vis_h / 4));
     int avail_h = kp_max_i(1, vis_h - res);
 
+    if (layout_id == KP_LAYOUT_COMPOSITE && count >= 2) {
+        return kp_compose_composite_u8(
+            gray, gw, gh, regions, start_idx, count, scales,
+            target_w, target_h, il, it, avail_w, avail_h,
+            bg_u8, descreen_halftones, out_canvas
+        );
+    }
+
     kp_comp_item_t *items = (kp_comp_item_t *)calloc((size_t)count, sizeof(kp_comp_item_t));
     if (!items) return -1;
 
     int rc = 0;
     for (int i = 0; i < count; i++) {
         const kp_region_t *reg = &regions->regions[start_idx + i];
-        int x0 = reg->x0, y0 = reg->y0, x1 = reg->x1, y1 = reg->y1;
-        int64_t cw64 = (int64_t)x1 - (int64_t)x0;
-        int64_t ch64 = (int64_t)y1 - (int64_t)y0;
-        if (cw64 <= 0 || ch64 <= 0 || cw64 > KOMAPRESS_MAX_DIM || ch64 > KOMAPRESS_MAX_DIM) {
+        int64_t cw64 = (int64_t)reg->x1 - (int64_t)reg->x0;
+        int64_t ch64 = (int64_t)reg->y1 - (int64_t)reg->y0;
+        if (cw64 <= 0 || ch64 <= 0 || cw64 > KOMAPRESS_MAX_DIM || ch64 > KOMAPRESS_MAX_DIM
+            || !kp_is_finite_f(scales[i]) || scales[i] <= 0.0f) {
             rc = -1;
             break;
         }
@@ -800,159 +1292,36 @@ KP_API int kp_compose_screen_u8(
         size_t csz = (size_t)cw_b * (size_t)ch_b;
         uint8_t *crop = (uint8_t *)malloc(csz);
         if (!crop) { rc = -1; break; }
+        kp_copy_rect_padded_u8(gray, gw, gh, reg->x0, reg->y0, reg->x1, reg->y1, bg_u8, crop);
 
-        if (x0 >= 0 && y0 >= 0 && x1 <= gw && y1 <= gh) {
-            for (int r = 0; r < ch_b; r++) {
-                memcpy(crop + (size_t)r * (size_t)cw_b,
-                       gray + (size_t)(y0 + r) * (size_t)gw + (size_t)x0, (size_t)cw_b);
-            }
-        } else {
-            /* Fill out-of-bounds crop margin with page substrate background (never arbitrary black!) */
-            memset(crop, bg_u8, csz);
-            int rx0 = kp_max_i(0, x0), ry0 = kp_max_i(0, y0);
-            int rx1 = kp_min_i(gw, x1), ry1 = kp_min_i(gh, y1);
-            if (rx1 > rx0 && ry1 > ry0) {
-                int ox = rx0 - x0, oy = ry0 - y0, cw_in = rx1 - rx0;
-                for (int r = ry0; r < ry1; r++) {
-                    memcpy(crop + (size_t)(oy + (r - ry0)) * (size_t)cw_b + (size_t)ox,
-                           gray + (size_t)r * (size_t)gw + (size_t)rx0, (size_t)cw_in);
-                }
-            }
+        double sc_fit = kp_min_d((double)scales[i], kp_min_d((double)avail_w / (double)cw_b, (double)avail_h / (double)ch_b));
+        int nw = kp_clamp_i(kp_round_half_even_d((double)cw_b * sc_fit), 1, avail_w);
+        int nh = kp_clamp_i(kp_round_half_even_d((double)ch_b * sc_fit), 1, avail_h);
+        if (kp_maybe_descreen_u8(&crop, cw_b, ch_b, nw, nh, descreen_halftones) != 0) {
+            free(crop); rc = -1; break;
         }
-
-        if (!kp_is_finite_f(scales[i]) || scales[i] <= 0.0f) {
-            free(crop);
-            rc = -1;
-            break;
+        if ((reg->poly_count >= 3 && reg->poly_offset >= 0 && regions->poly_xy)
+            || (reg->mask_offset >= 0 && regions->masks_u8)) {
+            uint8_t *mk = (uint8_t *)malloc(csz);
+            if (!mk) { free(crop); rc = -1; break; }
+            kp_rasterize_region_mask_u8(regions, reg, cw_b, ch_b, mk);
+            for (size_t k = 0; k < csz; k++) if (!mk[k]) crop[k] = bg_u8;
+            free(mk);
         }
-        double sc = (double)scales[i];
-        int nw = kp_max_i(1, kp_round_half_even_d(kp_min_d((double)avail_w, (double)cw_b * sc)));
-        int nh = kp_max_i(1, kp_round_half_even_d(kp_min_d((double)avail_h, (double)ch_b * sc)));
-
-        /* Descreen BEFORE polygon/clip masking so smooth blur never bleeds bg_u8 across crisp mask edges! */
-        if (descreen_halftones && (nw < (int)((double)cw_b * 0.92) || nh < (int)((double)ch_b * 0.92))) {
-            if (cw_b >= 32 && ch_b >= 32) {
-                uint8_t *desc = (uint8_t *)malloc(csz);
-                if (!desc) { free(crop); rc = -1; break; }
-                int drc = descreen_halftone_u8(crop, desc, cw_b, ch_b, 256);
-                if (drc == 1) {
-                    free(crop);
-                    crop = desc;
-                } else {
-                    free(desc);
-                }
-            }
-        }
-
-        /* Optional polygon mask via exact canonical-edge C11 rasterizer */
-        if (reg->poly_count >= 3 && reg->poly_offset >= 0 && regions->poly_xy
-            && (int64_t)reg->poly_offset * 2LL + (int64_t)reg->poly_count * 2LL <= (int64_t)regions->poly_xy_len) {
-            uint8_t *pm = (uint8_t *)malloc(csz);
-            if (!pm) { free(crop); rc = -1; break; }
-            if (kp_rasterize_poly_u8(regions->poly_xy + (size_t)reg->poly_offset * 2u, reg->poly_count, x0, y0, cw_b, ch_b, pm) == 0) {
-                for (size_t k = 0; k < csz; k++) {
-                    if (!pm[k]) crop[k] = bg_u8;
-                }
-            }
-            free(pm);
-        }
-
-        /* Optional binary pixel clip mask */
-        if (reg->mask_offset >= 0 && regions->masks_u8
-            && reg->mask_w == cw_b && reg->mask_h == ch_b
-            && (int64_t)reg->mask_offset + (int64_t)csz <= (int64_t)regions->masks_len) {
-            const uint8_t *mk = regions->masks_u8 + (size_t)reg->mask_offset;
-            for (size_t k = 0; k < csz; k++) {
-                if (!mk[k]) crop[k] = bg_u8;
-            }
-        }
-
-        items[i].crop = crop;
-        items[i].cw = cw_b;
-        items[i].ch = ch_b;
-        items[i].nw = nw;
-        items[i].nh = nh;
+        items[i].crop = crop; items[i].cw = cw_b; items[i].ch = ch_b; items[i].nw = nw; items[i].nh = nh;
     }
 
     if (rc == 0) {
-        int eff_gap = kp_clamp_i(gap, 0, KOMAPRESS_MAX_DIM);
-        if (layout_id == 3 && count == 2) {
-            kp_comp_item_t ord[2];
-            ord[0] = rtl ? items[1] : items[0];
-            ord[1] = rtl ? items[0] : items[1];
-            int64_t tot_w64 = (int64_t)ord[0].nw + (int64_t)ord[1].nw + (int64_t)eff_gap;
-            if (tot_w64 > (int64_t)avail_w) {
-                int64_t over = tot_w64 - (int64_t)avail_w;
-                int64_t min_g = (int64_t)kp_min_i(eff_gap, 2);
-                eff_gap = (int)kp_max_i64(min_g, (int64_t)eff_gap - over);
-                tot_w64 = (int64_t)ord[0].nw + (int64_t)ord[1].nw + (int64_t)eff_gap;
-            }
-            if (tot_w64 > (int64_t)avail_w) {
-                /* Uniform proportional scaling preserves inter-panel visual scale harmony */
-                int fit_w = kp_max_i(1, avail_w - eff_gap);
-                int sum_w = kp_max_i(1, ord[0].nw + ord[1].nw);
-                double ratio = (double)fit_w / (double)sum_w;
-                for (int k = 0; k < 2; k++) {
-                    ord[k].nw = kp_max_i(1, (int)((double)ord[k].nw * ratio));
-                    ord[k].nh = kp_max_i(1, kp_min_i(avail_h, kp_round_half_even_d((double)ord[k].nh * ratio)));
-                }
-                tot_w64 = (int64_t)ord[0].nw + (int64_t)ord[1].nw + (int64_t)eff_gap;
-            }
-            int x = il + (int)kp_max_i64(0LL, ((int64_t)avail_w - tot_w64) / 2LL);
-            for (int k = 0; k < 2; k++) {
-                double sc_eff = (double)ord[k].nw / (double)kp_max_i(1, ord[k].cw);
-                int y = it + kp_max_i(0, (avail_h - ord[k].nh) / 2);
-                if (kp_resize_into_canvas(
-                        ord[k].crop, ord[k].cw, ord[k].ch,
-                        out_canvas, target_w, target_h,
-                        x, y, ord[k].nw, ord[k].nh, (sc_eff <= 1.0) ? 1 : 0,
-                        il, it, il + avail_w, it + avail_h) != 0) {
-                    rc = -1;
-                    break;
-                }
-                x += ord[k].nw + eff_gap;
-            }
-        } else {
-            int64_t tot_h64 = (int64_t)eff_gap * (int64_t)(count - 1);
-            for (int i = 0; i < count; i++) tot_h64 += (int64_t)items[i].nh;
-            if (tot_h64 > (int64_t)avail_h && count > 1) {
-                int64_t over = tot_h64 - (int64_t)avail_h;
-                int64_t red = kp_min_i64((int64_t)kp_max_i(0, eff_gap - 2), (over + (int64_t)(count - 2)) / (int64_t)(count - 1));
-                if (red > 0) {
-                    eff_gap -= (int)red;
-                    tot_h64 = (int64_t)eff_gap * (int64_t)(count - 1);
-                    for (int i = 0; i < count; i++) tot_h64 += (int64_t)items[i].nh;
-                }
-            }
-            if (tot_h64 > (int64_t)avail_h) {
-                /* Uniform proportional scaling preserves inter-panel visual scale harmony */
-                int fit_h = (int)kp_max_i64(1LL, (int64_t)avail_h - (int64_t)eff_gap * (int64_t)(count - 1));
-                int64_t sum_h = 0;
-                for (int i = 0; i < count; i++) sum_h += (int64_t)items[i].nh;
-                if (sum_h < 1LL) sum_h = 1LL;
-                double ratio = (double)fit_h / (double)sum_h;
-                tot_h64 = (int64_t)eff_gap * (int64_t)(count - 1);
-                for (int i = 0; i < count; i++) {
-                    items[i].nw = kp_max_i(1, kp_min_i(avail_w, kp_round_half_even_d((double)items[i].nw * ratio)));
-                    items[i].nh = kp_max_i(1, (int)((double)items[i].nh * ratio));
-                    tot_h64 += (int64_t)items[i].nh;
-                }
-            }
-            int y = it + (int)kp_max_i64(0LL, ((int64_t)avail_h - tot_h64) / 2LL);
-            for (int i = 0; i < count; i++) {
-                double sc_eff = (double)items[i].nh / (double)kp_max_i(1, items[i].ch);
-                int x = il + kp_max_i(0, (avail_w - items[i].nw) / 2);
-                if (kp_resize_into_canvas(
-                        items[i].crop, items[i].cw, items[i].ch,
-                        out_canvas, target_w, target_h,
-                        x, y, items[i].nw, items[i].nh, (sc_eff <= 1.0) ? 1 : 0,
-                        il, it, il + avail_w, it + avail_h) != 0) {
-                    rc = -1;
-                    break;
-                }
-                y += items[i].nh + eff_gap;
-            }
+        int row_counts[64];
+        int n_rows = kp_dp_layout_rows(layout_id, count, row_counts);
+        if (n_rows <= 0) {
+            for (int i = 0; i < count; i++) row_counts[i] = 1;
+            n_rows = count;
         }
+        rc = kp_compose_rows_u8(
+            items, count, row_counts, n_rows, rtl,
+            target_w, target_h, il, it, avail_w, avail_h, gap, out_canvas
+        );
     }
 
     for (int i = 0; i < count; i++) free(items[i].crop);
@@ -1248,15 +1617,28 @@ KP_API int kp_compose_margin_note_screen_u8(
     free(crop);
     int rw = sh, rh = sw;
 
-    /* Adaptive ink threshold on rotated strip */
+    /* Adaptive polarity-aware ink threshold on rotated strip (supports both dark-on-light & white-on-black) */
     int32_t hist[256];
     memset(hist, 0, sizeof(hist));
     size_t rpx = (size_t)rw * (size_t)rh;
     for (size_t i = 0; i < rpx; i++) hist[rot_buf[i]]++;
-    int paper_v = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 75.0));
-    int ink_v = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 2.0));
-    int dark_text = (paper_v >= ink_v + 12) ? 1 : 0;
-    int thr = (paper_v + ink_v) / 2;
+    int p02 = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 2.0));
+    int p25 = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 25.0));
+    int p75 = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 75.0));
+    int p98 = (int)kp_round_half_even_d(kp_hist_percentile_d(hist, 256, (int64_t)rpx, 98.0));
+    int border_med = kp_border_ring_median(rot_buf, rw, rh);
+    int dark_text = 1;
+    int thr = (p75 + p02) / 2;
+    uint8_t paper_fill = (uint8_t)kp_clamp_i(p75, 0, 255);
+    if (border_med < 128 && p98 >= p25 + 12) {
+        dark_text = 0;
+        thr = (p98 + p25) / 2;
+        paper_fill = (uint8_t)kp_clamp_i(p25, 0, 255);
+    } else if (p75 < p02 + 12 && p98 >= p25 + 12) {
+        dark_text = 0;
+        thr = (p98 + p25) / 2;
+        paper_fill = (uint8_t)kp_clamp_i(p25, 0, 255);
+    }
 
     /* Segment horizontal text lines via row ink projection */
     int *row_cnt = (int *)calloc((size_t)rh, sizeof(int));
@@ -1339,8 +1721,12 @@ KP_API int kp_compose_margin_note_screen_u8(
 
     int card_margin = kp_clamp_i(vis_w / 20, 10, 32);
     int card_pad = kp_clamp_i(vis_w / 24, 10, 28);
-    int text_w = kp_max_i(32, vis_w - 2 * card_margin - 2 * card_pad);
-    int text_h = kp_max_i(32, avail_h - 2 * card_margin - 2 * card_pad);
+    int text_w = vis_w - 2 * card_margin - 2 * card_pad;
+    int text_h = avail_h - 2 * card_margin - 2 * card_pad;
+    if (text_w < 32) text_w = kp_min_i(vis_w, 32);
+    if (text_h < 32) text_h = kp_min_i(avail_h, 32);
+    text_w = kp_clamp_i(text_w, 1, vis_w);
+    text_h = kp_clamp_i(text_h, 1, avail_h);
 
     const uint8_t *blk_src = rot_buf;
     int blk_w = rw, blk_h = rh;
@@ -1465,7 +1851,7 @@ KP_API int kp_compose_margin_note_screen_u8(
                                     words[n_words].x1 = se;
                                     n_words++;
                                 }
-                                sub0 = best_x + 1;
+                                sub0 = (best_c == 0) ? (best_x + 1) : ((best_x > sub0) ? best_x : (sub0 + 1));
                                 while (sub0 < wx1 && col_c[sub0] == 0) sub0++;
                             }
                             if (wx1 > sub0 && n_words < 500) {
@@ -1523,7 +1909,7 @@ KP_API int kp_compose_margin_note_screen_u8(
                         && rf_px <= (32u * 1024u * 1024u)) {
                         reflow_buf = (uint8_t *)malloc(rf_px);
                         if (reflow_buf) {
-                            memset(reflow_buf, bg_u8, rf_px);
+                            memset(reflow_buf, paper_fill, rf_px);
                             for (int ol = 0; ol < n_out_l; ol++) {
                                 int dst_y = ol * (max_line_h + line_gap);
                                 int dst_x = 0;
@@ -1555,11 +1941,11 @@ KP_API int kp_compose_margin_note_screen_u8(
         free(words);
     }
 
-    /* Scale text block cleanly into viewport (cap upscale at 2.0x to preserve sharp strokes) */
+    /* Scale text block cleanly into viewport (cap upscale at 2.0x; bicubic on upscale to avoid Lanczos ringing) */
     double sc = kp_min_d((double)text_w / (double)blk_w, (double)text_h / (double)blk_h);
     if (sc > 2.0) sc = 2.0;
-    int dw = kp_clamp_i(kp_round_half_even_d((double)blk_w * sc), 1, text_w);
-    int dh = kp_clamp_i(kp_round_half_even_d((double)blk_h * sc), 1, text_h);
+    int dw = kp_clamp_i(kp_round_half_even_d((double)blk_w * sc), 1, kp_min_i(text_w, vis_w));
+    int dh = kp_clamp_i(kp_round_half_even_d((double)blk_h * sc), 1, kp_min_i(text_h, avail_h));
 
     uint8_t *scaled = (uint8_t *)malloc((size_t)dw * (size_t)dh);
     if (!scaled) {
@@ -1567,7 +1953,8 @@ KP_API int kp_compose_margin_note_screen_u8(
         free(rot_buf);
         return -1;
     }
-    int rrc = resize_u8_separable(blk_src, blk_w, blk_w, blk_h, scaled, dw, dw, dh, 1);
+    int use_lanczos = (sc <= 1.0) ? 1 : 0;
+    int rrc = resize_u8_separable(blk_src, blk_w, blk_w, blk_h, scaled, dw, dw, dh, use_lanczos);
     free(reflow_buf);
     free(rot_buf);
     if (rrc != 0) {
@@ -1576,8 +1963,8 @@ KP_API int kp_compose_margin_note_screen_u8(
     }
 
     memset(out_canvas, bg_u8, (size_t)target_w * (size_t)target_h);
-    int ox = ins_l + (vis_w - dw) / 2;
-    int oy = ins_t + (avail_h - dh) / 2;
+    int ox = kp_clamp_i(ins_l + (vis_w - dw) / 2, ins_l, target_w - dw);
+    int oy = kp_clamp_i(ins_t + (avail_h - dh) / 2, ins_t, target_h - dh);
     for (int y = 0; y < dh; y++) {
         memcpy(out_canvas + (size_t)(oy + y) * (size_t)target_w + (size_t)ox,
                scaled + (size_t)y * (size_t)dw,
