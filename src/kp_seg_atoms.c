@@ -3194,7 +3194,9 @@ static int kp_gn_build_4nbr_graph(
                 int own_nxt = wide_u ? g->nbr_u[u] : g->nbr_d[v];
                 int has_3rows = (own_nxt >= 0
                                  && (wide_u ? (g->nbr_u[own_nxt] >= 0) : (g->nbr_d[own_nxt] >= 0))) ? 1 : 0;
-                int wide_is_vert = (has_3rows && own_dy < INT_MAX && w_gx >= own_dy + 4 && w_gx >= o_gx) ? 1 : 0;
+                int wide_is_vert = (has_3rows && own_dy < INT_MAX
+                                    && (int64_t)w_gx >= (int64_t)own_dy + 4
+                                    && w_gx >= o_gx) ? 1 : 0;
                 if (!wide_is_vert
                     && (gap >= kp_max_i(8, (em + 1) / 2) || w_gx <= gap || w_gx < o_gx)) {
                     cut = 1;
@@ -3217,10 +3219,10 @@ static int kp_gn_build_4nbr_graph(
         if (!cut && gap >= kp_max_i(8, (em + 1) / 2)) {
             int u_tip = (g->nbr_u[u] < 0 && u_hl >= 2 && u_gx <= gap
                          && ((v_gx == INT_MAX && h_v * 100 >= 75 * h_u) || (v_gx < INT_MAX && u_gx < v_gx))
-                         && g->dy_d[v] < INT_MAX && gap >= 2 * g->dy_d[v] + 4) ? 1 : 0;
+                         && g->dy_d[v] < INT_MAX && (int64_t)gap >= 2 * (int64_t)g->dy_d[v] + 4) ? 1 : 0;
             int v_tip = (g->nbr_d[v] < 0 && v_hl >= 2 && v_gx <= gap
                          && ((u_gx == INT_MAX && h_u * 100 >= 75 * h_v) || (u_gx < INT_MAX && v_gx < u_gx))
-                         && g->dy_u[u] < INT_MAX && gap >= 2 * g->dy_u[u] + 4) ? 1 : 0;
+                         && g->dy_u[u] < INT_MAX && (int64_t)gap >= 2 * (int64_t)g->dy_u[u] + 4) ? 1 : 0;
             if (u_tip || v_tip) cut = 1;
         }
         if (!cut) kp_gn_uf_union(uf, u, v);
@@ -3791,7 +3793,7 @@ static int kp_gn_hgap_has_wing(
 ) {
     if (ga1 <= ga0 || ox1 <= ox0) return 0;
     int ow = kp_max_i(1, ox1 - ox0);
-    int w_cnt[64], w_tot[64];
+    int w_cnt[64] = {0}, w_tot[64] = {0};
     int n_dy = kp_min_i(64, ga1 - ga0);
     for (int dy = 0; dy < n_dy; dy++) {
         w_cnt[dy] = (int)(kp_gn_pref_col_diff(pref_v, w, 1, ga0 + dy, ox0, ox1) >> 16);
@@ -4292,12 +4294,12 @@ static int kp_gn_vstub_try_block(
     int uniform_st = 0;
     if (side_has_rb) {
         uniform_st = (vb[bi].med_rb_dx2 < INT_MAX
-                      && 2 * gx <= vb[bi].med_rb_dx2 + kp_max_i(4, vb[bi].med_rb_dx2 / 4)) ? 1 : 0;
+                      && 2 * (int64_t)gx <= (int64_t)vb[bi].med_rb_dx2 + kp_max_i(4, vb[bi].med_rb_dx2 / 4)) ? 1 : 0;
     } else if (vb[bi].med_rb_dx2 < vb[bi].med_dx2) {
-        uniform_st = (vb[bi].med_dx2 < INT_MAX && 2 * gx <= vb[bi].med_dx2 + 2) ? 1 : 0;
+        uniform_st = (vb[bi].med_dx2 < INT_MAX && 2 * (int64_t)gx <= (int64_t)vb[bi].med_dx2 + 2) ? 1 : 0;
     } else {
         uniform_st = (vb[bi].med_dx2 < INT_MAX
-                      && 2 * gx <= vb[bi].med_dx2 + kp_max_i(4, vb[bi].med_dx2 / 4)) ? 1 : 0;
+                      && 2 * (int64_t)gx <= (int64_t)vb[bi].med_dx2 + kp_max_i(4, vb[bi].med_dx2 / 4)) ? 1 : 0;
     }
     int s_lim = uniform_st ? (8 * max_ch) : (5 * max_ch);
     int n_bw = kp_max_i(vb_snap[bi].x1, sbox.x1) - kp_min_i(vb_snap[bi].x0, sbox.x0);
@@ -4908,10 +4910,10 @@ static int kp_gn_build_vblocks(
             if (vb[bi].n_cols == 1 && vb[bi].max_rows >= 3) {
                 int wide_h_words = (v_med_w > v_med_h && n_multi_cc * 2 >= n_v_cells
                                     && vb[bi].med_dy2 < INT_MAX
-                                    && vb[bi].med_dy2 * 10 > 13 * v_med_h) ? 1 : 0;
+                                    && (int64_t)vb[bi].med_dy2 * 10 > 13 * (int64_t)v_med_h) ? 1 : 0;
                 if (!wide_h_words) keep_v = 1u;
             } else if (vb[bi].n_cols >= 2 && vb[bi].med_dx2 < INT_MAX && vb[bi].med_dy2 < INT_MAX) {
-                if (vb[bi].med_dx2 >= vb[bi].med_dy2 + cg_margin2) {
+                if ((int64_t)vb[bi].med_dx2 >= (int64_t)vb[bi].med_dy2 + cg_margin2) {
                     keep_v = 1u;
                 } else if ((in_vg && bh >= 2 * bw && (vb[bi].med_dx2 >= vb[bi].med_dy2 || n_v_hcov == 0))
                            || (bh * 10 >= 18 * bw && vb[bi].max_rows >= 2 * vb[bi].n_cols
@@ -5192,7 +5194,7 @@ static int kp_gn_group_and_arbitrate(
                                 const kp_gn_cell_t *ca = &cells[act_idx[ai]];
                                 const kp_gn_cell_t *cb = &cells[act_idx[cur]];
                                 int og = kp_max_i(0, kp_max_i(cb->x0 - ca->x1, ca->x0 - cb->x1));
-                                if (2 * og <= vb[nb_vbi].med_dx2 + 2) all_out_detached = 0;
+                                if (2 * (int64_t)og <= (int64_t)vb[nb_vbi].med_dx2 + 2) all_out_detached = 0;
                             }
                         }
                     }
