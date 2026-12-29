@@ -118,6 +118,74 @@ static uint8_t *make_halftone_folio_page(int w, int h) {
     return arr;
 }
 
+static void bench_draw_glyph_box(uint8_t *arr, int w, int h, int x0, int y0, int gw, int gh, int sw) {
+    for (int y = y0; y < y0 + gh && y < h; y++) {
+        if (y < 0) continue;
+        for (int x = x0; x < x0 + gw && x < w; x++) {
+            if (x < 0) continue;
+            if (x < x0 + sw || x >= x0 + gw - sw || y < y0 + sw || y >= y0 + gh - sw) {
+                arr[(size_t)y * (size_t)w + (size_t)x] = 16u;
+            }
+        }
+    }
+}
+
+static uint8_t *make_gutter_note_page(int w, int h, uint8_t **out_pm) {
+    size_t np = (size_t)w * (size_t)h;
+    uint8_t *arr = (uint8_t *)malloc(np);
+    uint8_t *pm = (uint8_t *)calloc(4u * np, 1u);
+    if (!arr || !pm) abort();
+    memset(arr, 255, np);
+    /* 2x2 panels with generous horizontal (middle Y) and vertical (middle X) gutters */
+    int cols[2][2] = {{w * 3 / 100, w * 43 / 100}, {w * 57 / 100, w * 97 / 100}};
+    int rows[2][2] = {{h * 3 / 100, h * 44 / 100}, {h * 56 / 100, h * 97 / 100}};
+    int pk = 0;
+    for (int r = 0; r < 2; r++) {
+        for (int c = 0; c < 2; c++) {
+            int x0 = cols[c][0], x1 = cols[c][1], y0 = rows[r][0], y1 = rows[r][1];
+            uint8_t *m = pm + (size_t)pk * np;
+            for (int y = y0; y < y1; y++) {
+                memset(arr + (size_t)y * (size_t)w + (size_t)x0, 18, (size_t)(x1 - x0));
+                memset(m + (size_t)y * (size_t)w + (size_t)x0, 240, (size_t)(x1 - x0));
+            }
+            for (int y = y0 + 4; y < y1 - 4; y++) {
+                memset(arr + (size_t)y * (size_t)w + (size_t)(x0 + 4), 210, (size_t)(x1 - x0 - 8));
+            }
+            pk++;
+        }
+    }
+    int sc = (w >= 900) ? 2 : 1;
+    int gw = 8 * sc, gh = 8 * sc, sw = sc, pitch = 10 * sc;
+    /* Horizontal 2-line translator note + furigana in middle horizontal gutter */
+    int hx0 = w * 12 / 100, hy0 = h * 48 / 100;
+    for (int ln = 0; ln < 2; ln++) {
+        int y = hy0 + ln * (gh + 8 * sc);
+        for (int k = 0; k < 10; k++) {
+            bench_draw_glyph_box(arr, w, h, hx0 + k * pitch, y, gw, gh, sw);
+            bench_draw_glyph_box(arr, w, h, hx0 + k * pitch + 2 * sc, y - 5 * sc, 4 * sc, 4 * sc, sw);
+        }
+    }
+    /* Vertical 3-column translator note + sou-ruby in middle vertical gutter */
+    int vx0 = w * 46 / 100, vy0 = h * 14 / 100;
+    for (int ci = 0; ci < 3; ci++) {
+        int x = vx0 + ci * (gw + 8 * sc);
+        for (int r = 0; r < 6; r++) {
+            int y = vy0 + r * pitch;
+            bench_draw_glyph_box(arr, w, h, x, y, gw, gh, sw);
+            bench_draw_glyph_box(arr, w, h, x + gw + sc, y + 2 * sc, 4 * sc, 4 * sc, sw);
+        }
+    }
+    *out_pm = pm;
+    return arr;
+}
+
+static int bench_region_owns_px(const kp_region_list_t *rl, int ri, int x, int y) {
+    const kp_region_t *r = &rl->regions[ri];
+    if (x < r->x0 || x >= r->x1 || y < r->y0 || y >= r->y1) return 0;
+    if (r->mask_offset < 0 || !rl->masks_u8) return 1;
+    return rl->masks_u8[(size_t)r->mask_offset + (size_t)(y - r->y0) * (size_t)r->mask_w + (size_t)(x - r->x0)] ? 1 : 0;
+}
+
 static int g_fails = 0;
 
 static void report_row(const char *name, double p50, double p95, double limit, const char *unit) {
@@ -321,6 +389,49 @@ int main(int argc, char **argv) {
     report_row("stress.halftone_bottom_folio (1000x1400)", shlg.p50, shlg.p95, 35.0, "ms");
     report_scalar("complexity.folio_4x_area_scaling", shlg.p50 / (shsm.p50 > 0.25 ? shsm.p50 : 0.25), 6.0, "x");
     free(ht_sm); free(ht_lg); free(ht_out);
+
+    /* 5b. Stage 3D v2 Gutter Translator Notes (H+V + Ruby, 500x700 vs 1000x1400 O(N) scaling) */
+    {
+        uint8_t *gn_pm_sm = NULL, *gn_pm_lg = NULL;
+        uint8_t *gn_sm = make_gutter_note_page(500, 700, &gn_pm_sm);
+        uint8_t *gn_lg = make_gutter_note_page(1000, 1400, &gn_pm_lg);
+        float pcf4[4] = {0.95f, 0.94f, 0.93f, 0.92f};
+        double t_gsm[5], t_glg[5];
+        for (int i = 0; i < 5; i++) {
+            kp_region_list_t rl = {0};
+            double t0 = now_ms();
+            int rc = kp_segment_ml_masks_u8(gn_sm, 500, 700, gn_pm_sm, pcf4, 4, NULL, NULL, 0, NULL, 0, 500, 700, 255, 1, &rl);
+            t_gsm[i] = now_ms() - t0;
+            if (rc != 0 || rl.count != 4) { fprintf(stderr, "Gutter-note 500x700 check failed: rc=%d n=%d\n", rc, rl.count); abort(); }
+            kp_region_list_free(&rl);
+
+            memset(&rl, 0, sizeof(rl));
+            t0 = now_ms();
+            rc = kp_segment_ml_masks_u8(gn_lg, 1000, 1400, gn_pm_lg, pcf4, 4, NULL, NULL, 0, NULL, 0, 1000, 1400, 255, 1, &rl);
+            t_glg[i] = now_ms() - t0;
+            if (rc != 0 || rl.count != 4) { fprintf(stderr, "Gutter-note 1000x1400 check failed: rc=%d n=%d\n", rc, rl.count); abort(); }
+            if (i == 0) {
+                /* Non-vacuous check: both H-note & V-note strokes are atomically owned by a single panel! */
+                int h_own0 = -1, h_own1 = -1, v_own0 = -1, v_own1 = -1;
+                for (int ri = 0; ri < rl.count; ri++) {
+                    if (bench_region_owns_px(&rl, ri, 121, 673)) h_own0 = ri;
+                    if (bench_region_owns_px(&rl, ri, 301, 705)) h_own1 = ri;
+                    if (bench_region_owns_px(&rl, ri, 461, 197)) v_own0 = ri;
+                    if (bench_region_owns_px(&rl, ri, 525, 297)) v_own1 = ri;
+                }
+                if (h_own0 < 0 || h_own0 != h_own1 || v_own0 < 0 || v_own0 != v_own1) {
+                    fprintf(stderr, "Gutter-note non-vacuous atomicity check failed: h=(%d,%d) v=(%d,%d)\n",
+                            h_own0, h_own1, v_own0, v_own1);
+                    abort();
+                }
+            }
+            kp_region_list_free(&rl);
+        }
+        kp_stats_t sgsm = compute_stats(t_gsm, 5), sglg = compute_stats(t_glg, 5);
+        report_row("segment.gutter_notes_v2 (1000x1400 4p+H/V)", sglg.p50, sglg.p95, 220.0, "ms");
+        report_scalar("complexity.gutter_notes_4x_area_scaling", sglg.p50 / (sgsm.p50 > 0.5 ? sgsm.p50 : 0.5), 10.0, "x");
+        free(gn_sm); free(gn_pm_sm); free(gn_lg); free(gn_pm_lg);
+    }
 
     /* 6. Reading-Order DAG Throughput (200 pages) */
     int dag_b[28] = {

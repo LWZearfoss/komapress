@@ -2,10 +2,10 @@
  * Komapress Layer 4 Formal Verification: Executable Lean 4 <-> Compiled C11 Differential Oracle.
  *
  * Pure C11 driver that compiles `formal/KomapressModel.lean` into a temporary directory,
- * generates 22,000 deterministic randomized & boundary vectors across all 9 formal specifications,
+ * generates 24,000 deterministic randomized & boundary vectors across all 10 formal specifications,
  * evaluates every vector directly in-process via compiled `libkomapress_core.a` (`src/kp_segment.c`,
  * `src/kp_photometry.c`, `src/kp_pack.c`) AND via `lean --run formal/LeanOracle.lean`,
- * and asserts 0/22,000 disagreements.
+ * and asserts 0/24,000 disagreements.
  */
 #define _POSIX_C_SOURCE 200809L
 
@@ -125,6 +125,11 @@ static void eval_c11_cmd(const char *buf, char *out, size_t out_cap) {
             (float)qn / 1024.0f, (float)un / 64.0f, (float)vn / 64.0f, (float)wn / 16.0f, &q_out
         );
         snprintf(out, out_cap, "%lld", (long long)fq);
+    } else if (strcmp(cmd, "GNOTE") == 0) {
+        int na0, na1, nh, pa0, pa1, gap, pr, bl;
+        sscanf(buf, "%*s %d %d %d %d %d %d %d %d", &na0, &na1, &nh, &pa0, &pa1, &gap, &pr, &bl);
+        int64_t sc = kp_seg_gutter_note_score_q12_c(na0, na1, nh, pa0, pa1, gap, pr, bl);
+        snprintf(out, out_cap, "%lld", (long long)sc);
     } else {
         out[0] = '\0';
     }
@@ -230,6 +235,45 @@ static void generate_vectors(strvec_t *cmds) {
         int un = rng_int(0, 64), vn = rng_int(0, 64);
         snprintf(buf, sizeof(buf), "PDHGC %d %d %d %d", qn, wn, un, vn); sv_push(cmds, buf);
         snprintf(buf, sizeof(buf), "PDHGC %d %d %d %d", -qn, wn, vn, un); sv_push(cmds, buf);
+    }
+    /* 10. GNOTE (2000): exact D1 mirror pairs, 2x scale pairs & OOB guards */
+    for (int i = 0; i < 1000; i++) {
+        if (i % 10 == 0) {
+            /* OOB & disjoint guards (straddling KOMAPRESS_MAX_DIM = 32768) */
+            int na0 = rng_int(-50, 34000), na1 = na0 + rng_int(-10, 400);
+            int pa0 = rng_int(-50, 34000), pa1 = pa0 + rng_int(-10, 600);
+            int nh = rng_int(-5, 40), gap = rng_int(-5, 60);
+            snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                     na0, na1, nh, pa0, pa1, gap, rng_int(0, 1), rng_int(0, 1));
+            sv_push(cmds, buf);
+            if (i == 0) {
+                snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                         0, 32768, 1, 0, 32768, 32768, 1, 0);
+            } else if (i == 10) {
+                snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                         0, 32769, 1, 0, 32768, 0, 1, 0);
+            } else {
+                snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                         100, 200, 14, 300, 500, 4, 1, 0);
+            }
+            sv_push(cmds, buf);
+        } else {
+            int W = rng_int(400, 4000);
+            int na0 = rng_int(0, W - 40), na1 = rng_int(na0 + 16, kp_min_i(W, na0 + 600));
+            int pa0 = rng_int(0, W - 80), pa1 = rng_int(pa0 + 60, kp_min_i(W, pa0 + 1200));
+            int nh = rng_int(8, 32), gap = rng_int(0, 40);
+            int pr = rng_int(0, 1), bl = rng_int(0, 1);
+            snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d", na0, na1, nh, pa0, pa1, gap, pr, bl);
+            sv_push(cmds, buf);
+            if (i & 1) {
+                snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                         W - na1, W - na0, nh, W - pa1, W - pa0, gap, pr, bl);
+            } else {
+                snprintf(buf, sizeof(buf), "GNOTE %d %d %d %d %d %d %d %d",
+                         2 * na0, 2 * na1, 2 * nh, 2 * pa0, 2 * pa1, 2 * gap, pr, bl);
+            }
+            sv_push(cmds, buf);
+        }
     }
 }
 

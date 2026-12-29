@@ -2419,4 +2419,299 @@ theorem wasmGrowPages_safe_cap (curPages missing : Nat) :
       repeat split
       all_goals (intro hpos; omega)
 
+/-! =========================================================================
+    11. Exact-D1 Scale-Invariant Gutter Translator-Note Ownership Score (`src/kp_segment.c`)
+    ========================================================================= -/
+
+/-- Exact Lean 4 model of `kp_seg_gutter_note_score_q12_c` (`src/kp_segment.c`).
+    All numerators and denominators in the valid domain are non-negative, so Lean `Int`
+    division `/` is bit-exact identical to C11 `int64_t` division! -/
+def gutterNoteScoreQ12 (na0 na1 nh pa0 pa1 gap : Int) (isPrec follBleeds : Bool) : Int :=
+  if na0 < 0 ∨ na1 ≤ na0 ∨ na1 > 32768
+     ∨ pa0 < 0 ∨ pa1 ≤ pa0 ∨ pa1 > 32768
+     ∨ nh ≤ 0 ∨ nh > 32768
+     ∨ gap < 0 ∨ gap > 32768 then
+    -1000000000
+  else
+    let nw := na1 - na0
+    let pw := pa1 - pa0
+    let ov := max 0 (min na1 pa1 - max na0 pa0)
+    if ov ≤ 0 then -1000000000
+    else
+      let minW := min nw pw
+      let effCov := (ov * 4096) / minW
+      let straddlePen := if effCov < 3482 then (3482 - effCov) * 2 else 0
+      let diff := (na0 + na1) - (pa0 + pa1)
+      let d := if diff < 0 then -diff else diff
+      let a := 3 * pw
+      let b := 25 * d
+      let a2 := a * a
+      let b2 := b * b
+      let centerQ12 := (4096 * a2) / (a2 + b2)
+      let dl0 := na0 - pa0
+      let dl := if dl0 < 0 then -dl0 else dl0
+      let dr0 := na1 - pa1
+      let dr := if dr0 < 0 then -dr0 else dr0
+      let de := min dl dr
+      let ae := pw
+      let be := 50 * de
+      let ae2 := ae * ae
+      let be2 := be * be
+      let edgeQ12 := (512 * ae2) / (ae2 + be2)
+      let alignQ12 := max centerQ12 edgeQ12
+      let gapPen := (gap * 2458) / nh
+      let priorQ12 := if isPrec && !follBleeds then 656 else 0
+      alignQ12 - straddlePen - gapPen + priorQ12
+
+/-- Exact D1 Horizontal Mirror Invariance Theorem (`kp_seg_gutter_note_score_q12_c`):
+    Reflecting both the note `[na0, na1)` and candidate panel `[pa0, pa1)` across `x ↦ W - x`
+    produces the BIT-EXACT SAME Q12 ownership score (both center and flush-left/right edge)! -/
+theorem gutterNoteScoreQ12_mirrorX
+    (W na0 na1 nh pa0 pa1 gap : Int) (isPrec follBleeds : Bool)
+    (hW : W ≤ 32768)
+    (hna0 : 0 ≤ na0) (hna1 : na0 < na1) (hnaW : na1 ≤ W)
+    (hpa0 : 0 ≤ pa0) (hpa1 : pa0 < pa1) (hpaW : pa1 ≤ W) :
+    gutterNoteScoreQ12 (W - na1) (W - na0) nh (W - pa1) (W - pa0) gap isPrec follBleeds =
+    gutterNoteScoreQ12 na0 na1 nh pa0 pa1 gap isPrec follBleeds := by
+  unfold gutterNoteScoreQ12
+  have hnw : (W - na0) - (W - na1) = na1 - na0 := by omega
+  have hpw : (W - pa0) - (W - pa1) = pa1 - pa0 := by omega
+  have hov : max 0 (min (W - na0) (W - pa0) - max (W - na1) (W - pa1)) =
+             max 0 (min na1 pa1 - max na0 pa0) := by omega
+  have hd : (if (W - na1 + (W - na0)) - (W - pa1 + (W - pa0)) < 0
+             then -((W - na1 + (W - na0)) - (W - pa1 + (W - pa0)))
+             else (W - na1 + (W - na0)) - (W - pa1 + (W - pa0))) =
+            (if (na0 + na1) - (pa0 + pa1) < 0
+             then -((na0 + na1) - (pa0 + pa1))
+             else (na0 + na1) - (pa0 + pa1)) := by omega
+  have hde : min (if (W - na1) - (W - pa1) < 0 then -((W - na1) - (W - pa1)) else (W - na1) - (W - pa1))
+                 (if (W - na0) - (W - pa0) < 0 then -((W - na0) - (W - pa0)) else (W - na0) - (W - pa0)) =
+             min (if na0 - pa0 < 0 then -(na0 - pa0) else na0 - pa0)
+                 (if na1 - pa1 < 0 then -(na1 - pa1) else na1 - pa1) := by omega
+  have hcond : (W - na1 < 0 ∨ W - na0 ≤ W - na1 ∨ W - na0 > 32768 ∨
+                W - pa1 < 0 ∨ W - pa0 ≤ W - pa1 ∨ W - pa0 > 32768 ∨
+                nh ≤ 0 ∨ nh > 32768 ∨ gap < 0 ∨ gap > 32768) ↔
+               (na0 < 0 ∨ na1 ≤ na0 ∨ na1 > 32768 ∨
+                pa0 < 0 ∨ pa1 ≤ pa0 ∨ pa1 > 32768 ∨
+                nh ≤ 0 ∨ nh > 32768 ∨ gap < 0 ∨ gap > 32768) := by omega
+  by_cases hc : na0 < 0 ∨ na1 ≤ na0 ∨ na1 > 32768 ∨
+                pa0 < 0 ∨ pa1 ≤ pa0 ∨ pa1 > 32768 ∨
+                nh ≤ 0 ∨ nh > 32768 ∨ gap < 0 ∨ gap > 32768
+  · have hc' := hcond.mpr hc
+    simp only [hc, hc', ↓reduceIte]
+  · have hc' : ¬(W - na1 < 0 ∨ W - na0 ≤ W - na1 ∨ W - na0 > 32768 ∨
+                 W - pa1 < 0 ∨ W - pa0 ≤ W - pa1 ∨ W - pa0 > 32768 ∨
+                 nh ≤ 0 ∨ nh > 32768 ∨ gap < 0 ∨ gap > 32768) := fun h => hc (hcond.mp h)
+    simp only [hc, hc', ↓reduceIte, hnw, hpw, hov, hd, hde]
+
+/-- Exact Bayesian Bleed-Symmetry Theorem: whenever the following panel bleeds open to the
+    outer page edge (`follBleeds = true`), the directional footnote prior collapses cleanly to 0,
+    placing preceding and following panels on exact symmetric footing. -/
+theorem gutterNoteScoreQ12_bleed_symmetric
+    (na0 na1 nh pa0 pa1 gap : Int) :
+    gutterNoteScoreQ12 na0 na1 nh pa0 pa1 gap true true =
+    gutterNoteScoreQ12 na0 na1 nh pa0 pa1 gap false true := by
+  unfold gutterNoteScoreQ12
+  simp
+
+private theorem int_mul_ediv_mul_left_pos {c a b : Int} (hc : 0 < c) :
+    (c * a) / (c * b) = a / b := by
+  exact Int.mul_ediv_mul_of_pos a b hc
+
+private theorem int_le_of_mul_le {s x M : Int} (hs : 1 ≤ s) (hx : 0 ≤ x) (h : s * x ≤ M) : x ≤ M := by
+  have h1 : 1 * x ≤ s * x := Int.mul_le_mul_of_nonneg_right hs hx
+  rw [Int.one_mul] at h1
+  omega
+
+private theorem int_sq_mul_scale (k s x : Int) :
+    (k * (s * x)) * (k * (s * x)) = (s * s) * ((k * x) * (k * x)) := by
+  have h1 : k * (s * x) = s * (k * x) := by
+    rw [← Int.mul_assoc, Int.mul_comm k s, Int.mul_assoc]
+  rw [h1]
+  calc (s * (k * x)) * (s * (k * x))
+      = s * ((k * x) * (s * (k * x))) := Int.mul_assoc _ _ _
+    _ = s * (s * ((k * x) * (k * x))) := by rw [Int.mul_left_comm (k * x) s (k * x)]
+    _ = (s * s) * ((k * x) * (k * x)) := (Int.mul_assoc _ _ _).symm
+
+private theorem int_abs_mul_pos {s x : Int} (hs : 0 < s) :
+    (if s * x < 0 then -(s * x) else s * x) = s * (if x < 0 then -x else x) := by
+  by_cases h : x < 0
+  · have hsm : s * x < 0 := Int.mul_neg_of_pos_of_neg hs h
+    simp [h, hsm, Int.mul_neg]
+  · have hnn : 0 ≤ x := by omega
+    have hsm : ¬(s * x < 0) := by
+      have := Int.mul_nonneg (by omega : 0 ≤ s) hnn; omega
+    simp [h, hsm]
+
+private theorem int_min_mul_pos {s x y : Int} (hs : 0 < s) :
+    min (s * x) (s * y) = s * min x y := by
+  by_cases h : x ≤ y
+  · have hsle : s * x ≤ s * y := Int.mul_le_mul_of_nonneg_left h (by omega)
+    have h1 : min (s * x) (s * y) = s * x := by omega
+    have h2 : min x y = x := by omega
+    rw [h1, h2]
+  · have hgt : y ≤ x := by omega
+    have hsle : s * y ≤ s * x := Int.mul_le_mul_of_nonneg_left hgt (by omega)
+    have h1 : min (s * x) (s * y) = s * y := by omega
+    have h2 : min x y = y := by omega
+    rw [h1, h2]
+
+/-- Exact Integer DPI Scale-Invariance Theorem (`kp_seg_gutter_note_score_q12_c`):
+    Scaling all spatial coordinates, line height, and vertical gap by any integer factor `s > 0`
+    (within `[0, 32768]`) yields the BIT-EXACT SAME Q12 ownership score! -/
+theorem gutterNoteScoreQ12_scale_invariant
+    (s na0 na1 nh pa0 pa1 gap : Int) (isPrec follBleeds : Bool)
+    (hs : 0 < s)
+    (hna0 : 0 ≤ na0) (hna1 : na0 < na1) (hnaS : s * na1 ≤ 32768)
+    (hpa0 : 0 ≤ pa0) (hpa1 : pa0 < pa1) (hpaS : s * pa1 ≤ 32768)
+    (hnh0 : 0 < nh) (hnhS : s * nh ≤ 32768)
+    (hg0 : 0 ≤ gap) (hgS : s * gap ≤ 32768) :
+    gutterNoteScoreQ12 (s * na0) (s * na1) (s * nh) (s * pa0) (s * pa1) (s * gap) isPrec follBleeds =
+    gutterNoteScoreQ12 na0 na1 nh pa0 pa1 gap isPrec follBleeds := by
+  have hs1 : 1 ≤ s := by omega
+  have hna1_le : na1 ≤ 32768 := int_le_of_mul_le hs1 (by omega) hnaS
+  have hpa1_le : pa1 ≤ 32768 := int_le_of_mul_le hs1 (by omega) hpaS
+  have hnh_le : nh ≤ 32768 := int_le_of_mul_le hs1 (by omega) hnhS
+  have hg_le : gap ≤ 32768 := int_le_of_mul_le hs1 hg0 hgS
+  have hsn0 : 0 ≤ s * na0 := Int.mul_nonneg (by omega) hna0
+  have hsn_lt : s * na0 < s * na1 := Int.mul_lt_mul_of_pos_left hna1 hs
+  have hsp0 : 0 ≤ s * pa0 := Int.mul_nonneg (by omega) hpa0
+  have hsp_lt : s * pa0 < s * pa1 := Int.mul_lt_mul_of_pos_left hpa1 hs
+  have hsnh : 0 < s * nh := Int.mul_pos hs hnh0
+  have hsg0 : 0 ≤ s * gap := Int.mul_nonneg (by omega) hg0
+  have hguard1 : ¬(s * na0 < 0 ∨ s * na1 ≤ s * na0 ∨ s * na1 > 32768 ∨
+                   s * pa0 < 0 ∨ s * pa1 ≤ s * pa0 ∨ s * pa1 > 32768 ∨
+                   s * nh ≤ 0 ∨ s * nh > 32768 ∨ s * gap < 0 ∨ s * gap > 32768) := by omega
+  have hguard2 : ¬(na0 < 0 ∨ na1 ≤ na0 ∨ na1 > 32768 ∨
+                   pa0 < 0 ∨ pa1 ≤ pa0 ∨ pa1 > 32768 ∨
+                   nh ≤ 0 ∨ nh > 32768 ∨ gap < 0 ∨ gap > 32768) := by omega
+  unfold gutterNoteScoreQ12
+  simp only [hguard1, hguard2, ↓reduceIte]
+  have hnw : s * na1 - s * na0 = s * (na1 - na0) := by rw [← Int.mul_sub]
+  have hpw : s * pa1 - s * pa0 = s * (pa1 - pa0) := by rw [← Int.mul_sub]
+  have hmin_np : min (s * na1) (s * pa1) = s * min na1 pa1 := int_min_mul_pos hs
+  have hmax_np : max (s * na0) (s * pa0) = s * max na0 pa0 := by
+    by_cases h : na0 ≤ pa0
+    · have hsle : s * na0 ≤ s * pa0 := Int.mul_le_mul_of_nonneg_left h (by omega)
+      have h1 : max (s * na0) (s * pa0) = s * pa0 := by omega
+      have h2 : max na0 pa0 = pa0 := by omega
+      rw [h1, h2]
+    · have hgt : pa0 ≤ na0 := by omega
+      have hsle : s * pa0 ≤ s * na0 := Int.mul_le_mul_of_nonneg_left hgt (by omega)
+      have h1 : max (s * na0) (s * pa0) = s * na0 := by omega
+      have h2 : max na0 pa0 = na0 := by omega
+      rw [h1, h2]
+  have hov : max 0 (min (s * na1) (s * pa1) - max (s * na0) (s * pa0)) =
+             s * max 0 (min na1 pa1 - max na0 pa0) := by
+    rw [hmin_np, hmax_np, ← Int.mul_sub]
+    by_cases h : 0 ≤ min na1 pa1 - max na0 pa0
+    · have hsm : 0 ≤ s * (min na1 pa1 - max na0 pa0) := Int.mul_nonneg (by omega) h
+      have h1 : max 0 (s * (min na1 pa1 - max na0 pa0)) = s * (min na1 pa1 - max na0 pa0) := by omega
+      have h2 : max 0 (min na1 pa1 - max na0 pa0) = min na1 pa1 - max na0 pa0 := by omega
+      rw [h1, h2]
+    · have hneg : min na1 pa1 - max na0 pa0 ≤ 0 := by omega
+      have hsm : s * (min na1 pa1 - max na0 pa0) ≤ 0 := Int.mul_nonpos_of_nonneg_of_nonpos (by omega) hneg
+      have h1 : max 0 (s * (min na1 pa1 - max na0 pa0)) = 0 := by omega
+      have h2 : max 0 (min na1 pa1 - max na0 pa0) = 0 := by omega
+      rw [h1, h2, Int.mul_zero]
+  rw [hov]
+  by_cases hov0 : max 0 (min na1 pa1 - max na0 pa0) ≤ 0
+  · have hsov0 : s * max 0 (min na1 pa1 - max na0 pa0) ≤ 0 :=
+      Int.mul_nonpos_of_nonneg_of_nonpos (by omega) hov0
+    simp only [hov0, hsov0, ↓reduceIte]
+  · have hov_pos : 0 < max 0 (min na1 pa1 - max na0 pa0) := by omega
+    have hsov_pos : ¬(s * max 0 (min na1 pa1 - max na0 pa0) ≤ 0) := by
+      have := Int.mul_pos hs hov_pos; omega
+    simp only [hov0, hsov_pos, ↓reduceIte]
+    have hminW : min (s * na1 - s * na0) (s * pa1 - s * pa0) = s * min (na1 - na0) (pa1 - pa0) := by
+      rw [hnw, hpw]
+      exact int_min_mul_pos hs
+    have heff : (s * max 0 (min na1 pa1 - max na0 pa0) * 4096) / min (s * na1 - s * na0) (s * pa1 - s * pa0) =
+                (max 0 (min na1 pa1 - max na0 pa0) * 4096) / min (na1 - na0) (pa1 - pa0) := by
+      rw [hminW, Int.mul_assoc]
+      exact int_mul_ediv_mul_left_pos hs
+    have hgap : (s * gap * 2458) / (s * nh) = (gap * 2458) / nh := by
+      rw [Int.mul_assoc]
+      exact int_mul_ediv_mul_left_pos hs
+    have hdiff : (s * na0 + s * na1) - (s * pa0 + s * pa1) = s * ((na0 + na1) - (pa0 + pa1)) := by
+      rw [← Int.mul_add, ← Int.mul_add, ← Int.mul_sub]
+    have hd : (if (s * na0 + s * na1) - (s * pa0 + s * pa1) < 0
+               then -((s * na0 + s * na1) - (s * pa0 + s * pa1))
+               else (s * na0 + s * na1) - (s * pa0 + s * pa1)) =
+              s * (if (na0 + na1) - (pa0 + pa1) < 0
+                   then -((na0 + na1) - (pa0 + pa1))
+                   else (na0 + na1) - (pa0 + pa1)) := by
+      rw [hdiff]
+      exact int_abs_mul_pos hs
+    have hdl : (if s * na0 - s * pa0 < 0 then -(s * na0 - s * pa0) else s * na0 - s * pa0) =
+               s * (if na0 - pa0 < 0 then -(na0 - pa0) else na0 - pa0) := by
+      rw [← Int.mul_sub]
+      exact int_abs_mul_pos hs
+    have hdr : (if s * na1 - s * pa1 < 0 then -(s * na1 - s * pa1) else s * na1 - s * pa1) =
+               s * (if na1 - pa1 < 0 then -(na1 - pa1) else na1 - pa1) := by
+      rw [← Int.mul_sub]
+      exact int_abs_mul_pos hs
+    have hde : min (if s * na0 - s * pa0 < 0 then -(s * na0 - s * pa0) else s * na0 - s * pa0)
+                   (if s * na1 - s * pa1 < 0 then -(s * na1 - s * pa1) else s * na1 - s * pa1) =
+               s * min (if na0 - pa0 < 0 then -(na0 - pa0) else na0 - pa0)
+                       (if na1 - pa1 < 0 then -(na1 - pa1) else na1 - pa1) := by
+      rw [hdl, hdr]
+      exact int_min_mul_pos hs
+    have hs2_pos : 0 < s * s := Int.mul_pos hs hs
+    let d0 := if (na0 + na1) - (pa0 + pa1) < 0 then -((na0 + na1) - (pa0 + pa1)) else (na0 + na1) - (pa0 + pa1)
+    let de0 := min (if na0 - pa0 < 0 then -(na0 - pa0) else na0 - pa0)
+                   (if na1 - pa1 < 0 then -(na1 - pa1) else na1 - pa1)
+    have hcenter :
+        (4096 * ((3 * (s * pa1 - s * pa0)) * (3 * (s * pa1 - s * pa0)))) /
+        (((3 * (s * pa1 - s * pa0)) * (3 * (s * pa1 - s * pa0))) +
+         ((25 * (s * d0)) * (25 * (s * d0)))) =
+        (4096 * ((3 * (pa1 - pa0)) * (3 * (pa1 - pa0)))) /
+        (((3 * (pa1 - pa0)) * (3 * (pa1 - pa0))) +
+         ((25 * d0) * (25 * d0))) := by
+      rw [hpw]
+      have hnum : 4096 * (3 * (s * (pa1 - pa0)) * (3 * (s * (pa1 - pa0)))) =
+                  (s * s) * (4096 * (3 * (pa1 - pa0) * (3 * (pa1 - pa0)))) := by
+        rw [int_sq_mul_scale 3 s (pa1 - pa0), Int.mul_left_comm]
+      have hden : 3 * (s * (pa1 - pa0)) * (3 * (s * (pa1 - pa0))) + 25 * (s * d0) * (25 * (s * d0)) =
+                  (s * s) * (3 * (pa1 - pa0) * (3 * (pa1 - pa0)) + 25 * d0 * (25 * d0)) := by
+        rw [int_sq_mul_scale 3 s (pa1 - pa0), int_sq_mul_scale 25 s d0, ← Int.mul_add]
+      rw [hnum, hden]
+      exact int_mul_ediv_mul_left_pos hs2_pos
+    have hedge :
+        (512 * ((s * pa1 - s * pa0) * (s * pa1 - s * pa0))) /
+        (((s * pa1 - s * pa0) * (s * pa1 - s * pa0)) +
+         ((50 * (s * de0)) * (50 * (s * de0)))) =
+        (512 * ((pa1 - pa0) * (pa1 - pa0))) /
+        (((pa1 - pa0) * (pa1 - pa0)) +
+         ((50 * de0) * (50 * de0))) := by
+      rw [hpw]
+      have hsq1 : (s * (pa1 - pa0)) * (s * (pa1 - pa0)) = (s * s) * ((pa1 - pa0) * (pa1 - pa0)) := by
+        have := int_sq_mul_scale 1 s (pa1 - pa0)
+        simpa [Int.one_mul] using this
+      have hnum : 512 * ((s * (pa1 - pa0)) * (s * (pa1 - pa0))) =
+                  (s * s) * (512 * ((pa1 - pa0) * (pa1 - pa0))) := by
+        rw [hsq1, Int.mul_left_comm]
+      have hden : (s * (pa1 - pa0)) * (s * (pa1 - pa0)) + 50 * (s * de0) * (50 * (s * de0)) =
+                  (s * s) * ((pa1 - pa0) * (pa1 - pa0) + 50 * de0 * (50 * de0)) := by
+        rw [hsq1, int_sq_mul_scale 50 s de0, ← Int.mul_add]
+      rw [hnum, hden]
+      exact int_mul_ediv_mul_left_pos hs2_pos
+    simp only [heff, hgap, hd, hde]
+    have halign : max ((4096 * ((3 * (s * pa1 - s * pa0)) * (3 * (s * pa1 - s * pa0)))) /
+                       (((3 * (s * pa1 - s * pa0)) * (3 * (s * pa1 - s * pa0))) +
+                        ((25 * (s * d0)) * (25 * (s * d0)))))
+                      ((512 * ((s * pa1 - s * pa0) * (s * pa1 - s * pa0))) /
+                       (((s * pa1 - s * pa0) * (s * pa1 - s * pa0)) +
+                        ((50 * (s * de0)) * (50 * (s * de0))))) =
+                  max ((4096 * ((3 * (pa1 - pa0)) * (3 * (pa1 - pa0)))) /
+                       (((3 * (pa1 - pa0)) * (3 * (pa1 - pa0))) +
+                        ((25 * d0) * (25 * d0))))
+                      ((512 * ((pa1 - pa0) * (pa1 - pa0))) /
+                       (((pa1 - pa0) * (pa1 - pa0)) +
+                        ((50 * de0) * (50 * de0)))) := by
+      rw [hcenter, hedge]
+    exact congrArg (fun x => (x - if max 0 (min na1 pa1 - max na0 pa0) * 4096 / min (na1 - na0) (pa1 - pa0) < 3482 then
+            (3482 - max 0 (min na1 pa1 - max na0 pa0) * 4096 / min (na1 - na0) (pa1 - pa0)) * 2 else 0) -
+            gap * 2458 / nh + if (isPrec && !follBleeds) = true then 656 else 0) halign
+
 end KomapressModel

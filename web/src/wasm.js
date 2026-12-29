@@ -3,7 +3,7 @@
 export const XTG_HEADER_SIZE = 22;
 export const XTG_MAGIC = [0x58, 0x54, 0x47, 0x00]; // "XTG\0"
 export const XTH_MAGIC = [0x58, 0x54, 0x48, 0x00]; // "XTH\0"
-export const WASM_CACHE_VER = "4.0.1";
+export const WASM_CACHE_VER = "4.0.2";
 export const MAX_WASM_DIM = 32768;
 const MAX_WASM_ALLOC = 0x20000000; // 512 MiB cap matching Makefile --max-memory=536870912
 

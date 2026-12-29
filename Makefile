@@ -296,7 +296,7 @@ formal-smt: formal/smt_audit.c
 	@rm -f /tmp/kp_smt_audit
 
 formal-cbmc:
-	@for fn in harness_seg_min2_merge_exact harness_seg_geo_step_metric_exact harness_seg_project_simplex_exact harness_seg_pdhg_flux_and_tau_exact harness_photometry_affine_and_polarity_exact harness_sym_bin_and_overflow_exact harness_zip64_and_wasm_alloc_bounds_exact harness_otsu_threshold_exact harness_region_list_build_bounds_exact; do \
+	@for fn in harness_seg_min2_merge_exact harness_seg_geo_step_metric_exact harness_seg_project_simplex_exact harness_seg_pdhg_flux_and_tau_exact harness_seg_gutter_note_score_exact harness_photometry_affine_and_polarity_exact harness_sym_bin_and_overflow_exact harness_zip64_and_wasm_alloc_bounds_exact harness_otsu_threshold_exact harness_region_list_build_bounds_exact; do \
 		unwind=8; \
 		unit="src/kp_photometry.c"; \
 		case "$$fn" in harness_seg_*) unit="src/kp_segment.c" ;; esac; \

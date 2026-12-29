@@ -1,4 +1,4 @@
-; Komapress Layer 2 Formal Verification: 24 Non-Vacuity Witnesses (MUST ALL BE SAT in Z3)
+; Komapress Layer 2 Formal Verification: 25 Non-Vacuity Witnesses (MUST ALL BE SAT in Z3)
 ; Proves that every precondition set in `safety_proofs.smt2` is satisfiable (ZERO vacuous proofs!).
 
 ; N01_geo_min2_bounds_and_order
@@ -185,4 +185,19 @@
 (set-logic QF_LIA)
 (declare-const aHost Int) (declare-const aInset Int) (declare-const inter Int)
 (assert (and (>= aHost 100) (>= aInset 1) (<= (* aInset 100) (* 45 aHost)) (= inter aInset)))
+(check-sat)
+(reset)
+
+; N25_gutter_note_d1_and_bleed_symmetry
+(set-logic QF_LIA)
+(declare-const W Int) (declare-const na0 Int) (declare-const na1 Int)
+(declare-const pa0 Int) (declare-const pa1 Int) (declare-const gap Int) (declare-const nh Int)
+(declare-const isPrec Bool) (declare-const follBleeds Bool)
+(declare-const effCov Int)
+(assert (and (>= W 1) (<= W 32768)
+             (>= na0 0) (< na0 na1) (<= na1 W)
+             (>= pa0 0) (< pa0 pa1) (<= pa1 W)
+             (>= nh 1) (<= nh 32768) (>= gap 0) (<= gap 32768)
+             (>= effCov 0) (<= effCov 4096)
+             isPrec follBleeds))
 (check-sat)

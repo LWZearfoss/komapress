@@ -417,3 +417,81 @@ void harness_region_list_build_bounds_exact(void) {
         assert(rl.count == 0 && rl.regions == NULL);
     }
 }
+
+/* =========================================================================
+ * Harness 10: Real production `kp_seg_gutter_note_score_q12_c` (`src/kp_segment.c`)
+ * Bit-exact C11 symbolic verification complementing Lean 4 universal proofs over [0..32768]:
+ *  (1) Universal out-of-domain guard across ALL unconstrained int32 inputs (zero UB/overflow);
+ *  (2) Symbolic `is_prec`/`bleed` x representative coordinate table verifying exact D1 mirror
+ *      invariance `x -> W - x`, bleed-symmetry, and 2x scale invariance directly on compiled C11;
+ *  (3) Peak max-domain `KOMAPRESS_MAX_DIM = 32768` overflow extrema;
+ *  (4) Concrete geometric separation checks killing center/straddle/edge/prior mutants (M64..M65, M81..M82).
+ * ========================================================================= */
+void harness_seg_gutter_note_score_exact(void) {
+    /* 1) Out-of-domain guard across ALL unconstrained int32_t inputs: zero UB / overflow / div-by-zero */
+    int u_na0 = nondet_int(), u_na1 = nondet_int(), u_nh = nondet_int();
+    int u_pa0 = nondet_int(), u_pa1 = nondet_int(), u_gap = nondet_int();
+    int u_pr = nondet_int(), u_bl = nondet_int();
+    __CPROVER_assume(u_na0 < 0 || u_na1 <= u_na0 || u_na1 > KOMAPRESS_MAX_DIM ||
+                     u_pa0 < 0 || u_pa1 <= u_pa0 || u_pa1 > KOMAPRESS_MAX_DIM ||
+                     u_nh <= 0 || u_nh > KOMAPRESS_MAX_DIM ||
+                     u_gap < 0 || u_gap > KOMAPRESS_MAX_DIM);
+    assert(kp_seg_gutter_note_score_q12_c(u_na0, u_na1, u_nh, u_pa0, u_pa1, u_gap, u_pr, u_bl)
+           == -1000000000LL);
+
+    /* 2) Symbolic bit-exact D1 mirror invariance, bleed symmetry, 2x scale invariance, and
+     *    overflow-freedom across representative coordinate/width/gap combinations
+     *    (universal algebraic proofs over all [0..32768] are machine-checked in Lean 4!). */
+    static const int k_cases[7][6] = {
+        { 274, 345, 16,  96, 500,  6 }, /* centered below */
+        { 274, 345, 16, 102, 711,  2 }, /* off-center above */
+        { 456, 642, 12,   0, 964,  8 }, /* full containment above */
+        { 456, 642, 12, 538, 965,  8 }, /* straddling below */
+        {  53, 328, 12,  48, 1008, 6 }, /* flush-left full-width panel */
+        {   0,   1,  1,   0,   1,  0 }, /* 1px minimal overlap */
+        { 100, 200, 12, 300, 500,  4 }  /* disjoint zero-overlap */
+    };
+    int ci = nondet_int();
+    int is_prec = nondet_int(), bleed = nondet_int();
+    __CPROVER_assume(ci >= 0 && ci < 7);
+    __CPROVER_assume((is_prec == 0 || is_prec == 1) && (bleed == 0 || bleed == 1));
+
+    const int W = 2048;
+    int na0 = k_cases[ci][0], na1 = k_cases[ci][1], nh = k_cases[ci][2];
+    int pa0 = k_cases[ci][3], pa1 = k_cases[ci][4], gap = k_cases[ci][5];
+
+    int64_t s_orig = kp_seg_gutter_note_score_q12_c(na0, na1, nh, pa0, pa1, gap, is_prec, bleed);
+    int64_t s_mir  = kp_seg_gutter_note_score_q12_c(W - na1, W - na0, nh, W - pa1, W - pa0, gap, is_prec, bleed);
+    assert(s_orig == s_mir);
+    assert(s_orig >= -1000000000LL && s_orig <= 4752LL);
+
+    int64_t s_2x = kp_seg_gutter_note_score_q12_c(2 * na0, 2 * na1, 2 * nh, 2 * pa0, 2 * pa1, 2 * gap, is_prec, bleed);
+    assert(s_orig == s_2x);
+
+    int64_t sb1 = kp_seg_gutter_note_score_q12_c(na0, na1, nh, pa0, pa1, gap, 1, 1);
+    int64_t sb0 = kp_seg_gutter_note_score_q12_c(na0, na1, nh, pa0, pa1, gap, 0, 1);
+    assert(sb1 == sb0);
+
+    /* 3) Max-domain boundary extrema at KOMAPRESS_MAX_DIM (32768): proves zero int64 overflow at peak */
+    int64_t s_max_a = kp_seg_gutter_note_score_q12_c(0, KOMAPRESS_MAX_DIM, 1, 0, KOMAPRESS_MAX_DIM, KOMAPRESS_MAX_DIM, 1, 0);
+    int64_t s_max_b = kp_seg_gutter_note_score_q12_c(0, 2, 1, 1, KOMAPRESS_MAX_DIM, KOMAPRESS_MAX_DIM, 1, 0);
+    int64_t s_max_d = kp_seg_gutter_note_score_q12_c(0, 1, 1, KOMAPRESS_MAX_DIM - 1, KOMAPRESS_MAX_DIM, KOMAPRESS_MAX_DIM, 0, 1);
+    assert(s_max_a > -1000000000LL && s_max_a <= 4752LL);
+    assert(s_max_b > -1000000000LL && s_max_b <= 4752LL);
+    assert(s_max_d == -1000000000LL);
+
+    /* 4) Concrete geometric separation (kills center/straddle/edge/prior mutants M64..M65, M81..M82!) */
+    assert(kp_seg_gutter_note_score_q12_c(274, 345, 16, 96, 500, 6, 0, 1)
+         > kp_seg_gutter_note_score_q12_c(274, 345, 16, 102, 711, 2, 1, 1));
+    assert(kp_seg_gutter_note_score_q12_c(456, 642, 12, 0, 964, 8, 1, 0)
+         > kp_seg_gutter_note_score_q12_c(456, 642, 12, 538, 965, 8, 0, 0));
+    /* Straddle penalty (eff_cov = 50%, gap = 0) must lose to fully-contained panel with gap = nh (kills M65!) */
+    assert(kp_seg_gutter_note_score_q12_c(400, 600, 12, 0, 900, 12, 0, 1)
+         > kp_seg_gutter_note_score_q12_c(400, 600, 12, 500, 900, 0, 0, 1));
+    /* Flush-left note under full-width panel (gap=6) must beat off-edge half-width open-bleed below (gap=9, kills M81!) */
+    assert(kp_seg_gutter_note_score_q12_c(53, 328, 12, 48, 1008, 6, 1, 1)
+         > kp_seg_gutter_note_score_q12_c(53, 328, 12, 0, 500, 9, 0, 1));
+    /* Closed-frame manga footnote prior (+656) above MUST beat accidental flush-left below (edge_q12 <= 512, kills M82!) */
+    assert(kp_seg_gutter_note_score_q12_c(108, 275, 16, 0, 657, 8, 1, 0)
+         > kp_seg_gutter_note_score_q12_c(108, 275, 16, 106, 1080, 8, 0, 0));
+}

@@ -2417,6 +2417,7 @@ KP_API int kp_extract_margin_notes_u8(
 
         int n_pan = 0, n_small = 0;
         kp_mn_cc_t *dots_ccs = (kp_mn_cc_t *)malloc((size_t)nc * sizeof(kp_mn_cc_t));
+        if (!dots_ccs) continue;
         int n_dots = 0;
         for (int i = 0; i < nc; i++) {
             int x0 = bboxes[i * 5 + 0], y0 = bboxes[i * 5 + 1];

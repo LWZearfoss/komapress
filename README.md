@@ -16,7 +16,7 @@ Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full mang
 ## Architecture & Features
 
 - **Neuro-Symbolic Variational Quotient-Graph Smart-Panel Engine (`1–6 panels/screen`):**
-  Pairs Apache-2.0 4-class instance segmentation (`RTMDet-Ins-960`: panels, speech balloons, text lines, and SFX) with a freestanding C11 **Global Exact-$D_1$ Top-2 Geodesic + Atomic Quotient-Graph Anisotropic TV-L1 Variational Solver** (`kp_segment_ml_masks_u8`), a 10-axis symbolic safety arbiter (`kp_hybrid_arbitrate_u8`), and a multi-scale **2D Dynamic-Programming Packer** (`solo`, `vstack`, `hstack`, mask-isolated native 2D `composite` for overlapping diagonals, overhanging bubbles, and compact 2D clusters, plus 2-row `grid` layouts that scale smoothly from 3.7" pocket e-readers to 6.8" Paperwhite and 10"+ tablets). Speech balloons, dialogue clusters, and frame-crossing katakana/SFX contract into indivisible atomic supernodes on an anisotropic structure-tensor quotient graph solved by diagonally preconditioned Chambolle-Pock PDHG over the foreground unit simplex — cleanly carving curved character breakouts, nested inset panels, slanted gutters, and overhanging bubbles with zero dialogue bisection, zero erased ink, and exact $D_1$ horizontal mirror symmetry.
+  Pairs Apache-2.0 4-class instance segmentation (`RTMDet-Ins-960`: panels, speech balloons, text lines, and SFX) with a freestanding C11 **Global Exact-$D_1$ Top-2 Geodesic + Atomic Quotient-Graph Anisotropic TV-L1 Variational Solver** (`kp_segment_ml_masks_u8`), a 10-axis symbolic safety arbiter (`kp_hybrid_arbitrate_u8`), and a multi-scale **2D Dynamic-Programming Packer** (`solo`, `vstack`, `hstack`, mask-isolated native 2D `composite` for overlapping diagonals, overhanging bubbles, and compact 2D clusters, plus 2-row `grid` layouts that scale smoothly from 3.7" pocket e-readers to 6.8" Paperwhite and 10"+ tablets). Speech balloons, dialogue clusters, frame-crossing katakana/SFX, and inter-panel horizontal/vertical gutter translator notes (with furigana/ruby) contract into indivisible atomic supernodes on an anisotropic structure-tensor quotient graph solved by diagonally preconditioned Chambolle-Pock PDHG over the foreground unit simplex — cleanly carving curved character breakouts, nested inset panels, slanted gutters, overhanging bubbles, and margin translator notes with zero dialogue/note bisection, zero erased ink, and exact $D_1$ horizontal mirror symmetry.
   - **Native Hardware Acceleration (`libkomapress_ov.so`):** OpenVINO Fast-120 static/dynamic IR graph split preferring **Intel AI Boost NPU (`NPU_TURBO` + cached blobs) → Intel iGPU → CPU**, with async pipelined $D_1$ test-time augmentation.
   - **Browser Hardware Acceleration (`komapress.luke.zone`):** Automatically selects **WebNN (NPU) → WebNN (GPU) → WebGPU → ORT WASM** alongside single-source freestanding C11 `web/wasm/komapress.wasm` (SIMD128).
 - **Double-Page Spread Handling (`--spread-mode split|auto_rotate|upright`):** Splits 2-page spreads and 3-page foldouts along quiet, bubble-safe binding seams, or automatically rotates continuous double-page splashes 90° for extra scale (`--keep-cover-upright` preserves upright covers).
@@ -167,14 +167,14 @@ kp_rtmdet_destroy(det);
 
 ## Verification & Development
 
-`komapress` ships with an 8-layer verification stack: machine-checked Lean 4, dual-solver Z3/`cvc5` SMT-LIB2, and CBMC symbolic proofs on core mathematical/bounds kernels, a 22,000-vector Lean↔C11 differential oracle, a 63-mutant meta-verification audit, multi-engine static analysis (core + host), ASan/UBSan + fuzzing, and browser WASM/Playwright parity tests:
+`komapress` ships with an 8-layer verification stack: machine-checked Lean 4, dual-solver Z3/`cvc5` SMT-LIB2, and CBMC symbolic proofs on core mathematical/bounds kernels, a 24,000-vector Lean↔C11 differential oracle, a 136-mutant meta-verification audit, multi-engine static analysis (core + host), ASan/UBSan + fuzzing, and browser WASM/Playwright parity tests:
 
 ```bash
 make test       # All 11 native C11 core, host runtime & CLI test suites
 make test-san   # ASan + UBSan + float-cast-overflow (AVX2 + scalar) + CLI + fuzz smoke
 make test-neon  # ARM64 NEON freestanding cross-compilation check
 make wasm       # Rebuild WebAssembly SIMD128 binary (web/wasm/komapress.wasm)
-make formal     # Lean 4 + Dual Z3/cvc5 SMT + 9 CBMC harnesses + Lean<->C11 diff + 63-mutant audit
+make formal     # Lean 4 + Dual Z3/cvc5 SMT + 10 CBMC harnesses + Lean<->C11 diff + 136-mutant audit
 make analyze    # GCC -fanalyzer + cppcheck + Clang --analyze (core + host)
 make bench      # Performance, complexity-scaling & peak-RSS benchmark budgets
 make arch       # Acyclic 5-layer DAG, freestanding purity, Lean purity & hygiene gate

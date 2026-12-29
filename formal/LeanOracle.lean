@@ -67,6 +67,11 @@ def handleLine (line : String) : String :=
     let un := parseInt unS
     let vn := parseInt vnS
     toString (pdhgClamp (qn * 1024 + 496 * wn * (un - vn)) (wn * 32768))
+  | "GNOTE" :: na0S :: na1S :: nhS :: pa0S :: pa1S :: gapS :: prS :: blS :: _ =>
+    toString (gutterNoteScoreQ12
+      (parseInt na0S) (parseInt na1S) (parseInt nhS)
+      (parseInt pa0S) (parseInt pa1S) (parseInt gapS)
+      (prS == "1") (blS == "1"))
   | _ => "ERR"
 
 end KomapressOracle

@@ -158,7 +158,7 @@ static int kp_append_scaled_d(char *buf, int cap, int pos, double v, double scal
 KP_API int kp_config_cache_signature(const kp_config_t *cfg, char *out_buf, int max_bytes) {
     if (!cfg || !out_buf || max_bytes < 16) return -1;
     int p = 0, ovf = 0;
-    p = kp_append_str(out_buf, max_bytes, p, "kp11:", &ovf);
+    p = kp_append_str(out_buf, max_bytes, p, "kp13:", &ovf);
     p = kp_append_i32(out_buf, max_bytes, p, cfg->width, &ovf);
     p = kp_append_str(out_buf, max_bytes, p, "x", &ovf);
     p = kp_append_i32(out_buf, max_bytes, p, cfg->height, &ovf);

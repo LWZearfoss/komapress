@@ -359,6 +359,272 @@ float kp_seg_pdhg_primal_tau_c(int64_t deg_q20) {
     return kp_seg_pdhg_primal_tau_inline(deg_q20);
 }
 
+/* Exact-D1, scale-invariant, overflow-free Q12 gutter-note ownership score:
+ *   score(N, k) = align_q12 - straddle_pen - gap_pen + prior_q12
+ * Pure int64_t rational Cauchy alignment potential `align_q12 = max(center_q12, edge_q12)`:
+ * centered notes peak at 4096 (sigma = 6.0% of panel span) while flush-left / flush-right notes
+ * peak at 512 (< prior 656; sigma = 2.0% of panel span on min(|na0-pa0|, |na1-pa1|), exact D1!),
+ * linear straddle penalty below 85% effective containment, line-height-normalized gap penalty,
+ * and Bayesian manga footnote prior (collapsing to 0 when the following panel bleeds open). */
+static inline int64_t kp_seg_gutter_note_score_q12_inline(
+    int na0, int na1, int nh,
+    int pa0, int pa1, int gap,
+    int is_prec, int foll_bleeds_outer
+) {
+    if (na0 < 0 || na1 <= na0 || na1 > KOMAPRESS_MAX_DIM
+        || pa0 < 0 || pa1 <= pa0 || pa1 > KOMAPRESS_MAX_DIM
+        || nh <= 0 || nh > KOMAPRESS_MAX_DIM
+        || gap < 0 || gap > KOMAPRESS_MAX_DIM) {
+        return -1000000000LL;
+    }
+    int64_t nw = (int64_t)(na1 - na0);
+    int64_t pw = (int64_t)(pa1 - pa0);
+    int64_t ov = (int64_t)kp_max_i(0, kp_min_i(na1, pa1) - kp_max_i(na0, pa0));
+    if (ov <= 0) return -1000000000LL;
+    int64_t min_w = (nw < pw) ? nw : pw;
+    int64_t eff_cov = (ov * 4096LL) / min_w;
+    int64_t straddle_pen = (eff_cov < 3482LL) ? ((3482LL - eff_cov) * 2LL) : 0LL;
+    int64_t d = (int64_t)na0 + (int64_t)na1 - (int64_t)pa0 - (int64_t)pa1;
+    if (d < 0) d = -d;
+    int64_t a = 3LL * pw;
+    int64_t b = 25LL * d;
+    int64_t a2 = a * a;
+    int64_t b2 = b * b;
+    int64_t center_q12 = (4096LL * a2) / (a2 + b2);
+    int64_t dl = (int64_t)na0 - (int64_t)pa0;
+    if (dl < 0) dl = -dl;
+    int64_t dr = (int64_t)na1 - (int64_t)pa1;
+    if (dr < 0) dr = -dr;
+    int64_t de = (dl < dr) ? dl : dr;
+    int64_t ae = pw;
+    int64_t be = 50LL * de;
+    int64_t ae2 = ae * ae;
+    int64_t be2 = be * be;
+    int64_t edge_q12 = (512LL * ae2) / (ae2 + be2);
+    int64_t align_q12 = (center_q12 > edge_q12) ? center_q12 : edge_q12;
+    int64_t gap_pen = ((int64_t)gap * 2458LL) / (int64_t)nh;
+    int64_t prior_q12 = (is_prec && !foll_bleeds_outer) ? 656LL : 0LL;
+    return align_q12 - straddle_pen - gap_pen + prior_q12;
+}
+
+int64_t kp_seg_gutter_note_score_q12_c(
+    int na0, int na1, int nh, int pa0, int pa1, int gap, int is_prec, int foll_bleeds_outer
+) {
+    return kp_seg_gutter_note_score_q12_inline(na0, na1, nh, pa0, pa1, gap, is_prec, foll_bleeds_outer);
+}
+
+/* Resolve exact-D1 geometric panel owner `k*` in [0..K-1] (or -1 if detached/interior)
+ * for a Stage 3D gutter translator note (`orient = 0` horizontal, `orient = 1` vertical).
+ * Uses O(1) `snap_box` early-reject, windowed transverse scan, and precomputed `pm_cnt`
+ * for O(K_adj * max_note_gap * ov) worst-case runtime even on dense 2400x3600 pages! */
+static int kp_seg_resolve_gutter_note_owner(
+    const uint8_t *g_eff, int is_dark, int w, int h, int rtl,
+    const kp_spmask_t *p_arr, const kp_sbox_t *snap_box, const uint8_t *pm_cnt, int K,
+    const int32_t *atom_id, const uint8_t *atom_kind,
+    kp_sbox_t nb_crisp, int orient, int max_note_gap
+) {
+    int ref_dim = kp_min_i(w, h);
+    int na0 = orient ? nb_crisp.y0 : nb_crisp.x0, na1 = orient ? nb_crisp.y1 : nb_crisp.x1;
+    int nb0_c = orient ? nb_crisp.x0 : nb_crisp.y0, nb1_c = orient ? nb_crisp.x1 : nb_crisp.y1;
+    if (na1 <= na0 || nb1_c <= nb0_c || max_note_gap <= 0) return -1;
+    int lim_b = orient ? w : h;
+
+    /* `nb_crisp` is the exact per-atom crisp bounding box (`a_cbox[a]`): 0-ULP exact-D1 symmetric,
+     * strips 1px non-crisp anti-alias halos without ever chopping short header/tail lines of
+     * multi-line stacked footnotes or getting skewed by foreign ink in L-shaped bounding boxes!
+     * `skirt_tol` covers symmetric +-1 stride-8 neural cell boundary uncertainty on BOTH sides of
+     * `edge_b` so unsnapped drawn frame borders never self-occlude their own owner panel! */
+    int nh_eff = kp_clamp_i(nb1_c - nb0_c, 1, kp_max_i(12, ref_dim / 45));
+    int skirt_tol = kp_max_i(8, ref_dim / 90);
+    int near_out = skirt_tol;
+    int near_in = kp_max_i(16, ref_dim / 50);
+
+    /* Select single best adjacent panel on each side via the intrinsic Q12 ownership score:
+     * side 0 = preceding (ABOVE for horiz; RIGHT if rtl else LEFT for vert),
+     * side 1 = following (BELOW for horiz; LEFT if rtl else RIGHT for vert). */
+    int cand[2] = { -1, -1 };
+    int cand_ov[2] = { 0, 0 };
+    int cand_gap[2] = { max_note_gap + 1, max_note_gap + 1 };
+    int64_t cand_sc[2] = { -1000000001LL, -1000000001LL };
+
+    for (int k = 0; k < K; k++) {
+        kp_sbox_t pb = snap_box[k];
+        if (pb.x1 <= pb.x0 || pb.y1 <= pb.y0) continue;
+        int pa0 = orient ? pb.y0 : pb.x0, pa1 = orient ? pb.y1 : pb.x1;
+        int ov0 = kp_max_i(na0, pa0), ov1 = kp_min_i(na1, pa1);
+        int ov = ov1 - ov0;
+        if (ov <= 0) continue;
+
+        /* O(1) transverse proximity gate: skip distant panels outside max_note_gap immediately! */
+        int pb0_box = orient ? pb.x0 : pb.y0, pb1_box = orient ? pb.x1 : pb.y1;
+        if (pb1_box + max_note_gap < nb0_c || pb0_box - max_note_gap > nb1_c) continue;
+
+        /* Compute panel k's LOCAL transverse span [loc_b0, loc_b1) (`pm >= 128`) and confident
+         * interior span [loc160_b0, loc160_b1) (`pm >= 160`, matching Stage 3D `in_panel`) within
+         * the near-note window strictly over parallel overlap [ov0..ov1) (excluding Stage 3D). */
+        int loc_b0 = lim_b, loc_b1 = -1;
+        int loc160_b0 = lim_b, loc160_b1 = -1;
+        int win_b0 = kp_max_i(0, nb0_c - max_note_gap - 8);
+        int win_b1 = kp_min_i(lim_b, nb1_c + max_note_gap + 8);
+        int scan_b0 = kp_clamp_i(pb0_box, win_b0, win_b1);
+        int scan_b1 = kp_clamp_i(pb1_box, scan_b0, win_b1);
+        int64_t cnt_lo = 0, cnt_hi = 0;
+        for (int b = scan_b0; b < scan_b1; b++) {
+            int row_hit = 0, row_hit160 = 0;
+            for (int a = ov0; a < ov1; a++) {
+                size_t idx = orient ? ((size_t)a * (size_t)w + (size_t)b)
+                                    : ((size_t)b * (size_t)w + (size_t)a);
+                uint8_t pv = p_arr[k].pm[idx];
+                if (pv < 128u) continue;
+                if (atom_id && atom_id[idx] > 0) {
+                    uint8_t ak = atom_kind[atom_id[idx]];
+                    if (ak == 4u || ak == 5u) continue;
+                }
+                row_hit++;
+                if (pv >= 160u) row_hit160++;
+            }
+            if (row_hit * 10 >= ov) {
+                if (b < loc_b0) loc_b0 = b;
+                if (b + 1 > loc_b1) loc_b1 = b + 1;
+                if (b < nb0_c) cnt_lo += row_hit;
+                else if (b >= nb1_c) cnt_hi += row_hit;
+            }
+            if (row_hit160 * 10 >= ov) {
+                if (b < loc160_b0) loc160_b0 = b;
+                if (b + 1 > loc160_b1) loc160_b1 = b + 1;
+            }
+        }
+        if (loc_b1 <= loc_b0) continue;
+
+        /* Strict open-gutter enclosure invariant (aligned with Stage 3D's `pm >= 160` interior
+         * threshold so soft [128..159] stride-8 skirt tails never trigger false enclosure aborts!):
+         * if ANY panel's confident interior extends >= 3px past BOTH transverse edges, abort. */
+        if (ov * 2 >= (na1 - na0) && loc160_b1 > loc160_b0
+            && loc160_b0 < nb0_c - 2 && loc160_b1 > nb1_c + 2) return -1;
+
+        /* Require panel k to lie cleanly on one side of the note AND have non-trivial overlap
+         * (>= 20% of min(nw, pw), rejecting 1..2px corner grazes on outer-margin notes!). */
+        if (ov * 100 < 20 * kp_min_i(na1 - na0, pa1 - pa0)) continue;
+        int is_lo_coord = (cnt_lo >= cnt_hi);
+        int chk_b0 = (loc160_b1 > loc160_b0) ? loc160_b0 : loc_b0;
+        int chk_b1 = (loc160_b1 > loc160_b0) ? loc160_b1 : loc_b1;
+        if (is_lo_coord) {
+            if (cnt_lo <= 0 || cnt_hi * 4 > cnt_lo) continue;
+            if (chk_b1 > nb1_c + 2) continue;
+        } else {
+            if (cnt_hi <= 0 || cnt_lo * 4 > cnt_hi) continue;
+            if (chk_b0 < nb0_c - 2) continue;
+        }
+
+        /* Measure actual physical white-paper gap from crisp note edge to panel k's drawn frame wall
+         * (`d_ink`), falling back to `d_mask` on borderless white-sky panels (stopping once past
+         * `d_mask + skirt_tol` so deep interior art never inflates a borderless panel's gap!), while
+         * enforcing unobstructed O(1) line-of-sight via precomputed `pm_cnt`!
+         * Note: `[loc_b0, loc_b1)` is half-open -> inclusive low-side edge is `(loc_b1 - 1)` for 0-ULP D1! */
+        int d_ink = -1, d_mask = -1, occluded = 0;
+        int step = is_lo_coord ? -1 : 1;
+        int b_start = is_lo_coord ? nb0_c : (nb1_c - 1);
+        int edge_b = is_lo_coord ? (loc_b1 - 1) : loc_b0;
+        for (int d = 1; d <= max_note_gap; d++) {
+            if (d_mask >= 0 && d > d_mask + skirt_tol) break;
+            int cb = b_start + step * d;
+            if (cb < 0 || cb >= lim_b) break;
+            int hit_m = 0, hit_ink = 0, hit_other_m = 0, hit_foreign_ink = 0;
+            for (int a = ov0; a < ov1; a++) {
+                size_t idx = orient ? ((size_t)a * (size_t)w + (size_t)cb)
+                                    : ((size_t)cb * (size_t)w + (size_t)a);
+                int is_gn = (atom_id && atom_id[idx] > 0
+                             && (atom_kind[atom_id[idx]] == 4u || atom_kind[atom_id[idx]] == 5u));
+                if (!is_gn) {
+                    int self_m = (p_arr[k].pm[idx] >= 128u) ? 1 : 0;
+                    if (self_m) {
+                        hit_m++;
+                    } else if (pm_cnt && pm_cnt[idx] > 0u) {
+                        hit_other_m++;
+                    }
+                    uint8_t gv = g_eff[idx];
+                    if (is_dark ? (gv > 110u) : (gv < 145u)) {
+                        int near_b = is_lo_coord ? (cb <= edge_b + near_out && cb >= edge_b - near_in)
+                                                 : (cb >= edge_b - near_out && cb <= edge_b + near_in);
+                        int other_m = (!self_m && pm_cnt && pm_cnt[idx] > 0u) ? 1 : 0;
+                        if (!other_m && (near_b || p_arr[k].pm[idx] >= 64u)) hit_ink++;
+                        else hit_foreign_ink++;
+                    }
+                }
+            }
+            if (d_mask < 0 && hit_m * 100 >= 35 * ov) d_mask = d;
+            if (d_ink < 0 && hit_ink * 100 >= 35 * ov) { d_ink = d; break; }
+            if (d_mask < 0 && d_ink < 0
+                && (hit_other_m * 100 >= 35 * ov || hit_foreign_ink * 100 >= 35 * ov)) {
+                occluded = 1;
+                break;
+            }
+        }
+        if (occluded) continue;
+        int gap_k = (d_ink >= 0 && (d_mask < 0 || d_ink <= d_mask + skirt_tol)) ? d_ink : d_mask;
+        if (gap_k < 0) {
+            int d_box = is_lo_coord ? kp_max_i(1, nb0_c - edge_b) : kp_max_i(1, edge_b - (nb1_c - 1));
+            if (d_box > max_note_gap) continue;
+            gap_k = d_box;
+        }
+
+        int side = orient ? ((is_lo_coord == (rtl ? 1 : 0)) ? 1 : 0) : (is_lo_coord ? 0 : 1);
+        int64_t sc_k = kp_seg_gutter_note_score_q12_inline(na0, na1, nh_eff, pa0, pa1, gap_k, 0, 1);
+        int better = (cand[side] < 0)
+                  || (sc_k > cand_sc[side])
+                  || (sc_k == cand_sc[side] && ov > cand_ov[side])
+                  || (sc_k == cand_sc[side] && ov == cand_ov[side] && gap_k < cand_gap[side]);
+        if (better) {
+            cand[side] = k;
+            cand_sc[side] = sc_k;
+            cand_ov[side] = ov;
+            cand_gap[side] = gap_k;
+        }
+    }
+
+    if (cand[0] < 0 && cand[1] < 0) return -1;
+    if (cand[0] >= 0 && cand[1] < 0) return cand[0];
+    if (cand[1] >= 0 && cand[0] < 0) return cand[1];
+
+    /* True open-edge bleed check: a panel at the trimmed page edge (`y1 >= h - bleed_tol`) ONLY
+     * lacks a far-side footnote slot when its artwork actually bleeds open off the page (NO solid
+     * drawn frame border line along its far edge)! Scale probe depth with `ref_dim` for 2x/3x DPI. */
+    int bleed_tol = kp_max_i(8, ref_dim / 80);
+    int probe_d = kp_min_i(bleed_tol, kp_max_i(5, ref_dim / 140));
+    kp_sbox_t fb = snap_box[cand[1]];
+    int at_outer_edge = orient
+        ? (rtl ? (fb.x0 <= bleed_tol) : (fb.x1 >= w - bleed_tol))
+        : (fb.y1 >= h - bleed_tol);
+    int foll_bleeds_outer = 0;
+    if (at_outer_edge) {
+        int fa0 = orient ? fb.y0 : fb.x0, fa1 = orient ? fb.y1 : fb.x1;
+        int flen = kp_max_i(1, fa1 - fa0);
+        int far_edge = orient ? (rtl ? fb.x0 : (fb.x1 - 1)) : (fb.y1 - 1);
+        int in_dir = orient ? (rtl ? 1 : -1) : -1;
+        int has_solid_frame = 0;
+        for (int off = 0; off <= probe_d && !has_solid_frame; off++) {
+            int cb = far_edge + in_dir * off;
+            if (cb < 0 || cb >= lim_b) break;
+            int ink_cnt = 0;
+            for (int a = fa0; a < fa1; a++) {
+                size_t idx = orient ? ((size_t)a * (size_t)w + (size_t)cb)
+                                    : ((size_t)cb * (size_t)w + (size_t)a);
+                uint8_t gv = g_eff[idx];
+                if (is_dark ? (gv > 110u) : (gv < 145u)) ink_cnt++;
+            }
+            if (ink_cnt * 100 >= 85 * flen) has_solid_frame = 1;
+        }
+        if (!has_solid_frame) foll_bleeds_outer = 1;
+    }
+
+    kp_sbox_t b0 = snap_box[cand[0]], b1 = snap_box[cand[1]];
+    int pa0_0 = orient ? b0.y0 : b0.x0, pa1_0 = orient ? b0.y1 : b0.x1;
+    int pa0_1 = orient ? b1.y0 : b1.x0, pa1_1 = orient ? b1.y1 : b1.x1;
+    int64_t s0 = kp_seg_gutter_note_score_q12_inline(na0, na1, nh_eff, pa0_0, pa1_0, cand_gap[0], 1, foll_bleeds_outer);
+    int64_t s1 = kp_seg_gutter_note_score_q12_inline(na0, na1, nh_eff, pa0_1, pa1_1, cand_gap[1], 0, foll_bleeds_outer);
+    return (s0 >= s1) ? cand[0] : cand[1];
+}
+
 /* =========================================================================
  * Enclosed Speech-Bubble Cut Guard & Clean-Gutter Structural Prior
  * ========================================================================= */
@@ -2450,6 +2716,388 @@ typedef struct {
     uint64_t qmask;
 } kp_pdhg_fast_edge_t;
 
+/* Exact-D1 panel artwork predicate shared by Stage 3D skirt clearing & severed-shard pruning:
+ * returns 1 on crisp ink OR contiguous shaded artwork (`g < 190`/`g > 65` with >= 2 4-neighbors),
+ * rejecting isolated 1px JPEG dust specks in blank white/dark inter-line margins! */
+static inline int kp_seg_px_is_panel_art(
+    const uint8_t *g_eff, int is_dark, int w, int h, int x, int y
+) {
+    size_t p = (size_t)y * (size_t)w + (size_t)x;
+    uint8_t gv = g_eff[p];
+    if (is_dark ? (gv > 110u) : (gv < 145u)) return 1;
+    if (is_dark ? (gv > 65u) : (gv < 190u)) {
+        int n_sh = 0;
+        if (x > 0 && (is_dark ? (g_eff[p - 1u] > 65u) : (g_eff[p - 1u] < 190u))) n_sh++;
+        if (x + 1 < w && (is_dark ? (g_eff[p + 1u] > 65u) : (g_eff[p + 1u] < 190u))) n_sh++;
+        if (y > 0 && (is_dark ? (g_eff[p - (size_t)w] > 65u) : (g_eff[p - (size_t)w] < 190u))) n_sh++;
+        if (y + 1 < h && (is_dark ? (g_eff[p + (size_t)w] > 65u) : (g_eff[p + (size_t)w] < 190u))) n_sh++;
+        if (n_sh >= 2) return 1;
+    }
+    return 0;
+}
+
+/* Exact-D1 4-connected severed non-artwork neural skirt shard pruner:
+ * after a foreign gutter note cuts across panel `k`'s blurry mask skirt (`pm_mod[k]`), any small
+ * (`< 20%` of largest CC) disconnected `pm >= 128` shard containing ZERO non-gutter-note panel art
+ * (crisp ink or contiguous shaded artwork) is a stranded neural-bleed ghost and is zeroed
+ * (updating `pm_cnt` consistently with its initial non-`4u`/`5u` counting invariant)! */
+static int kp_seg_prune_severed_pm_shards(
+    uint8_t *pm_k, uint8_t *pm_cnt, const uint8_t *g_eff, int is_dark,
+    const int32_t *aid_r, const uint8_t *atom_kind, int w, int h, kp_sbox_t nz_box
+) {
+    int sx0 = kp_clamp_i(nz_box.x0, 0, w), sx1 = kp_clamp_i(nz_box.x1, sx0, w);
+    int sy0 = kp_clamp_i(nz_box.y0, 0, h), sy1 = kp_clamp_i(nz_box.y1, sy0, h);
+    int rw = sx1 - sx0, rh = sy1 - sy0;
+    if (rw <= 0 || rh <= 0) return 0;
+    size_t rn = (size_t)rw * (size_t)rh;
+    int32_t *lbl = (int32_t *)kp_calloc_n(rn, sizeof(int32_t));
+    int32_t *q = (int32_t *)kp_malloc_n(rn, sizeof(int32_t));
+    int cap = 64, ncc = 0;
+    int64_t *cc_area = (int64_t *)kp_malloc_n((size_t)cap, sizeof(int64_t));
+    uint8_t *cc_art = (uint8_t *)kp_malloc_n((size_t)cap, 1u);
+    if (!lbl || !q || !cc_area || !cc_art) {
+        free(lbl); free(q); free(cc_area); free(cc_art);
+        return -1;
+    }
+
+    int64_t max_area = 0;
+    for (int ly = 0; ly < rh; ly++) {
+        for (int lx = 0; lx < rw; lx++) {
+            size_t li = (size_t)ly * (size_t)rw + (size_t)lx;
+            if (lbl[li] != 0) continue;
+            size_t gp = (size_t)(sy0 + ly) * (size_t)w + (size_t)(sx0 + lx);
+            if (pm_k[gp] < 128u) continue;
+            if (ncc >= cap) {
+                if (cap > INT_MAX / 2) { free(lbl); free(q); free(cc_area); free(cc_art); return -1; }
+                int ncap = cap * 2;
+                size_t ba = 0u, bc = 0u;
+                if (!kp_mul_size((size_t)ncap, sizeof(int64_t), &ba)
+                    || !kp_mul_size((size_t)ncap, 1u, &bc)) {
+                    free(lbl); free(q); free(cc_area); free(cc_art);
+                    return -1;
+                }
+                int64_t *na = (int64_t *)realloc(cc_area, ba);
+                if (!na) { free(lbl); free(q); free(cc_area); free(cc_art); return -1; }
+                cc_area = na;
+                uint8_t *nc_arr = (uint8_t *)realloc(cc_art, bc);
+                if (!nc_arr) { free(lbl); free(q); free(cc_area); free(cc_art); return -1; }
+                cc_art = nc_arr;
+                cap = ncap;
+            }
+            int32_t cid = (int32_t)(++ncc);
+            int64_t area = 0;
+            int art_px = 0;
+            size_t qh = 0, qt = 0;
+            lbl[li] = cid;
+            q[qt++] = (int32_t)li;
+            while (qh < qt) {
+                int32_t cur = q[qh++];
+                int cy = cur / rw, cx = cur - cy * rw;
+                size_t cgp = (size_t)(sy0 + cy) * (size_t)w + (size_t)(sx0 + cx);
+                area++;
+                if (art_px < 4) {
+                    int32_t aid = aid_r[cgp];
+                    int is_gn = (aid > 0 && (atom_kind[aid] == 4u || atom_kind[aid] == 5u)) ? 1 : 0;
+                    if (!is_gn && kp_seg_px_is_panel_art(g_eff, is_dark, w, h, sx0 + cx, sy0 + cy)) {
+                        art_px++;
+                    }
+                }
+                static const int dx4[4] = { -1, 1, 0, 0 };
+                static const int dy4[4] = { 0, 0, -1, 1 };
+                for (int d = 0; d < 4; d++) {
+                    int nx = cx + dx4[d], ny = cy + dy4[d];
+                    if (nx < 0 || nx >= rw || ny < 0 || ny >= rh) continue;
+                    size_t nli = (size_t)ny * (size_t)rw + (size_t)nx;
+                    if (lbl[nli] != 0) continue;
+                    size_t ngp = (size_t)(sy0 + ny) * (size_t)w + (size_t)(sx0 + nx);
+                    if (pm_k[ngp] < 128u) continue;
+                    lbl[nli] = cid;
+                    q[qt++] = (int32_t)nli;
+                }
+            }
+            cc_area[cid - 1] = area;
+            cc_art[cid - 1] = (art_px >= 4) ? 1u : 0u;
+            if (area > max_area) max_area = area;
+        }
+    }
+
+    if (ncc >= 2 && max_area > 0) {
+        for (int ly = 0; ly < rh; ly++) {
+            size_t grow = (size_t)(sy0 + ly) * (size_t)w + (size_t)sx0;
+            size_t lrow = (size_t)ly * (size_t)rw;
+            for (int lx = 0; lx < rw; lx++) {
+                int32_t cid = lbl[lrow + (size_t)lx];
+                if (cid <= 0) continue;
+                if (!cc_art[cid - 1] && cc_area[cid - 1] * 5LL < max_area) {
+                    size_t gp = grow + (size_t)lx;
+                    uint8_t old_v = pm_k[gp];
+                    int32_t aid = aid_r[gp];
+                    int is_gn = (aid > 0 && (atom_kind[aid] == 4u || atom_kind[aid] == 5u)) ? 1 : 0;
+                    if (!is_gn && old_v >= 160u && pm_cnt[gp] > 0u) pm_cnt[gp]--;
+                    pm_k[gp] = 0u;
+                }
+            }
+        }
+    }
+    free(lbl); free(q); free(cc_area); free(cc_art);
+    return 0;
+}
+
+/* Pre-field Stage 3D gutter-note resolution & bounded exact-D1 fixed-point foreign-skirt trim:
+ * Resolves Stage 3D owners BEFORE `kp_seg_compute_anisotropic_field`, clears foreign neural mask
+ * leakage over per-slice `[sa0..sa1)` + `prev ∩ next` note footprints (preserving 4-walled interiors
+ * & contiguous shaded artwork), updates `pm_cnt`, prunes severed non-artwork skirt shards, refreshes
+ * `snap_box[k]` (excluding 4u/5u), and re-verifies ALL Stage 3D notes cleanly whenever any foreign
+ * skirt was trimmed. Kept out-of-line so `kp_segment_ml_masks_u8` stays well below 8 KiB stack! */
+static int kp_seg_resolve_and_trim_gutter_notes(
+    const uint8_t *g_eff, int is_dark, int w, int h, int rtl,
+    kp_spmask_t *p_arr, int K,
+    const int *wall_pos, const int *wall_thick,
+    const int32_t *aid_r, const uint8_t *atom_kind, int n_atoms, int max_gap,
+    uint8_t *pm_cnt, kp_sbox_t **out_snap_box, int **out_gn_owner
+) {
+    if (K <= 0 || n_atoms <= 0) return 0;
+    size_t np = (size_t)w * (size_t)h;
+    kp_sbox_t *snap_box = (kp_sbox_t *)kp_malloc_n((size_t)K, sizeof(kp_sbox_t));
+    int *gn_owner = (int *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int));
+    kp_sbox_t *gn_box = (kp_sbox_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(kp_sbox_t));
+    kp_sbox_t *gn_cbox = (kp_sbox_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(kp_sbox_t));
+    if (!snap_box || !gn_owner || !gn_box || !gn_cbox) {
+        free(snap_box); free(gn_owner); free(gn_box); free(gn_cbox);
+        return -1;
+    }
+    memset(pm_cnt, 0, np);
+    for (int k = 0; k < K; k++) {
+        kp_sbox_t sb = kp_sbox_mk(w, h, -1, -1);
+        int sy0 = kp_clamp_i(p_arr[k].nz_box.y0, 0, h);
+        int sy1 = kp_clamp_i(p_arr[k].nz_box.y1, sy0, h);
+        int sx0 = kp_clamp_i(p_arr[k].nz_box.x0, 0, w);
+        int sx1 = kp_clamp_i(p_arr[k].nz_box.x1, sx0, w);
+        for (int y = sy0; y < sy1; y++) {
+            size_t row = (size_t)y * (size_t)w;
+            const uint8_t *pr = p_arr[k].pm + row;
+            const int32_t *ar = aid_r + row;
+            uint8_t *cr = pm_cnt + row;
+            for (int x = sx0; x < sx1; x++) {
+                if (pr[x] < 128u) continue;
+                if (ar[x] > 0 && (atom_kind[ar[x]] == 4u || atom_kind[ar[x]] == 5u)) continue;
+                if (pr[x] >= 160u) cr[x]++;
+                if (x < sb.x0) sb.x0 = x;
+                if (x + 1 > sb.x1) sb.x1 = x + 1;
+                if (y < sb.y0) sb.y0 = y;
+                if (y + 1 > sb.y1) sb.y1 = y + 1;
+            }
+        }
+        snap_box[k] = (sb.x1 > sb.x0 && sb.y1 > sb.y0) ? sb : p_arr[k].box;
+    }
+    for (int a = 0; a <= n_atoms; a++) {
+        gn_owner[a] = -1;
+        gn_box[a] = kp_sbox_mk(w, h, -1, -1);
+        gn_cbox[a] = kp_sbox_mk(w, h, -1, -1);
+    }
+    for (int y = 0; y < h; y++) {
+        size_t row = (size_t)y * (size_t)w;
+        const int32_t *ar = aid_r + row;
+        const uint8_t *gr = g_eff + row;
+        for (int x = 0; x < w; x++) {
+            int32_t aid = ar[x];
+            if (aid <= 0 || aid > n_atoms || (atom_kind[aid] != 4u && atom_kind[aid] != 5u)) continue;
+            kp_sbox_t *gb = &gn_box[aid];
+            if (x < gb->x0) gb->x0 = x;
+            if (x + 1 > gb->x1) gb->x1 = x + 1;
+            if (y < gb->y0) gb->y0 = y;
+            if (y + 1 > gb->y1) gb->y1 = y + 1;
+            uint8_t gv_p = gr[x];
+            if (is_dark ? (gv_p > 110u) : (gv_p < 145u)) {
+                kp_sbox_t *cb = &gn_cbox[aid];
+                if (x < cb->x0) cb->x0 = x;
+                if (x + 1 > cb->x1) cb->x1 = x + 1;
+                if (y < cb->y0) cb->y0 = y;
+                if (y + 1 > cb->y1) cb->y1 = y + 1;
+            }
+        }
+    }
+    int max_nb_sl = 0;
+    for (int a = 1; a <= n_atoms; a++) {
+        if (atom_kind[a] != 4u && atom_kind[a] != 5u) continue;
+        if (gn_box[a].x1 <= gn_box[a].x0 || gn_box[a].y1 <= gn_box[a].y0) continue;
+        int orient = (atom_kind[a] == 5u) ? 1 : 0;
+        int nb_sl = orient ? (kp_clamp_i(gn_box[a].x1, 0, w) - kp_clamp_i(gn_box[a].x0, 0, w))
+                           : (kp_clamp_i(gn_box[a].y1, 0, h) - kp_clamp_i(gn_box[a].y0, 0, h));
+        if (nb_sl > max_nb_sl) max_nb_sl = nb_sl;
+        kp_sbox_t nb_use = (gn_cbox[a].x1 > gn_cbox[a].x0 && gn_cbox[a].y1 > gn_cbox[a].y0)
+            ? gn_cbox[a] : gn_box[a];
+        gn_owner[a] = kp_seg_resolve_gutter_note_owner(
+            g_eff, is_dark, w, h, rtl, p_arr, snap_box, pm_cnt, K, aid_r, atom_kind,
+            nb_use, orient, max_gap
+        );
+    }
+    int sa_cap = kp_max_i(1, max_nb_sl);
+    int *sa_buf = (int *)kp_malloc_n((size_t)sa_cap, 2u * sizeof(int));
+    if (!sa_buf) {
+        free(snap_box); free(gn_owner); free(gn_box); free(gn_cbox);
+        return -1;
+    }
+    int *sa0 = sa_buf;
+    int *sa1 = sa_buf + sa_cap;
+    int gn_oom = 0;
+    for (int gn_iter = 0; gn_iter < 3; gn_iter++) {
+        uint64_t pm_mod_mask = 0u;
+        for (int a = 1; a <= n_atoms; a++) {
+            int ok = gn_owner[a];
+            if (ok < 0 || ok >= K || gn_box[a].x1 <= gn_box[a].x0) continue;
+            int orient = (atom_kind[a] == 5u) ? 1 : 0;
+            int bx0 = kp_clamp_i(gn_box[a].x0, 0, w), by0 = kp_clamp_i(gn_box[a].y0, 0, h);
+            int bx1 = kp_clamp_i(gn_box[a].x1, bx0, w), by1 = kp_clamp_i(gn_box[a].y1, by0, h);
+            int aa0 = orient ? by0 : bx0, aa1 = orient ? by1 : bx1;
+            int bb0 = orient ? bx0 : by0, bb1 = orient ? bx1 : by1;
+            int nb_sl = bb1 - bb0;
+            if (nb_sl <= 0 || aa1 <= aa0) continue;
+            for (int s = 0; s < nb_sl; s++) {
+                int b = bb0 + s;
+                int lo = aa1, hi = -1;
+                for (int u = aa0; u < aa1; u++) {
+                    size_t p = orient ? ((size_t)u * (size_t)w + (size_t)b)
+                                      : ((size_t)b * (size_t)w + (size_t)u);
+                    if (aid_r[p] == a) {
+                        if (u < lo) lo = u;
+                        if (u + 1 > hi) hi = u + 1;
+                    }
+                }
+                sa0[s] = lo;
+                sa1[s] = hi;
+            }
+            /* Bridge empty inter-line gap slices strictly over prev ∩ next (exact D1 commutative!) */
+            int prev_s = -1;
+            for (int s = 0; s < nb_sl; s++) {
+                if (sa1[s] > sa0[s]) { prev_s = s; continue; }
+                if (prev_s < 0) continue;
+                int next_s = -1;
+                for (int t = s + 1; t < nb_sl; t++) {
+                    if (sa1[t] > sa0[t]) { next_s = t; break; }
+                }
+                if (next_s < 0) break;
+                int lo = kp_max_i(sa0[prev_s], sa0[next_s]);
+                int hi = kp_min_i(sa1[prev_s], sa1[next_s]);
+                for (int t = s; t < next_s; t++) { sa0[t] = lo; sa1[t] = hi; }
+                s = next_s - 1;
+            }
+            for (int s = 0; s < nb_sl; s++) {
+                int lo = sa0[s], hi = sa1[s];
+                if (hi <= lo) continue;
+                int b = bb0 + s;
+                for (int u = lo; u < hi; u++) {
+                    int x = orient ? b : u, y = orient ? u : b;
+                    size_t p = (size_t)y * (size_t)w + (size_t)x;
+                    if (aid_r[p] != 0 && aid_r[p] != a) continue;
+                    if (aid_r[p] == 0 && kp_seg_px_is_panel_art(g_eff, is_dark, w, h, x, y)) continue;
+                    for (int k = 0; k < K; k++) {
+                        if (k == ok || p_arr[k].pm[p] == 0u) continue;
+                        const int *wp = wall_pos + k * 4;
+                        const int *wt = wall_thick + k * 4;
+                        if (aid_r[p] == 0
+                            && wp[0] >= 0 && wp[1] >= 0 && wp[2] >= 0 && wp[3] >= 0
+                            && x > wp[0] + wt[0] && x < wp[1] - wt[1]
+                            && y > wp[2] + wt[2] && y < wp[3] - wt[3]) {
+                            continue;
+                        }
+                        if (aid_r[p] == 0 && p_arr[k].pm[p] >= 160u && pm_cnt[p] > 0u) pm_cnt[p]--;
+                        p_arr[k].pm[p] = 0u;
+                        pm_mod_mask |= (1ULL << k);
+                    }
+                }
+            }
+        }
+        if (pm_mod_mask == 0u) break;
+
+        for (int k = 0; k < K; k++) {
+            if ((pm_mod_mask & (1ULL << k)) == 0u) continue;
+            if (kp_seg_prune_severed_pm_shards(
+                    p_arr[k].pm, pm_cnt, g_eff, is_dark, aid_r, atom_kind, w, h, p_arr[k].nz_box) != 0) {
+                gn_oom = 1;
+                break;
+            }
+            kp_sbox_t nb = kp_sbox_mk(w, h, -1, -1);
+            kp_sbox_t sb = kp_sbox_mk(w, h, -1, -1);
+            kp_sbox_t nnz = kp_sbox_mk(w, h, -1, -1);
+            int64_t narea = 0;
+            int sy0 = kp_clamp_i(p_arr[k].nz_box.y0, 0, h);
+            int sy1 = kp_clamp_i(p_arr[k].nz_box.y1, sy0, h);
+            int sx0 = kp_clamp_i(p_arr[k].nz_box.x0, 0, w);
+            int sx1 = kp_clamp_i(p_arr[k].nz_box.x1, sx0, w);
+            for (int y = sy0; y < sy1; y++) {
+                size_t row = (size_t)y * (size_t)w;
+                const uint8_t *pr = p_arr[k].pm + row;
+                const int32_t *ar = aid_r + row;
+                for (int x = sx0; x < sx1; x++) {
+                    uint8_t v = pr[x];
+                    if (v == 0u) continue;
+                    if (x < nnz.x0) nnz.x0 = x;
+                    if (x + 1 > nnz.x1) nnz.x1 = x + 1;
+                    if (y < nnz.y0) nnz.y0 = y;
+                    if (y + 1 > nnz.y1) nnz.y1 = y + 1;
+                    if (v >= 128u) {
+                        narea++;
+                        if (x < nb.x0) nb.x0 = x;
+                        if (x + 1 > nb.x1) nb.x1 = x + 1;
+                        if (y < nb.y0) nb.y0 = y;
+                        if (y + 1 > nb.y1) nb.y1 = y + 1;
+                        if (!(ar[x] > 0 && (atom_kind[ar[x]] == 4u || atom_kind[ar[x]] == 5u))) {
+                            if (x < sb.x0) sb.x0 = x;
+                            if (x + 1 > sb.x1) sb.x1 = x + 1;
+                            if (y < sb.y0) sb.y0 = y;
+                            if (y + 1 > sb.y1) sb.y1 = y + 1;
+                        }
+                    }
+                }
+            }
+            if (nb.x1 > nb.x0 && nb.y1 > nb.y0) {
+                p_arr[k].box = nb;
+                p_arr[k].area = narea;
+            }
+            if (sb.x1 > sb.x0 && sb.y1 > sb.y0) {
+                snap_box[k] = sb;
+            } else if (nb.x1 > nb.x0 && nb.y1 > nb.y0) {
+                snap_box[k] = nb;
+            }
+            if (nnz.x1 > nnz.x0 && nnz.y1 > nnz.y0) {
+                p_arr[k].nz_box = nnz;
+            }
+        }
+        if (gn_oom) break;
+
+        /* Re-verify ALL Stage 3D notes cleanly against refreshed `snap_box` and `pm_cnt`! */
+        int any_owner_chg = 0;
+        for (int a = 1; a <= n_atoms; a++) {
+            if (atom_kind[a] != 4u && atom_kind[a] != 5u) continue;
+            if (gn_box[a].x1 <= gn_box[a].x0 || gn_box[a].y1 <= gn_box[a].y0) continue;
+            int orient = (atom_kind[a] == 5u) ? 1 : 0;
+            kp_sbox_t nb_use = (gn_cbox[a].x1 > gn_cbox[a].x0 && gn_cbox[a].y1 > gn_cbox[a].y0)
+                ? gn_cbox[a] : gn_box[a];
+            int new_ok = kp_seg_resolve_gutter_note_owner(
+                g_eff, is_dark, w, h, rtl, p_arr, snap_box, pm_cnt, K, aid_r, atom_kind,
+                nb_use, orient, max_gap
+            );
+            if (new_ok != gn_owner[a]) {
+                gn_owner[a] = new_ok;
+                any_owner_chg = 1;
+            }
+        }
+        if (!any_owner_chg) break;
+    }
+    free(sa_buf);
+    free(gn_box);
+    free(gn_cbox);
+    if (gn_oom) {
+        free(snap_box);
+        free(gn_owner);
+        return -1;
+    }
+    *out_snap_box = snap_box;
+    *out_gn_owner = gn_owner;
+    return 0;
+}
+
 KP_API int kp_segment_ml_masks_u8(
     const uint8_t *gray,
     int w,
@@ -2500,11 +3148,14 @@ KP_API int kp_segment_ml_masks_u8(
     uint8_t *scratch_u8_b = NULL;
     int32_t *atom_id = NULL;
     uint8_t *atom_kind = NULL;
+    int *gn_owner = NULL;
+    kp_sbox_t *snap_box = NULL;
     kp_geo_feat_t *feat = NULL;
     kp_geo_px_t *geo = NULL;
     int32_t *node_of_px = NULL;
     int32_t *atom_remap = NULL;
     uint8_t *act_atom_kind = NULL;
+    int *act_gn_owner = NULL;
     int32_t *act_px_idx = NULL;
     kp_seg_edge_t *edges = NULL;
     int64_t *deg_q20 = NULL;
@@ -2932,7 +3583,33 @@ KP_API int kp_segment_ml_masks_u8(
                                            scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
         goto cleanup;
     }
+    if (kp_seg_contract_gutter_note_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
+                                          atom_id, atom_kind, max_atoms, &n_atoms,
+                                          scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
+        goto cleanup;
+    }
     const int32_t *aid_r = (n_atoms > 0) ? atom_id : NULL;
+
+    /* Hoist max_gap and pre-field Stage 3D gutter-note resolution:
+     * Resolving Stage 3D gutter-note owners BEFORE `kp_seg_compute_anisotropic_field` / `dirichlet` /
+     * `geo_seed` / `geodesic` allows a commutative exact-D1 second pass to clear stale foreign neural
+     * mask leakage (`k != owner_k`) on non-crisp paper pixels inside each resolved note's bbox BEFORE
+     * Dirichlet clamping and geodesic seeding, preventing ghost empty bottom/side margins on neighbor
+     * panels underneath an overhanging footnote while preserving 0-ULP D1 symmetry! */
+    int max_gap = kp_max_i(32, kp_round_half_even_d(0.06 * (double)kp_min_i(w, h)));
+    if (aid_r) {
+        int has_gutter_notes = 0;
+        for (int a = 1; a <= n_atoms; a++) {
+            if (atom_kind[a] == 4u || atom_kind[a] == 5u) { has_gutter_notes = 1; break; }
+        }
+        if (has_gutter_notes) {
+            if (kp_seg_resolve_and_trim_gutter_notes(
+                    g_eff, is_dark, w, h, rtl, p_arr, K, &wall_pos[0][0], &wall_thick[0][0],
+                    aid_r, atom_kind, n_atoms, max_gap, scratch_u8_b, &snap_box, &gn_owner) != 0) {
+                goto cleanup;
+            }
+        }
+    }
 
     /* Stage 2 + Stage 4 Seed Fusion: Anisotropic 7x7 Structure-Tensor Conductance Field,
      * unified 12-byte feature table (with top-2 neural probabilities), and seed masks!
@@ -3112,8 +3789,9 @@ KP_API int kp_segment_ml_masks_u8(
      * (single pass when n_atoms == 0 using exact `max_px_act` upper bound!). */
     atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
     act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
+    act_gn_owner = (aid_r && gn_owner) ? (int *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int)) : NULL;
     act_px_idx = (int32_t *)kp_malloc_n((size_t)kp_max_i(1, max_px_act), sizeof(int32_t));
-    if (!node_of_px || (aid_r && (!atom_remap || !act_atom_kind)) || !act_px_idx) {
+    if (!node_of_px || (aid_r && (!atom_remap || !act_atom_kind || (gn_owner && !act_gn_owner))) || !act_px_idx) {
         goto cleanup;
     }
     int32_t n_act = 0;
@@ -3126,6 +3804,7 @@ KP_API int kp_segment_ml_masks_u8(
                 if (atom_remap[aid] < 0) {
                     atom_remap[aid] = n_act;
                     act_atom_kind[n_act] = atom_kind[aid];
+                    if (act_gn_owner) act_gn_owner[n_act] = gn_owner[aid];
                     n_act++;
                 }
                 node_of_px[i] = atom_remap[aid];
@@ -3156,6 +3835,7 @@ KP_API int kp_segment_ml_masks_u8(
         }
     }
     free(atom_remap); atom_remap = NULL;
+    free(gn_owner); gn_owner = NULL;
     /* Both `dirichlet` and `geo_seed` inside `scratch_i32` are now dead -> reuse `scratch_i32` for `ilbl`! */
 
     /* Build compact edge list touching >= 1 active node + accumulate exact-D1 Q20 node degree */
@@ -3239,7 +3919,6 @@ KP_API int kp_segment_ml_masks_u8(
      * (1) bit 0 = tiny isolated outer gutter dust (< 8px and <= 4px extent strictly outside all panel boxes & masks);
      * (2) bit 1 = ink CC physically connected to any confident neural mask (pm >= 128);
      * (3) bit 2 = local detached stroke CC straddling `max_gap` (atomic non-shearing non-erasure!). */
-    int max_gap = kp_max_i(32, kp_round_half_even_d(0.06 * (double)kp_min_i(w, h)));
     int32_t *ilbl = scratch_i32;
     int n_ic = 0;
     {
@@ -3333,7 +4012,9 @@ KP_API int kp_segment_ml_masks_u8(
             goto cleanup;
         }
         {
-            for (int a = 0; a < n_act_atoms; a++) a_box[a] = kp_sbox_mk(w, h, -1, -1);
+            for (int a = 0; a < n_act_atoms; a++) {
+                a_box[a] = kp_sbox_mk(w, h, -1, -1);
+            }
             for (int y = 0; y < h; y++) {
                 size_t row = (size_t)y * (size_t)w;
                 for (int x = 0; x < w; x++) {
@@ -3362,15 +4043,41 @@ KP_API int kp_segment_ml_masks_u8(
                     }
                 }
             }
+
             for (int a = 0; a < n_act_atoms; a++) {
                 forbid_bg[a] = 1u;
                 float deg_f = (float)((double)deg_q20[a] / 1048576.0);
                 float scale = 3.0f * (deg_f > 4.0f ? deg_f : 4.0f);
+                float *dr = unary + (size_t)a * (size_t)L;
                 int64_t tot = 0, gtot = 0;
                 const int64_t *sr = a_sum + (size_t)a * (size_t)K;
                 const int64_t *gr = a_geo + (size_t)a * (size_t)K;
                 for (int k = 0; k < K; k++) { tot += sr[k]; gtot += gr[k]; }
-                float *dr = unary + (size_t)a * (size_t)L;
+                if (act_atom_kind[a] == 4u || act_atom_kind[a] == 5u) {
+                    int owner_k = act_gn_owner ? act_gn_owner[a] : -1;
+                    if (owner_k >= 0 && owner_k < K) {
+                        dr[owner_k + 1] = -scale;
+                        continue;
+                    }
+                    /* Unresolved Stage 3D cluster: match the exact post-snap L3 `max_gap` boundary!
+                     * Interior/near-panel clusters (`tot > 0` or within `max_gap` of any `snap_box[k]`,
+                     * e.g. sky twigs) preserve `forbid_bg = 1u`; strictly detached outer-margin text
+                     * (`tot == 0` AND beyond `max_gap` of every `snap_box[k]`) stays background! */
+                    int near_panel = (tot > 0) ? 1 : 0;
+                    if (!near_panel && a_box[a].x1 > a_box[a].x0) {
+                        for (int k = 0; k < K; k++) {
+                            kp_sbox_t kb = snap_box ? snap_box[k] : p_arr[k].box;
+                            int dx = kp_max_i(0, kp_max_i(kb.x0 - a_box[a].x1, a_box[a].x0 - kb.x1));
+                            int dy = kp_max_i(0, kp_max_i(kb.y0 - a_box[a].y1, a_box[a].y0 - kb.y1));
+                            if (dx + dy <= max_gap) { near_panel = 1; break; }
+                        }
+                    }
+                    if (!near_panel) {
+                        forbid_bg[a] = 0u;
+                        dr[0] = -scale;
+                        continue;
+                    }
+                }
                 if (tot > 0 || gtot > 0) {
                     float inv_t = (tot > 0) ? (1.0f / (float)tot) : 0.0f;
                     float inv_g = (gtot > 0) ? (1.0f / (float)gtot) : 0.0f;
@@ -3463,6 +4170,7 @@ KP_API int kp_segment_ml_masks_u8(
         }
     }
     free(act_atom_kind); act_atom_kind = NULL;
+    free(act_gn_owner); act_gn_owner = NULL;
     free(geo); geo = NULL;
     free(cc_flags); cc_flags = NULL;
 
@@ -3970,9 +4678,9 @@ cleanup:
     free(fe); free(act_mask); free(adj_off); free(adj_edge); free(adj_cur);
     free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
     free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
-    free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(act_atom_kind);
+    free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(act_atom_kind); free(act_gn_owner);
     free(atom_remap); free(node_of_px); free(geo); free(feat);
-    free(atom_id); free(atom_kind);
+    free(atom_id); free(atom_kind); free(gn_owner); free(snap_box);
     free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
     for (int k = 0; k < K; k++) free(p_arr[k].pm);
     free(ink);

@@ -215,6 +215,12 @@ int kp_seg_contract_outlined_sfx_atoms(
     int32_t *atom_id, uint8_t *atom_kind, int max_atoms, int *io_n_atoms,
     int32_t *scratch_i32, uint8_t *scratch_u8_a, uint8_t *scratch_u8_b
 );
+int kp_seg_contract_gutter_note_atoms(
+    const uint8_t *g_eff, const uint8_t *ink, int is_dark, int w, int h, int rtl,
+    const kp_spmask_t *p_arr, int K,
+    int32_t *atom_id, uint8_t *atom_kind, int max_atoms, int *io_n_atoms,
+    int32_t *scratch_i32, uint8_t *scratch_u8_a, uint8_t *scratch_u8_b
+);
 
 /* L3b: src/kp_seg_walls.c */
 void kp_seg_snap_drawn_frame_walls(

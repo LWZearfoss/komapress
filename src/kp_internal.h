@@ -478,14 +478,16 @@ static inline int kp_mul_size(size_t a, size_t b, size_t *out) {
 
 static inline void *kp_malloc_n(size_t count, size_t elem_size) {
     size_t total = 0u;
-    if (!kp_mul_size(count, elem_size, &total)) return NULL;
+    if (!kp_mul_size(count, elem_size, &total) || total > (SIZE_MAX >> 1)) return NULL;
     return malloc(total == 0u ? 1u : total);
 }
 
 static inline void *kp_calloc_n(size_t count, size_t elem_size) {
+    size_t c = (count == 0u) ? 1u : count;
+    size_t e = (elem_size == 0u) ? 1u : elem_size;
     size_t total = 0u;
-    if (!kp_mul_size(count, elem_size, &total)) return NULL;
-    return calloc(count == 0u ? 1u : count, elem_size == 0u ? 1u : elem_size);
+    if (!kp_mul_size(c, e, &total) || total > (SIZE_MAX >> 1)) return NULL;
+    return calloc(c, e);
 }
 
 typedef struct kp_ivec_t {
@@ -879,5 +881,8 @@ int32_t kp_seg_geo_step_metric_c(
 );
 int64_t kp_seg_pdhg_dual_flux_q20_c(float q_old, float u_u, float u_v, float we, float *out_q_new);
 float kp_seg_pdhg_primal_tau_c(int64_t deg_q20);
+int64_t kp_seg_gutter_note_score_q12_c(
+    int na0, int na1, int nh, int pa0, int pa1, int gap, int is_prec, int foll_bleeds_outer
+);
 
 #endif /* KOMAPRESS_KP_INTERNAL_H */

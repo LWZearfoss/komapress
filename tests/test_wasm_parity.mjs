@@ -519,7 +519,7 @@ assert.equal(pResWhole.screens.length, 1);
 
   // (d) Cache-bust query string on single SIMD128 komapress.wasm
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.1"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.1!");
+  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.2"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.2!");
   assert.ok(wasmJsSrc.includes("komapress.wasm?v="), "web/src/wasm.js missing cache-busted komapress.wasm URL!");
 
   // (e) Hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)

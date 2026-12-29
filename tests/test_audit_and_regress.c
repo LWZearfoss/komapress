@@ -1083,7 +1083,7 @@ static void test_cache_signature_folio_and_hybrid_collapse_guard(void) {
     c2 = c1;
     char s1[256], s2[256], s3[256];
     KP_CHECK(kp_config_cache_signature(&c1, s1, (int)sizeof(s1)) > 0);
-    KP_CHECK(strncmp(s1, "kp11:", 5) == 0);
+    KP_CHECK(strncmp(s1, "kp13:", 5) == 0);
     c2.progress_bar_skip_cover = !c1.progress_bar_skip_cover;
     KP_CHECK(kp_config_cache_signature(&c2, s2, (int)sizeof(s2)) > 0);
     KP_CHECK(strcmp(s1, s2) != 0);
