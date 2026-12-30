@@ -25,17 +25,53 @@ export const ML_MODEL_URL =
 export const ML_MODEL_SHA256 =
   "5b3135c6b038926d7291629e4dca6fbeeec68e4710537f2a65b20d695942d60e";
 export const ML_CACHE_NAME = "komapress-ml-v4-f120";
+export const ORT_CACHE_NAME = "komapress-ort-v1-21-0";
 const ORT_VERSION = "1.21.0";
-const ORT_CDN_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
-const ORT_ALL_MODULE_URL = `${ORT_CDN_BASE}ort.all.min.mjs`;
-const ORT_WASM_MODULE_URL = `${ORT_CDN_BASE}ort.wasm.min.mjs`;
+export const ORT_CDN_BASE = `https://cdn.jsdelivr.net/npm/onnxruntime-web@${ORT_VERSION}/dist/`;
+export const ORT_ASSETS = Object.freeze({
+  all: Object.freeze({
+    module: Object.freeze({
+      file: "ort.all.min.mjs",
+      mime: "text/javascript",
+      sha256: "a690327d00ea77c7b4292c7f2bf453e4f8c1779363013bdddd827d1d27c26d18",
+    }),
+    glue: Object.freeze({
+      file: "ort-wasm-simd-threaded.jsep.mjs",
+      mime: "text/javascript",
+      sha256: "b69c8812bf2d8356dd248fef0abb35e22d1f05f9c593ca34d4b942f35ea93592",
+    }),
+    wasm: Object.freeze({
+      file: "ort-wasm-simd-threaded.jsep.wasm",
+      mime: "application/wasm",
+      sha256: "0663b902fb3937883a34375926bdfe3e1c86cd4c99cbc04c06a7cdf46c78bdde",
+    }),
+  }),
+  wasm: Object.freeze({
+    module: Object.freeze({
+      file: "ort.wasm.min.mjs",
+      mime: "text/javascript",
+      sha256: "5118f6b62b123b74a7af80dccd6dc96d3651a39d02b37edfc0d9831982f1f898",
+    }),
+    glue: Object.freeze({
+      file: "ort-wasm-simd-threaded.mjs",
+      mime: "text/javascript",
+      sha256: "e9ba2350c370278fc90108f1514fb9ce6a4051341ab977b5b0dca7eca9e78dfa",
+    }),
+    wasm: Object.freeze({
+      file: "ort-wasm-simd-threaded.wasm",
+      mime: "application/wasm",
+      sha256: "06b3f98e5aa2fffec1e3ac57a48bf1073828c6624e14d210750bc596c2e35d65",
+    }),
+  }),
+});
 
 const INPUT_SIZE = 960;
 const RTM_MEAN = [103.53, 116.28, 123.675];
 const RTM_INV_STD = [1.0 / 57.375, 1.0 / 57.12, 1.0 / 58.395];
 
 let _ortModule = null;
-let _ortModuleUrl = null;
+let _ortVariant = null;
+let _ortBlobUrls = [];
 let _sessionState = null; // { session, providerLabel, inputName, outputNames }
 let _sessionPromise = null;
 let _mobileHint = false;
@@ -484,18 +520,105 @@ async function loadVerifiedModelBytes(onProgress, modelUrl = ML_MODEL_URL, expec
   return { bytes, fromCache: false };
 }
 
-async function loadOrtRuntime(preferLeanWasm = false) {
-  const url = preferLeanWasm ? ORT_WASM_MODULE_URL : ORT_ALL_MODULE_URL;
-  if (_ortModule && _ortModuleUrl === url) return _ortModule;
-  const mod = await import(/* webpackIgnore: true */ url);
+/**
+ * Fetch an ONNX Runtime Web asset (preferring an explicit self-hosted base URL when configured,
+ * otherwise pinned jsDelivr CDN), enforce exact SHA-256 integrity BEFORE execution, and persist
+ * verified bytes in CacheStorage (`komapress-ort-v1-21-0`) for offline reuse.
+ */
+export async function loadVerifiedOrtAsset(asset, { baseUrl = null, fetchFn = null, cachesObj = null } = {}) {
+  const resolvedBase = baseUrl || (typeof globalThis !== "undefined" && globalThis.__KOMAPRESS_ORT_BASE__) || ORT_CDN_BASE;
+  const normalizedBase = resolvedBase.endsWith("/") ? resolvedBase : `${resolvedBase}/`;
+  const url = `${normalizedBase}${asset.file}`;
+  const cacheKey = `https://komapress.local/ort/${ORT_VERSION}/${asset.file}#sha256-${asset.sha256.slice(0, 16)}`;
+  const activeCaches = cachesObj !== null ? cachesObj : (typeof caches !== "undefined" ? caches : null);
+  const activeFetch = fetchFn || fetch;
+
+  if (activeCaches) {
+    try {
+      const cache = await activeCaches.open(ORT_CACHE_NAME);
+      const hit = await cache.match(cacheKey);
+      if (hit && hit.ok) {
+        const bytes = new Uint8Array(await hit.arrayBuffer());
+        const hex = await sha256Hex(bytes);
+        if (hex === asset.sha256) {
+          return { bytes, fromCache: true, url };
+        }
+        await cache.delete(cacheKey);
+      }
+    } catch {
+      // CacheStorage may be disabled in private browsing — fall through to verified fetch
+    }
+  }
+
+  const resp = await activeFetch(url, { mode: "cors", credentials: "omit" });
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} loading ONNX Runtime asset ${asset.file}`);
+  }
+  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const hex = await sha256Hex(bytes);
+  if (hex !== asset.sha256) {
+    throw new Error(
+      `ONNX Runtime SHA-256 mismatch for ${asset.file}: got ${hex.slice(0, 12)}, expected ${asset.sha256.slice(0, 12)}`
+    );
+  }
+
+  if (activeCaches) {
+    try {
+      const cache = await activeCaches.open(ORT_CACHE_NAME);
+      await cache.put(
+        cacheKey,
+        new Response(bytes, {
+          headers: {
+            "Content-Type": asset.mime,
+            "Content-Length": String(bytes.byteLength),
+          },
+        })
+      );
+    } catch {
+      // Ignore storage quota errors cleanly
+    }
+  }
+  return { bytes, fromCache: false, url };
+}
+
+async function loadOrtRuntime(preferLeanWasm = false, ortBaseUrl = null) {
+  const variant = preferLeanWasm ? "wasm" : "all";
+  if (_ortModule && _ortVariant === variant) return _ortModule;
+  const spec = ORT_ASSETS[variant];
+  const [modRes, glueRes, wasmRes] = await Promise.all([
+    loadVerifiedOrtAsset(spec.module, { baseUrl: ortBaseUrl }),
+    loadVerifiedOrtAsset(spec.glue, { baseUrl: ortBaseUrl }),
+    loadVerifiedOrtAsset(spec.wasm, { baseUrl: ortBaseUrl }),
+  ]);
+
+  const modBlobUrl = URL.createObjectURL(new Blob([modRes.bytes], { type: spec.module.mime }));
+  const glueBlobUrl = URL.createObjectURL(new Blob([glueRes.bytes], { type: spec.glue.mime }));
+  const wasmBlobUrl = URL.createObjectURL(new Blob([wasmRes.bytes], { type: spec.wasm.mime }));
+
+  let mod;
+  try {
+    mod = await import(/* webpackIgnore: true */ modBlobUrl);
+  } catch (err) {
+    URL.revokeObjectURL(modBlobUrl);
+    URL.revokeObjectURL(glueBlobUrl);
+    URL.revokeObjectURL(wasmBlobUrl);
+    throw err;
+  }
+  URL.revokeObjectURL(modBlobUrl);
+  for (const oldUrl of _ortBlobUrls) {
+    try { URL.revokeObjectURL(oldUrl); } catch { /* ignore */ }
+  }
+  _ortBlobUrls = [glueBlobUrl, wasmBlobUrl];
+
   const ort = mod.default || mod;
   if (ort?.env?.wasm) {
-    ort.env.wasm.wasmPaths = ORT_CDN_BASE;
+    ort.env.wasm.wasmPaths = { mjs: glueBlobUrl, wasm: wasmBlobUrl };
+    ort.env.wasm.wasmBinary = wasmRes.bytes;
     ort.env.wasm.numThreads = 1; // Single-thread safe without COOP/COEP SharedArrayBuffer requirement
     ort.env.wasm.simd = true;
   }
   _ortModule = ort;
-  _ortModuleUrl = url;
+  _ortVariant = variant;
   return ort;
 }
 
@@ -503,15 +626,20 @@ async function loadOrtRuntime(preferLeanWasm = false) {
  * Lazily download/verify RTMDet-Ins-960 (patched to Fast-120) and initialize the fastest safe
  * ORT session: WebNN (NPU) -> WebNN (GPU) -> WebGPU -> ORT WASM SIMD (pure lean WASM on iOS WebKit).
  */
-export async function ensureMlSession({ onProgress, modelUrl = ML_MODEL_URL, expectedSha256 = ML_MODEL_SHA256 } = {}) {
+export async function ensureMlSession({
+  onProgress,
+  modelUrl = ML_MODEL_URL,
+  expectedSha256 = ML_MODEL_SHA256,
+  ortBaseUrl = null,
+} = {}) {
   if (_sessionState) return _sessionState;
   if (_sessionPromise) return _sessionPromise;
 
   _sessionPromise = (async () => {
     const mobileWk = isMobileWebKit();
     let { bytes, fromCache } = await loadVerifiedModelBytes(onProgress, modelUrl, expectedSha256);
-    onProgress?.(mobileWk ? "Loading ONNX Runtime (WASM SIMD)…" : "Loading ONNX Runtime (WebNN / WebGPU)…", 92, 100);
-    const ort = await loadOrtRuntime(mobileWk);
+    onProgress?.(mobileWk ? "Loading verified ONNX Runtime (WASM SIMD)…" : "Loading verified ONNX Runtime (WebNN / WebGPU)…", 92, 100);
+    const ort = await loadOrtRuntime(mobileWk, ortBaseUrl);
     const caps = probeBrowserAccelerators();
 
     const candidates = [];

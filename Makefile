@@ -13,17 +13,22 @@ ifeq ($(UNAME_S),Darwin)
 SHLIB_EXT     := dylib
 SHLIB_LDFLAGS := -dynamiclib -install_name @rpath/libkomapress.dylib
 OV_LDFLAGS    := -dynamiclib -install_name @rpath/libkomapress_ov.dylib
+ORT_LDFLAGS   := -dynamiclib -install_name @rpath/libkomapress_ort.dylib
+ORT_RPATH     := -Wl,-rpath,@loader_path -Wl,-rpath,/opt/homebrew/lib -Wl,-rpath,/usr/local/lib
 CLI_RPATH     := -Wl,-rpath,@loader_path -Wl,-rpath,@loader_path/../lib -Wl,-rpath,$(PREFIX)/lib
 else
 SHLIB_EXT     := so
 SHLIB_LDFLAGS := -shared
 OV_LDFLAGS    := -shared
+ORT_LDFLAGS   := -shared
+ORT_RPATH     := -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(PREFIX)/lib
 CLI_RPATH     := -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,'$$ORIGIN/../lib' -Wl,-rpath,$(PREFIX)/lib
 endif
 LIB_SO    := $(BUILD_DIR)/libkomapress.$(SHLIB_EXT)
 LIB_A     := $(BUILD_DIR)/libkomapress_core.a
 CLI_BIN   := $(BUILD_DIR)/komapress
 OV_SO     := $(BUILD_DIR)/libkomapress_ov.$(SHLIB_EXT)
+ORT_SO    := $(BUILD_DIR)/libkomapress_ort.$(SHLIB_EXT)
 
 CORE_SRCS := src/kp_audit.c src/kp_dither.c src/kp_image.c src/kp_pack.c src/kp_photometry.c src/kp_pipeline.c src/kp_preprocess.c src/kp_seg_atoms.c src/kp_seg_walls.c src/kp_segment.c src/kp_vision.c src/kp_xtc.c
 HOST_SRCS := src/host/kp_rtmdet.c src/host/kp_codec.c
@@ -55,8 +60,15 @@ HOST_TEST_SRCS := tests/test_hybrid_runtime.c
 
 OV_ROOT ?= /opt/intel/openvino/runtime
 OV_LIB_DIR ?= $(firstword $(wildcard $(OV_ROOT)/lib/intel64 $(OV_ROOT)/lib/aarch64 $(OV_ROOT)/lib/arm64 $(OV_ROOT)/lib))
+ifeq ($(UNAME_S),Darwin)
+ORT_ROOT ?= $(firstword $(wildcard /opt/homebrew/opt/onnxruntime /usr/local/opt/onnxruntime /usr/local))
+else
+ORT_ROOT ?= /usr/local
+endif
+ORT_LIB_DIR ?= $(firstword $(wildcard $(ORT_ROOT)/lib $(ORT_ROOT)/lib64))
+ORT_EXTRA_RPATH ?= -Wl,-rpath,$(ORT_LIB_DIR)
 
-.PHONY: all build openvino wasm test test-san test-neon arch analyze formal formal-lean formal-smt formal-cbmc formal-diff formal-mutate bench install clean
+.PHONY: all build openvino ort wasm test test-san test-neon arch analyze formal formal-lean formal-smt formal-cbmc formal-diff formal-mutate bench install clean
 
 all: build
 
@@ -91,6 +103,15 @@ $(OV_SO): src/host/kp_ov_backend.cpp include/komapress.h | $(BUILD_DIR)/host_obj
 		-L$(OV_LIB_DIR) -Wl,-rpath,$(OV_LIB_DIR) -lopenvino \
 		-o $(OV_SO)
 
+ort: $(ORT_SO)
+
+$(ORT_SO): src/host/kp_ort_backend.c include/komapress.h | $(BUILD_DIR)/host_obj
+	$(CC) $(HOST_CFLAGS) $(ORT_LDFLAGS) \
+		-Iinclude -isystem $(ORT_ROOT)/include -isystem $(ORT_ROOT)/include/onnxruntime \
+		src/host/kp_ort_backend.c \
+		-L$(ORT_LIB_DIR) $(ORT_RPATH) $(ORT_EXTRA_RPATH) -lonnxruntime -lpthread \
+		-o $(ORT_SO)
+
 install: build
 	install -d $(DESTDIR)$(PREFIX)/lib $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/include
 	install -m 0755 $(LIB_SO) $(DESTDIR)$(PREFIX)/lib/libkomapress.$(SHLIB_EXT)
@@ -98,6 +119,7 @@ install: build
 	install -m 0755 $(CLI_BIN) $(DESTDIR)$(PREFIX)/bin/komapress
 	install -m 0644 include/komapress.h $(DESTDIR)$(PREFIX)/include/komapress.h
 	@if [ -f $(OV_SO) ]; then install -m 0755 $(OV_SO) $(DESTDIR)$(PREFIX)/lib/libkomapress_ov.$(SHLIB_EXT); fi
+	@if [ -f $(ORT_SO) ]; then install -m 0755 $(ORT_SO) $(DESTDIR)$(PREFIX)/lib/libkomapress_ort.$(SHLIB_EXT); fi
 
 WASM_EXPORTS := \
 	-Wl,--export=floyd_serp_to_xtg \
@@ -262,12 +284,10 @@ analyze: $(CORE_SRCS) $(HOST_SRCS) $(CORE_HDRS) src/host/main.c
 	@echo "=== Layer 7 Static Analysis: GCC -fanalyzer (core + host) ==="
 	@for f in $(CORE_SRCS); do \
 		$(CC) -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror \
-			-Wno-analyzer-malloc-leak -Wno-analyzer-use-of-uninitialized-value \
 			-Isrc -Iinclude -c "$$f" -o /tmp/kp_ana.o || exit 1; \
 	done
 	@for f in $(HOST_SRCS) src/host/main.c; do \
 		$(CC) -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror \
-			-Wno-analyzer-malloc-leak -Wno-analyzer-use-of-uninitialized-value \
 			$(HOST_DEFS) -Isrc -Iinclude -c "$$f" -o /tmp/kp_ana.o || exit 1; \
 	done
 	@rm -f /tmp/kp_ana.o

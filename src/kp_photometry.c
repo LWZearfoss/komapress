@@ -1793,6 +1793,574 @@ static void kp_fit_outer_illumination_plane(
     }
 }
 
+/* Measure physical thin dark scanner rim thickness per side [top, bot, left, right] (0..rim_cap).
+ * Require full-edge dark coverage (>= 90% of ENTIRE W or H, plus dark pixels in BOTH outer corner
+ * strips [0..corner_w) and [L-corner_w..L), with corner_w clamped to [6..10] so frayed corners up
+ * to 8px are tolerated while 15px-inset top/bottom 4px panel borders are strictly rejected!). */
+static int kp_phot_measure_dark_rims(
+    const uint8_t *g, int W, int H, int otsu, int rim_cap, int det_rim[4]
+) {
+    det_rim[0] = det_rim[1] = det_rim[2] = det_rim[3] = 0;
+    int corner_w = kp_clamp_i(rim_cap, 6, 10);
+    if (W >= 2 * rim_cap + 16 && H >= 2 * rim_cap + 16) {
+        while (det_rim[0] <= rim_cap) {
+            int cnt = 0, c_l = 0, c_r = 0;
+            const uint8_t *r = g + (size_t)det_rim[0] * (size_t)W;
+            for (int x = 0; x < W; x++) {
+                if ((int)r[x] < otsu) {
+                    cnt++;
+                    if (x < corner_w) c_l = 1;
+                    if (x >= W - corner_w) c_r = 1;
+                }
+            }
+            if (cnt * 100 >= 90 * W && c_l && c_r) det_rim[0]++;
+            else break;
+        }
+        while (det_rim[1] <= rim_cap) {
+            int cnt = 0, c_l = 0, c_r = 0;
+            const uint8_t *r = g + (size_t)(H - 1 - det_rim[1]) * (size_t)W;
+            for (int x = 0; x < W; x++) {
+                if ((int)r[x] < otsu) {
+                    cnt++;
+                    if (x < corner_w) c_l = 1;
+                    if (x >= W - corner_w) c_r = 1;
+                }
+            }
+            if (cnt * 100 >= 90 * W && c_l && c_r) det_rim[1]++;
+            else break;
+        }
+        while (det_rim[2] <= rim_cap) {
+            int cnt = 0, c_t = 0, c_b = 0;
+            for (int y = 0; y < H; y++) {
+                if ((int)g[(size_t)y * (size_t)W + (size_t)det_rim[2]] < otsu) {
+                    cnt++;
+                    if (y < corner_w) c_t = 1;
+                    if (y >= H - corner_w) c_b = 1;
+                }
+            }
+            if (cnt * 100 >= 90 * H && c_t && c_b) det_rim[2]++;
+            else break;
+        }
+        while (det_rim[3] <= rim_cap) {
+            int cnt = 0, c_t = 0, c_b = 0;
+            for (int y = 0; y < H; y++) {
+                if ((int)g[(size_t)y * (size_t)W + (size_t)(W - 1 - det_rim[3])] < otsu) {
+                    cnt++;
+                    if (y < corner_w) c_t = 1;
+                    if (y >= H - corner_w) c_b = 1;
+                }
+            }
+            if (cnt * 100 >= 90 * H && c_t && c_b) det_rim[3]++;
+            else break;
+        }
+    }
+    int n_det_rims = 0;
+    for (int s = 0; s < 4; s++) {
+        if (det_rim[s] > 0 && det_rim[s] <= rim_cap) n_det_rims++;
+    }
+    return n_det_rims;
+}
+
+/* Adaptive rim-hugging 4-side inset sampling (exact D1-symmetric!):
+ * Samples each side immediately inside its detected thin dark rim (depth = r_s + 2, 3px band),
+ * or falls back to m_def = clamp(min(W,H)/40, 8, 28) if no thin rim is present. */
+static int kp_phot_sample_inset_sides(
+    const uint8_t *g, int W, int H, int rim_cap, const int det_rim[4], int nb_thr, int o50,
+    int32_t sh_in[4][256], int64_t st_in[4], int s_nb[4], int ord[4]
+) {
+    int m_def = kp_clamp_i(kp_min_i(W, H) / 40, 8, 28);
+    for (int s = 0; s < 4; s++) {
+        s_nb[s] = 1000;
+        st_in[s] = 0;
+        memset(sh_in[s], 0, sizeof(sh_in[s]));
+        int d_s = (det_rim[s] > 0 && det_rim[s] <= rim_cap) ? (det_rim[s] + 2)
+                : ((det_rim[s] > rim_cap) ? (rim_cap + 1) : m_def);
+        int thick = 3;
+        int pad_p = (det_rim[s] > 0 && det_rim[s] <= rim_cap) ? kp_max_i(d_s + 2, rim_cap)
+                  : ((det_rim[s] > rim_cap) ? (rim_cap + 1) : m_def);
+        if (s == 0 || s == 1) {
+            int x0 = kp_clamp_i(pad_p, 0, W / 2);
+            int x1 = kp_clamp_i(W - pad_p, x0, W);
+            int y0 = (s == 0) ? kp_clamp_i(d_s, 0, H - 1) : kp_clamp_i(H - d_s - thick, 0, H - 1);
+            int y1 = kp_clamp_i(y0 + thick, y0, H);
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *row = g + (size_t)y * (size_t)W;
+                for (int x = x0; x < x1; x++) sh_in[s][row[x]]++;
+            }
+            st_in[s] = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
+        } else {
+            int y0 = kp_clamp_i(pad_p, 0, H / 2);
+            int y1 = kp_clamp_i(H - pad_p, y0, H);
+            int x0 = (s == 2) ? kp_clamp_i(d_s, 0, W - 1) : kp_clamp_i(W - d_s - thick, 0, W - 1);
+            int x1 = kp_clamp_i(x0 + thick, x0, W);
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *row = g + (size_t)y * (size_t)W;
+                for (int x = x0; x < x1; x++) sh_in[s][row[x]]++;
+            }
+            st_in[s] = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
+        }
+        if (st_in[s] > 0) {
+            int64_t nb_s = 0;
+            for (int v = 0; v < nb_thr && v < 256; v++) nb_s += sh_in[s][v];
+            s_nb[s] = (int)((nb_s * 1000LL) / st_in[s]);
+        }
+    }
+    for (int i = 0; i < 4; i++) ord[i] = i;
+    for (int a = 0; a < 3; a++) {
+        for (int b = a + 1; b < 4; b++) {
+            if (s_nb[ord[b]] < s_nb[ord[a]]) { int tmp_o = ord[a]; ord[a] = ord[b]; ord[b] = tmp_o; }
+        }
+    }
+
+    int32_t h_all_in[256];
+    memset(h_all_in, 0, sizeof(h_all_in));
+    int64_t tot_all_in = 0;
+    for (int s = 0; s < 4; s++) {
+        for (int v = 0; v < 256; v++) h_all_in[v] += sh_in[s][v];
+        tot_all_in += st_in[s];
+    }
+    return (tot_all_in > 0)
+        ? kp_round_half_even_d(kp_hist_percentile_d(h_all_in, 256, tot_all_in, 50.0)) : o50;
+}
+
+/* Edge-to-edge interior black-gutter detector whenever outer ring is dark
+ * (covers pad=0/2/4 trimmed black-gutter pages & off-center gutters in [5%..95%] while
+ * rejecting white-margin scanner-rim pages via strict near-edge dark check + dual-flank check!). */
+static int kp_phot_has_full_dark_gutter(
+    const uint8_t *g, int W, int H, int l_ink, int dyn, int otsu, int rim_cap
+) {
+    if (W < 64 || H < 64) return 0;
+    int dark_g_thr = kp_min_i(otsu, l_ink + (dyn * 22) / 100);
+    int flank_bright_thr = l_ink + (dyn * 35) / 100;
+    int y_s = kp_max_i(rim_cap + 2, (H * 5) / 100), y_e = H - y_s;
+    int max_dg_h = kp_max_i(80, H / 8);
+    int x_step = kp_max_i(1, W / 128);
+    int ec_w = kp_clamp_i(rim_cap + 4, 8, kp_min_i(W / 10, 20));
+    int run_s = -1;
+    for (int y = y_s; y <= y_e; y++) {
+        int is_dg = 0;
+        if (y < y_e) {
+            const uint8_t *row = g + (size_t)y * (size_t)W;
+            int d = 0, t_c = 0, dl = 0, dr = 0;
+            for (int x = 0; x < W; x += x_step) {
+                int mx = W - 1 - x;
+                d += ((int)row[x] < dark_g_thr) + ((int)row[mx] < dark_g_thr);
+                t_c += 2;
+            }
+            if (t_c > 0 && d * 100 >= 68 * t_c) {
+                for (int x = 0; x < ec_w; x++) {
+                    dl += ((int)row[x] < dark_g_thr);
+                    dr += ((int)row[W - 1 - x] < dark_g_thr);
+                }
+                if (dl * 100 >= 90 * ec_w && dr * 100 >= 90 * ec_w) is_dg = 1;
+            }
+        }
+        if (is_dg) {
+            if (run_s < 0) run_s = y;
+        } else if (run_s >= 0) {
+            int rlen = y - run_s;
+            if (rlen >= 8 && rlen <= max_dg_h) {
+                int fa0 = kp_max_i(0, run_s - 12), fa1 = run_s;
+                int fb0 = y, fb1 = kp_min_i(H, y + 12);
+                int64_t ba = 0, ta = 0, bb = 0, tb = 0;
+                int fx0 = kp_max_i(ec_w, W / 20), fx1 = W - fx0;
+                for (int fy = fa0; fy < fa1; fy++) {
+                    const uint8_t *fr = g + (size_t)fy * (size_t)W;
+                    for (int fx = fx0; fx < fx1; fx += x_step) {
+                        int mfx = W - 1 - fx;
+                        ba += ((int)fr[fx] >= flank_bright_thr) + ((int)fr[mfx] >= flank_bright_thr);
+                        ta += 2;
+                    }
+                }
+                for (int fy = fb0; fy < fb1; fy++) {
+                    const uint8_t *fr = g + (size_t)fy * (size_t)W;
+                    for (int fx = fx0; fx < fx1; fx += x_step) {
+                        int mfx = W - 1 - fx;
+                        bb += ((int)fr[fx] >= flank_bright_thr) + ((int)fr[mfx] >= flank_bright_thr);
+                        tb += 2;
+                    }
+                }
+                if (ta > 0 && tb > 0 && ba * 100LL >= 25LL * ta && bb * 100LL >= 25LL * tb) {
+                    return 1;
+                }
+            }
+            run_s = -1;
+        }
+    }
+
+    int x_s = kp_max_i(rim_cap + 2, (W * 5) / 100), x_e = W - x_s;
+    int max_dg_w = kp_max_i(80, W / 8);
+    int y_step = kp_max_i(1, H / 128);
+    int ec_h = kp_clamp_i(rim_cap + 4, 8, kp_min_i(H / 10, 20));
+    run_s = -1;
+    for (int x = x_s; x <= x_e; x++) {
+        int is_dg = 0;
+        if (x < x_e) {
+            int d = 0, t_c = 0, dt = 0, db = 0;
+            for (int y = 0; y < H; y += y_step) {
+                int my = H - 1 - y;
+                d += ((int)g[(size_t)y * (size_t)W + (size_t)x] < dark_g_thr)
+                   + ((int)g[(size_t)my * (size_t)W + (size_t)x] < dark_g_thr);
+                t_c += 2;
+            }
+            if (t_c > 0 && d * 100 >= 68 * t_c) {
+                for (int y = 0; y < ec_h; y++) {
+                    dt += ((int)g[(size_t)y * (size_t)W + (size_t)x] < dark_g_thr);
+                    db += ((int)g[(size_t)(H - 1 - y) * (size_t)W + (size_t)x] < dark_g_thr);
+                }
+                if (dt * 100 >= 90 * ec_h && db * 100 >= 90 * ec_h) is_dg = 1;
+            }
+        }
+        if (is_dg) {
+            if (run_s < 0) run_s = x;
+        } else if (run_s >= 0) {
+            int rlen = x - run_s;
+            if (rlen >= 8 && rlen <= max_dg_w) {
+                int fa0 = kp_max_i(0, run_s - 12), fa1 = run_s;
+                int fb0 = x, fb1 = kp_min_i(W, x + 12);
+                int64_t ba = 0, ta = 0, bb = 0, tb = 0;
+                int fy0 = kp_max_i(ec_h, H / 20), fy1 = H - fy0;
+                for (int fy = fy0; fy < fy1; fy += y_step) {
+                    int mfy = H - 1 - fy;
+                    const uint8_t *r1 = g + (size_t)fy * (size_t)W;
+                    const uint8_t *r2 = g + (size_t)mfy * (size_t)W;
+                    for (int fx = fa0; fx < fa1; fx++) {
+                        ba += ((int)r1[fx] >= flank_bright_thr) + ((int)r2[fx] >= flank_bright_thr);
+                        ta += 2;
+                    }
+                    for (int fx = fb0; fx < fb1; fx++) {
+                        bb += ((int)r1[fx] >= flank_bright_thr) + ((int)r2[fx] >= flank_bright_thr);
+                        tb += 2;
+                    }
+                }
+                if (ta > 0 && tb > 0 && ba * 100LL >= 25LL * ta && bb * 100LL >= 25LL * tb) {
+                    return 1;
+                }
+            }
+            run_s = -1;
+        }
+    }
+    return 0;
+}
+
+/* Check ALL sides for a genuine bounded white outer margin (>= 10px wide, terminating at
+ * panel art within 25%) with exact D1 symmetry (allows det_rim[s] == 0 so asym4px works!). */
+static int kp_phot_detect_bounded_white_margins(
+    const uint8_t *g, int W, int H, int rim_cap, const int det_rim[4],
+    const int s_nb[4], int nb_thr, int *out_min_b_nb
+) {
+    int bounded_mask = 0;
+    int min_b_nb = 1001;
+    for (int s = 0; s < 4; s++) {
+        if (s_nb[s] >= 15 || det_rim[s] > rim_cap) continue;
+        int lim = ((s < 2) ? H : W) / 4;
+        int d0 = (det_rim[s] > 0) ? (det_rim[s] + 2) : 2;
+        if (lim <= d0 + 12) continue;
+        int clean_w = 0, hit_art = 0;
+        int p0 = kp_max_i(d0 + 2, rim_cap);
+        int p1 = ((s < 2) ? W : H) - p0;
+        int step_p = kp_max_i(1, (p1 - p0) / 128);
+        for (int d = d0; d < lim; d++) {
+            int dark_c = 0, tot_c = 0;
+            if (s == 0 || s == 1) {
+                int y = (s == 0) ? d : (H - 1 - d);
+                const uint8_t *row = g + (size_t)y * (size_t)W;
+                for (int x = p0; x < p1; x += step_p) {
+                    int mx = W - 1 - x;
+                    dark_c += ((int)row[x] < nb_thr) + ((int)row[mx] < nb_thr);
+                    tot_c += 2;
+                }
+            } else {
+                int x = (s == 2) ? d : (W - 1 - d);
+                for (int y = p0; y < p1; y += step_p) {
+                    int my = H - 1 - y;
+                    dark_c += ((int)g[(size_t)y * (size_t)W + (size_t)x] < nb_thr)
+                            + ((int)g[(size_t)my * (size_t)W + (size_t)x] < nb_thr);
+                    tot_c += 2;
+                }
+            }
+            if (tot_c > 0 && dark_c * 100 >= 12 * tot_c) {
+                hit_art = 1;
+                break;
+            }
+            if (tot_c > 0 && dark_c * 100 <= 5 * tot_c) clean_w++;
+        }
+        if (hit_art && clean_w >= 10) {
+            bounded_mask |= (1 << s);
+            if (s_nb[s] < min_b_nb) min_b_nb = s_nb[s];
+        }
+    }
+    *out_min_b_nb = min_b_nb;
+    return bounded_mask;
+}
+
+/* Symmetric interior white-gutter recovery: rescues full-bleed white-gutter pages whose dark
+ * artwork touches 3-4 page edges (or sits inside a 4-sided scanner rim) so o50 is dark,
+ * while strictly refusing night-sky splashes and ALL black-gutter pages! */
+static void kp_phot_detect_interior_white_gutters(
+    const uint8_t *g, int W, int H, int l_ink, int dyn, int otsu, int rim_cap,
+    const int det_rim[4], int has_full_dark_gutter,
+    int *out_has_interior_white, int *out_has_dual_bordered
+) {
+    int has_interior_white_gutter = 0;
+    int has_dual_bordered_white_gutter = 0;
+    int white_g_thr = l_ink + (dyn * 82) / 100;
+    int blk_thr_f = kp_min_i(otsu, l_ink + (dyn * 22) / 100);
+
+    /* Horizontal interior white gutters */
+    int y_w0 = kp_max_i(rim_cap + 8, (H * 8) / 100), y_w1 = H - y_w0;
+    int px0 = kp_max_i(rim_cap + 2, W / 40), px1 = W - px0;
+    int max_wg_h = kp_clamp_i(H / 16, 20, 64);
+    int x_st = kp_max_i(1, (px1 - px0) / 128);
+    int rs_w = -1;
+    for (int y = y_w0; y <= y_w1 && !has_dual_bordered_white_gutter; y++) {
+        int is_wg = 0;
+        if (y < y_w1 && px1 > px0 + 32) {
+            const uint8_t *row = g + (size_t)y * (size_t)W;
+            int bc = 0, tc = 0;
+            for (int x = px0; x < px1; x += x_st) {
+                int mx = W - 1 - x;
+                bc += ((int)row[x] >= white_g_thr) + ((int)row[mx] >= white_g_thr);
+                tc += 2;
+            }
+            if (tc > 0 && bc * 100 >= 86 * tc) is_wg = 1;
+        }
+        if (is_wg) {
+            if (rs_w < 0) rs_w = y;
+        } else if (rs_w >= 0) {
+            int rlen = y - rs_w;
+            if (rlen >= 4 && rlen <= max_wg_h) {
+                int b_lo = kp_has_continuous_border_in_band_u8(g, W, H, px0, kp_max_i(0, rs_w - 6), px1, rs_w, otsu, 0.55, 0);
+                int b_hi = kp_has_continuous_border_in_band_u8(g, W, H, px0, y, px1, kp_min_i(H, y + 6), otsu, 0.55, 0);
+                int solid_blk_flanks = 0;
+                if (b_lo || b_hi) {
+                    int el0 = (det_rim[2] > 0 && det_rim[2] <= rim_cap) ? (det_rim[2] + 2) : 2;
+                    int er1 = W - ((det_rim[3] > 0 && det_rim[3] <= rim_cap) ? (det_rim[3] + 2) : 2);
+                    int ew_c = kp_clamp_i(W / 60, 8, 16);
+                    int el1 = kp_min_i(W / 2, el0 + ew_c);
+                    int er0 = kp_max_i(W / 2, er1 - ew_c);
+                    if (el1 > el0 && er1 > er0) {
+                        int64_t kl = 0, tl = 0, kr = 0, tr = 0;
+                        for (int gy = rs_w; gy < y; gy++) {
+                            const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                            for (int gx = el0; gx < el1; gx++) { kl += ((int)gr[gx] < blk_thr_f); tl++; }
+                            for (int gx = er0; gx < er1; gx++) { kr += ((int)gr[gx] < blk_thr_f); tr++; }
+                        }
+                        if (tl > 0 && tr > 0 && kl * 100LL >= 85LL * tl && kr * 100LL >= 85LL * tr) {
+                            solid_blk_flanks = 1;
+                        }
+                    }
+                }
+                if (!solid_blk_flanks && b_lo && b_hi) {
+                    int oa0 = kp_max_i(0, rs_w - 22), oa1 = kp_max_i(0, rs_w - 6);
+                    int ob0 = kp_min_i(H, y + 6), ob1 = kp_min_i(H, y + 22);
+                    int64_t ka = 0, ta_f = 0, kb = 0, tb_f = 0;
+                    for (int gy = oa0; gy < oa1; gy++) {
+                        const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                        for (int x = px0; x < px1; x += x_st) {
+                            int mx = W - 1 - x;
+                            ka += ((int)gr[x] < blk_thr_f) + ((int)gr[mx] < blk_thr_f);
+                            ta_f += 2;
+                        }
+                    }
+                    for (int gy = ob0; gy < ob1; gy++) {
+                        const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                        for (int x = px0; x < px1; x += x_st) {
+                            int mx = W - 1 - x;
+                            kb += ((int)gr[x] < blk_thr_f) + ((int)gr[mx] < blk_thr_f);
+                            tb_f += 2;
+                        }
+                    }
+                    if (ta_f > 0 && tb_f > 0 && ka * 100LL >= 85LL * ta_f && kb * 100LL >= 85LL * tb_f) {
+                        solid_blk_flanks = 1;
+                    }
+                }
+                if (b_lo && b_hi && !solid_blk_flanks) {
+                    has_interior_white_gutter = 1;
+                    has_dual_bordered_white_gutter = 1;
+                } else if (!has_full_dark_gutter && !solid_blk_flanks && (b_lo || b_hi)) {
+                    int64_t wc = 0, wt = 0, da = 0, ta = 0, db = 0, tb = 0;
+                    for (int gy = rs_w; gy < y; gy++) {
+                        const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                        for (int x = px0; x < px1; x += x_st) {
+                            int mx = W - 1 - x;
+                            wc += ((int)gr[x] >= white_g_thr) + ((int)gr[mx] >= white_g_thr);
+                            wt += 2;
+                        }
+                    }
+                    for (int gy = kp_max_i(0, rs_w - 12); gy < rs_w; gy++) {
+                        const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                        for (int x = px0; x < px1; x += x_st) {
+                            int mx = W - 1 - x;
+                            da += ((int)gr[x] < otsu) + ((int)gr[mx] < otsu);
+                            ta += 2;
+                        }
+                    }
+                    for (int gy = y; gy < kp_min_i(H, y + 12); gy++) {
+                        const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                        for (int x = px0; x < px1; x += x_st) {
+                            int mx = W - 1 - x;
+                            db += ((int)gr[x] < otsu) + ((int)gr[mx] < otsu);
+                            tb += 2;
+                        }
+                    }
+                    if (wt > 0 && ta > 0 && tb > 0
+                        && wc * 100LL >= 92LL * wt
+                        && da * 100LL >= 20LL * ta && db * 100LL >= 20LL * tb) {
+                        has_interior_white_gutter = 1;
+                    }
+                }
+            }
+            rs_w = -1;
+        }
+    }
+
+    /* Vertical interior white gutters */
+    int x_w0 = kp_max_i(rim_cap + 8, (W * 8) / 100), x_w1 = W - x_w0;
+    int py0 = kp_max_i(rim_cap + 2, H / 40), py1 = H - py0;
+    int max_wg_w = kp_clamp_i(W / 16, 20, 64);
+    int y_st = kp_max_i(1, (py1 - py0) / 128);
+    rs_w = -1;
+    for (int x = x_w0; x <= x_w1 && !has_dual_bordered_white_gutter; x++) {
+        int is_wg = 0;
+        if (x < x_w1 && py1 > py0 + 32) {
+            int bc = 0, tc = 0;
+            for (int y = py0; y < py1; y += y_st) {
+                int my = H - 1 - y;
+                bc += ((int)g[(size_t)y * (size_t)W + (size_t)x] >= white_g_thr)
+                    + ((int)g[(size_t)my * (size_t)W + (size_t)x] >= white_g_thr);
+                tc += 2;
+            }
+            if (tc > 0 && bc * 100 >= 86 * tc) is_wg = 1;
+        }
+        if (is_wg) {
+            if (rs_w < 0) rs_w = x;
+        } else if (rs_w >= 0) {
+            int rlen = x - rs_w;
+            if (rlen >= 4 && rlen <= max_wg_w) {
+                int b_lo = kp_has_continuous_border_in_band_u8(g, W, H, kp_max_i(0, rs_w - 6), py0, rs_w, py1, otsu, 0.55, 1);
+                int b_hi = kp_has_continuous_border_in_band_u8(g, W, H, x, py0, kp_min_i(W, x + 6), py1, otsu, 0.55, 1);
+                int solid_blk_flanks = 0;
+                if (b_lo || b_hi) {
+                    int et0 = (det_rim[0] > 0 && det_rim[0] <= rim_cap) ? (det_rim[0] + 2) : 2;
+                    int eb1 = H - ((det_rim[1] > 0 && det_rim[1] <= rim_cap) ? (det_rim[1] + 2) : 2);
+                    int eh_c = kp_clamp_i(H / 60, 8, 16);
+                    int et1 = kp_min_i(H / 2, et0 + eh_c);
+                    int eb0 = kp_max_i(H / 2, eb1 - eh_c);
+                    if (et1 > et0 && eb1 > eb0) {
+                        int64_t kt = 0, tt = 0, kb2 = 0, tb2 = 0;
+                        for (int gy = et0; gy < et1; gy++) {
+                            const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                            for (int gx = rs_w; gx < x; gx++) { kt += ((int)gr[gx] < blk_thr_f); tt++; }
+                        }
+                        for (int gy = eb0; gy < eb1; gy++) {
+                            const uint8_t *gr = g + (size_t)gy * (size_t)W;
+                            for (int gx = rs_w; gx < x; gx++) { kb2 += ((int)gr[gx] < blk_thr_f); tb2++; }
+                        }
+                        if (tt > 0 && tb2 > 0 && kt * 100LL >= 85LL * tt && kb2 * 100LL >= 85LL * tb2) {
+                            solid_blk_flanks = 1;
+                        }
+                    }
+                }
+                if (!solid_blk_flanks && b_lo && b_hi) {
+                    int oa0 = kp_max_i(0, rs_w - 22), oa1 = kp_max_i(0, rs_w - 6);
+                    int ob0 = kp_min_i(W, x + 6), ob1 = kp_min_i(W, x + 22);
+                    int64_t ka = 0, ta_f = 0, kb = 0, tb_f = 0;
+                    for (int gy = py0; gy < py1; gy += y_st) {
+                        int mgy = H - 1 - gy;
+                        const uint8_t *r1 = g + (size_t)gy * (size_t)W;
+                        const uint8_t *r2 = g + (size_t)mgy * (size_t)W;
+                        for (int gx = oa0; gx < oa1; gx++) {
+                            ka += ((int)r1[gx] < blk_thr_f) + ((int)r2[gx] < blk_thr_f);
+                            ta_f += 2;
+                        }
+                        for (int gx = ob0; gx < ob1; gx++) {
+                            kb += ((int)r1[gx] < blk_thr_f) + ((int)r2[gx] < blk_thr_f);
+                            tb_f += 2;
+                        }
+                    }
+                    if (ta_f > 0 && tb_f > 0 && ka * 100LL >= 85LL * ta_f && kb * 100LL >= 85LL * tb_f) {
+                        solid_blk_flanks = 1;
+                    }
+                }
+                if (b_lo && b_hi && !solid_blk_flanks) {
+                    has_interior_white_gutter = 1;
+                    has_dual_bordered_white_gutter = 1;
+                } else if (!has_full_dark_gutter && !solid_blk_flanks && (b_lo || b_hi)) {
+                    int64_t wc = 0, wt = 0, da = 0, ta = 0, db = 0, tb = 0;
+                    for (int gy = py0; gy < py1; gy += y_st) {
+                        int mgy = H - 1 - gy;
+                        const uint8_t *r1 = g + (size_t)gy * (size_t)W;
+                        const uint8_t *r2 = g + (size_t)mgy * (size_t)W;
+                        for (int gx = rs_w; gx < x; gx++) {
+                            wc += ((int)r1[gx] >= white_g_thr) + ((int)r2[gx] >= white_g_thr);
+                            wt += 2;
+                        }
+                        for (int gx = kp_max_i(0, rs_w - 12); gx < rs_w; gx++) {
+                            da += ((int)r1[gx] < otsu) + ((int)r2[gx] < otsu);
+                            ta += 2;
+                        }
+                        for (int gx = x; gx < kp_min_i(W, x + 12); gx++) {
+                            db += ((int)r1[gx] < otsu) + ((int)r2[gx] < otsu);
+                            tb += 2;
+                        }
+                    }
+                    if (wt > 0 && ta > 0 && tb > 0
+                        && wc * 100LL >= 92LL * wt
+                        && da * 100LL >= 20LL * ta && db * 100LL >= 20LL * tb) {
+                        has_interior_white_gutter = 1;
+                    }
+                }
+            }
+            rs_w = -1;
+        }
+    }
+    *out_has_interior_white = has_interior_white_gutter;
+    *out_has_dual_bordered = has_dual_bordered_white_gutter;
+}
+
+/* Record confirmed thin scanner rim thicknesses per side on LIGHT pages. */
+static void kp_phot_record_light_rims(
+    const uint8_t *g, int W, int H, int l_ink, int dyn, int rim_cap,
+    const int det_rim[4], int n_det_rims, int recovered_by_interior_white, kp_photometry_t *out
+) {
+    int moat_thr = l_ink + (dyn * 75) / 100;
+    for (int s = 0; s < 4; s++) {
+        int r_s = det_rim[s];
+        if (r_s <= 0 || r_s > rim_cap) continue;
+        if (out->rim_recovered && (!recovered_by_interior_white || n_det_rims >= 3)) {
+            out->rim_px[s] = r_s;
+            continue;
+        }
+        if (!out->rim_recovered && n_det_rims < 2 && r_s > 2) continue;
+        int pad_p = kp_max_i(r_s + 2, rim_cap);
+        int m_d = 5;
+        int64_t m_ok = 0, m_tot = 0;
+        if (s == 0 || s == 1) {
+            int x0 = kp_clamp_i(pad_p, 0, W / 2), x1 = kp_clamp_i(W - pad_p, x0, W);
+            int y0 = (s == 0) ? (r_s + 1) : kp_max_i(0, H - r_s - 1 - m_d);
+            int y1 = kp_min_i(H, y0 + m_d);
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *row = g + (size_t)y * (size_t)W;
+                for (int x = x0; x < x1; x++) m_ok += ((int)row[x] >= moat_thr);
+            }
+            m_tot = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
+        } else {
+            int y0 = kp_clamp_i(pad_p, 0, H / 2), y1 = kp_clamp_i(H - pad_p, y0, H);
+            int x0 = (s == 2) ? (r_s + 1) : kp_max_i(0, W - r_s - 1 - m_d);
+            int x1 = kp_min_i(W, x0 + m_d);
+            for (int y = y0; y < y1; y++) {
+                const uint8_t *row = g + (size_t)y * (size_t)W;
+                for (int x = x0; x < x1; x++) m_ok += ((int)row[x] >= moat_thr);
+            }
+            m_tot = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
+        }
+        if (m_tot > 0 && m_ok * 100LL >= 92LL * m_tot) {
+            out->rim_px[s] = r_s;
+        }
+    }
+}
+
 /* Analyze page-relative photometry & structural substrate polarity in O(W*H) (one histogram pass). */
 int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *out) {
     if (!g || !out || !valid_dims(W, H)) return -1;
@@ -1821,10 +2389,7 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
     int dyn_raw = q995 - q005;
     int l_ink = q005;
     int l_paper = q995;
-    /* Specular/outer-rim outlier guard (100% affine-invariant!): only skip q005 -> q015 when
-     * the dark outlier sits exclusively on the outer border ring (e.g. thin black scanner rim
-     * on faded newsprint) AND the interior has < 0.15% dark pixels below (q005 + q015)/2 —
-     * NEVER crushing mid-gray screentones on clean white pages with delicate interior line art! */
+    /* Specular/outer-rim outlier guard (100% affine-invariant!) */
     if (dyn_raw >= 24 && (q015 - q005) * 4 >= dyn_raw
         && (q015 - q005) * 100 <= 45 * dyn_raw
         && o25 * 2 < (q005 + q015)
@@ -1841,9 +2406,7 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
             }
             in_area = (int64_t)(W - 2 * rim_m) * (int64_t)(H - 2 * rim_m);
         }
-        if (in_area == 0 || in_dark * 10000LL < 15LL * in_area) {
-            l_ink = q015;
-        }
+        if (in_area == 0 || in_dark * 10000LL < 15LL * in_area) l_ink = q015;
     }
     if (dyn_raw >= 24
         && o_iqr <= kp_max_i(8, (dyn_raw * 8) / 100)
@@ -1855,10 +2418,7 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
     }
     int dyn = l_paper - l_ink;
 
-    /* Thin 1-3px bright outer frame on a DARK page (affine-invariant, exact-D1!):
-     * When inset=1 lands on a 2-3px bright decorative outer frame enclosing a uniformly dark
-     * outer canvas (both ring(3,2) and ring(9,2) solidly dark with low IQR), evaluate the
-     * outer substrate from ring(3,2) instead of the 2px frame so KP_SUBSTRATE_DARK is preserved! */
+    /* Thin 1-3px bright outer frame on a DARK page (affine-invariant, exact-D1!) */
     if (W >= 32 && H >= 32 && dyn >= 24 && (o50 - l_ink) * 100 >= 75 * dyn
         && (q985 - l_ink) * 100 >= 70 * dyn) {
         int32_t h_d3[256], h_d9[256];
@@ -1880,76 +2440,12 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
         }
     }
 
-    int has_inset = 0;
-    int inset_med = o50;
-    int bright_permille = 0;
-    int inset_nonbright_permille = 0;
-    int det_rim[4] = {0, 0, 0, 0};
-    int n_det_rims = 0;
-    int recovered_by_interior_white = 0;
+    int has_inset = 0, inset_med = o50, bright_permille = 0, inset_nonbright_permille = 0;
+    int det_rim[4] = {0, 0, 0, 0}, n_det_rims = 0, recovered_by_interior_white = 0;
     int rim_cap = kp_clamp_i(kp_min_i(W, H) / 80, 4, 16);
     if (W >= 32 && H >= 32 && dyn >= 24) {
         has_inset = 1;
-        /* Measure physical thin dark scanner rim thickness per side [top, bot, left, right] (0..rim_cap).
-         * Require full-edge dark coverage (>= 90% of ENTIRE W or H, plus dark pixels in BOTH outer corner
-         * strips [0..corner_w) and [L-corner_w..L), with corner_w clamped to [6..10] so frayed corners up
-         * to 8px are tolerated while 15px-inset top/bottom 4px panel borders are strictly rejected!). */
-        int corner_w = kp_clamp_i(rim_cap, 6, 10);
-        if (W >= 2 * rim_cap + 16 && H >= 2 * rim_cap + 16) {
-            while (det_rim[0] <= rim_cap) {
-                int cnt = 0, c_l = 0, c_r = 0;
-                const uint8_t *r = g + (size_t)det_rim[0] * (size_t)W;
-                for (int x = 0; x < W; x++) {
-                    if ((int)r[x] < otsu) {
-                        cnt++;
-                        if (x < corner_w) c_l = 1;
-                        if (x >= W - corner_w) c_r = 1;
-                    }
-                }
-                if (cnt * 100 >= 90 * W && c_l && c_r) det_rim[0]++;
-                else break;
-            }
-            while (det_rim[1] <= rim_cap) {
-                int cnt = 0, c_l = 0, c_r = 0;
-                const uint8_t *r = g + (size_t)(H - 1 - det_rim[1]) * (size_t)W;
-                for (int x = 0; x < W; x++) {
-                    if ((int)r[x] < otsu) {
-                        cnt++;
-                        if (x < corner_w) c_l = 1;
-                        if (x >= W - corner_w) c_r = 1;
-                    }
-                }
-                if (cnt * 100 >= 90 * W && c_l && c_r) det_rim[1]++;
-                else break;
-            }
-            while (det_rim[2] <= rim_cap) {
-                int cnt = 0, c_t = 0, c_b = 0;
-                for (int y = 0; y < H; y++) {
-                    if ((int)g[(size_t)y * (size_t)W + (size_t)det_rim[2]] < otsu) {
-                        cnt++;
-                        if (y < corner_w) c_t = 1;
-                        if (y >= H - corner_w) c_b = 1;
-                    }
-                }
-                if (cnt * 100 >= 90 * H && c_t && c_b) det_rim[2]++;
-                else break;
-            }
-            while (det_rim[3] <= rim_cap) {
-                int cnt = 0, c_t = 0, c_b = 0;
-                for (int y = 0; y < H; y++) {
-                    if ((int)g[(size_t)y * (size_t)W + (size_t)(W - 1 - det_rim[3])] < otsu) {
-                        cnt++;
-                        if (y < corner_w) c_t = 1;
-                        if (y >= H - corner_w) c_b = 1;
-                    }
-                }
-                if (cnt * 100 >= 90 * H && c_t && c_b) det_rim[3]++;
-                else break;
-            }
-        }
-        for (int s = 0; s < 4; s++) {
-            if (det_rim[s] > 0 && det_rim[s] <= rim_cap) n_det_rims++;
-        }
+        n_det_rims = kp_phot_measure_dark_rims(g, W, H, otsu, rim_cap, det_rim);
 
         int bright_thr = l_ink + (dyn * 88) / 100;
         int nb_thr = l_ink + (dyn * 65) / 100;
@@ -1957,458 +2453,34 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
         for (int v = bright_thr; v < 256; v++) b_cnt += h_all[v];
         bright_permille = (int)((b_cnt * 1000LL) / kp_max_i64(1, total));
 
-        /* Adaptive rim-hugging 4-side inset sampling (exact D1-symmetric!):
-         * Samples each side immediately inside its detected thin dark rim (depth = r_s + 2, 3px band),
-         * or falls back to m_def = clamp(min(W,H)/40, 8, 28) if no thin rim is present. */
-        int m_def = kp_clamp_i(kp_min_i(W, H) / 40, 8, 28);
-        int s_nb[4] = {1000, 1000, 1000, 1000};
         int32_t sh_in[4][256];
-        int64_t st_in[4] = {0, 0, 0, 0};
-        for (int s = 0; s < 4; s++) {
-            memset(sh_in[s], 0, sizeof(sh_in[s]));
-            int d_s = (det_rim[s] > 0 && det_rim[s] <= rim_cap) ? (det_rim[s] + 2)
-                    : ((det_rim[s] > rim_cap) ? (rim_cap + 1) : m_def);
-            int thick = 3;
-            int pad_p = (det_rim[s] > 0 && det_rim[s] <= rim_cap) ? kp_max_i(d_s + 2, rim_cap)
-                      : ((det_rim[s] > rim_cap) ? (rim_cap + 1) : m_def);
-            if (s == 0 || s == 1) {
-                int x0 = kp_clamp_i(pad_p, 0, W / 2);
-                int x1 = kp_clamp_i(W - pad_p, x0, W);
-                int y0 = (s == 0) ? kp_clamp_i(d_s, 0, H - 1) : kp_clamp_i(H - d_s - thick, 0, H - 1);
-                int y1 = kp_clamp_i(y0 + thick, y0, H);
-                for (int y = y0; y < y1; y++) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    for (int x = x0; x < x1; x++) sh_in[s][row[x]]++;
-                }
-                st_in[s] = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
-            } else {
-                int y0 = kp_clamp_i(pad_p, 0, H / 2);
-                int y1 = kp_clamp_i(H - pad_p, y0, H);
-                int x0 = (s == 2) ? kp_clamp_i(d_s, 0, W - 1) : kp_clamp_i(W - d_s - thick, 0, W - 1);
-                int x1 = kp_clamp_i(x0 + thick, x0, W);
-                for (int y = y0; y < y1; y++) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    for (int x = x0; x < x1; x++) sh_in[s][row[x]]++;
-                }
-                st_in[s] = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
-            }
-            if (st_in[s] > 0) {
-                int64_t nb_s = 0;
-                for (int v = 0; v < nb_thr && v < 256; v++) nb_s += sh_in[s][v];
-                s_nb[s] = (int)((nb_s * 1000LL) / st_in[s]);
-            }
-        }
-        int ord[4] = {0, 1, 2, 3};
-        for (int a = 0; a < 3; a++) {
-            for (int b = a + 1; b < 4; b++) {
-                if (s_nb[ord[b]] < s_nb[ord[a]]) { int tmp_o = ord[a]; ord[a] = ord[b]; ord[b] = tmp_o; }
-            }
-        }
-
-        /* Compute 4-side peeled-ring median (exact D1-symmetric!) */
-        int32_t h_all_in[256];
-        memset(h_all_in, 0, sizeof(h_all_in));
-        int64_t tot_all_in = 0;
-        for (int s = 0; s < 4; s++) {
-            for (int v = 0; v < 256; v++) h_all_in[v] += sh_in[s][v];
-            tot_all_in += st_in[s];
-        }
-        int r_inner_med = (tot_all_in > 0)
-            ? kp_round_half_even_d(kp_hist_percentile_d(h_all_in, 256, tot_all_in, 50.0)) : o50;
-
+        int64_t st_in[4];
+        int s_nb[4], ord[4];
+        int r_inner_med = kp_phot_sample_inset_sides(
+            g, W, H, rim_cap, det_rim, nb_thr, o50, sh_in, st_in, s_nb, ord
+        );
         int outer_is_dark_cand = ((o50 - l_ink) * 100 < 20 * dyn && o50 < otsu);
+        int has_full_dark_gutter = outer_is_dark_cand
+            ? kp_phot_has_full_dark_gutter(g, W, H, l_ink, dyn, otsu, rim_cap) : 0;
 
-        /* Always-run edge-to-edge interior black-gutter detector whenever outer ring is dark
-         * (covers pad=0/2/4 trimmed black-gutter pages & off-center gutters in [5%..95%] while
-         * rejecting white-margin scanner-rim pages via strict near-edge dark check + dual-flank check!). */
-        int has_full_dark_gutter = 0;
-        if (outer_is_dark_cand && W >= 64 && H >= 64) {
-            int dark_g_thr = kp_min_i(otsu, l_ink + (dyn * 22) / 100);
-            int flank_bright_thr = l_ink + (dyn * 35) / 100;
-            int y_s = kp_max_i(rim_cap + 2, (H * 5) / 100), y_e = H - y_s;
-            int max_dg_h = kp_max_i(80, H / 8);
-            int x_step = kp_max_i(1, W / 128);
-            int ec_w = kp_clamp_i(rim_cap + 4, 8, kp_min_i(W / 10, 20));
-            int run_s = -1;
-            for (int y = y_s; y <= y_e && !has_full_dark_gutter; y++) {
-                int is_dg = 0;
-                if (y < y_e) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    int d = 0, t_c = 0, dl = 0, dr = 0;
-                    for (int x = 0; x < W; x += x_step) {
-                        int mx = W - 1 - x;
-                        d += ((int)row[x] < dark_g_thr) + ((int)row[mx] < dark_g_thr);
-                        t_c += 2;
-                    }
-                    if (t_c > 0 && d * 100 >= 68 * t_c) {
-                        for (int x = 0; x < ec_w; x++) {
-                            dl += ((int)row[x] < dark_g_thr);
-                            dr += ((int)row[W - 1 - x] < dark_g_thr);
-                        }
-                        if (dl * 100 >= 90 * ec_w && dr * 100 >= 90 * ec_w) is_dg = 1;
-                    }
-                }
-                if (is_dg) {
-                    if (run_s < 0) run_s = y;
-                } else if (run_s >= 0) {
-                    int rlen = y - run_s;
-                    if (rlen >= 8 && rlen <= max_dg_h) {
-                        int fa0 = kp_max_i(0, run_s - 12), fa1 = run_s;
-                        int fb0 = y, fb1 = kp_min_i(H, y + 12);
-                        int64_t ba = 0, ta = 0, bb = 0, tb = 0;
-                        int fx0 = kp_max_i(ec_w, W / 20), fx1 = W - fx0;
-                        for (int fy = fa0; fy < fa1; fy++) {
-                            const uint8_t *fr = g + (size_t)fy * (size_t)W;
-                            for (int fx = fx0; fx < fx1; fx += x_step) {
-                                int mfx = W - 1 - fx;
-                                ba += ((int)fr[fx] >= flank_bright_thr) + ((int)fr[mfx] >= flank_bright_thr);
-                                ta += 2;
-                            }
-                        }
-                        for (int fy = fb0; fy < fb1; fy++) {
-                            const uint8_t *fr = g + (size_t)fy * (size_t)W;
-                            for (int fx = fx0; fx < fx1; fx += x_step) {
-                                int mfx = W - 1 - fx;
-                                bb += ((int)fr[fx] >= flank_bright_thr) + ((int)fr[mfx] >= flank_bright_thr);
-                                tb += 2;
-                            }
-                        }
-                        if (ta > 0 && tb > 0 && ba * 100LL >= 25LL * ta && bb * 100LL >= 25LL * tb) {
-                            has_full_dark_gutter = 1;
-                        }
-                    }
-                    run_s = -1;
-                }
-            }
-
-            int x_s = kp_max_i(rim_cap + 2, (W * 5) / 100), x_e = W - x_s;
-            int max_dg_w = kp_max_i(80, W / 8);
-            int y_step = kp_max_i(1, H / 128);
-            int ec_h = kp_clamp_i(rim_cap + 4, 8, kp_min_i(H / 10, 20));
-            run_s = -1;
-            for (int x = x_s; x <= x_e && !has_full_dark_gutter; x++) {
-                int is_dg = 0;
-                if (x < x_e) {
-                    int d = 0, t_c = 0, dt = 0, db = 0;
-                    for (int y = 0; y < H; y += y_step) {
-                        int my = H - 1 - y;
-                        d += ((int)g[(size_t)y * (size_t)W + (size_t)x] < dark_g_thr)
-                           + ((int)g[(size_t)my * (size_t)W + (size_t)x] < dark_g_thr);
-                        t_c += 2;
-                    }
-                    if (t_c > 0 && d * 100 >= 68 * t_c) {
-                        for (int y = 0; y < ec_h; y++) {
-                            dt += ((int)g[(size_t)y * (size_t)W + (size_t)x] < dark_g_thr);
-                            db += ((int)g[(size_t)(H - 1 - y) * (size_t)W + (size_t)x] < dark_g_thr);
-                        }
-                        if (dt * 100 >= 90 * ec_h && db * 100 >= 90 * ec_h) is_dg = 1;
-                    }
-                }
-                if (is_dg) {
-                    if (run_s < 0) run_s = x;
-                } else if (run_s >= 0) {
-                    int rlen = x - run_s;
-                    if (rlen >= 8 && rlen <= max_dg_w) {
-                        int fa0 = kp_max_i(0, run_s - 12), fa1 = run_s;
-                        int fb0 = x, fb1 = kp_min_i(W, x + 12);
-                        int64_t ba = 0, ta = 0, bb = 0, tb = 0;
-                        int fy0 = kp_max_i(ec_h, H / 20), fy1 = H - fy0;
-                        for (int fy = fy0; fy < fy1; fy += y_step) {
-                            int mfy = H - 1 - fy;
-                            const uint8_t *r1 = g + (size_t)fy * (size_t)W;
-                            const uint8_t *r2 = g + (size_t)mfy * (size_t)W;
-                            for (int fx = fa0; fx < fa1; fx++) {
-                                ba += ((int)r1[fx] >= flank_bright_thr) + ((int)r2[fx] >= flank_bright_thr);
-                                ta += 2;
-                            }
-                            for (int fx = fb0; fx < fb1; fx++) {
-                                bb += ((int)r1[fx] >= flank_bright_thr) + ((int)r2[fx] >= flank_bright_thr);
-                                tb += 2;
-                            }
-                        }
-                        if (ta > 0 && tb > 0 && ba * 100LL >= 25LL * ta && bb * 100LL >= 25LL * tb) {
-                            has_full_dark_gutter = 1;
-                        }
-                    }
-                    run_s = -1;
-                }
-            }
-        }
-
-        /* Check ALL sides for a genuine bounded white outer margin (>= 10px wide, terminating at
-         * panel art within 25%) with exact D1 symmetry (allows det_rim[s] == 0 so asym4px works!). */
-        int bounded_mask = 0;
-        int min_b_nb = 1001;
+        int bounded_mask = 0, min_b_nb = 1001;
         if (!has_full_dark_gutter && s_nb[ord[2]] >= 30 && r_inner_med > otsu) {
-            for (int s = 0; s < 4; s++) {
-                if (s_nb[s] >= 15 || det_rim[s] > rim_cap) continue;
-                int lim = ((s < 2) ? H : W) / 4;
-                int d0 = (det_rim[s] > 0) ? (det_rim[s] + 2) : 2;
-                if (lim <= d0 + 12) continue;
-                int clean_w = 0, hit_art = 0;
-                int p0 = kp_max_i(d0 + 2, rim_cap);
-                int p1 = ((s < 2) ? W : H) - p0;
-                int step_p = kp_max_i(1, (p1 - p0) / 128);
-                for (int d = d0; d < lim; d++) {
-                    int dark_c = 0, tot_c = 0;
-                    if (s == 0 || s == 1) {
-                        int y = (s == 0) ? d : (H - 1 - d);
-                        const uint8_t *row = g + (size_t)y * (size_t)W;
-                        for (int x = p0; x < p1; x += step_p) {
-                            int mx = W - 1 - x;
-                            dark_c += ((int)row[x] < nb_thr) + ((int)row[mx] < nb_thr);
-                            tot_c += 2;
-                        }
-                    } else {
-                        int x = (s == 2) ? d : (W - 1 - d);
-                        for (int y = p0; y < p1; y += step_p) {
-                            int my = H - 1 - y;
-                            dark_c += ((int)g[(size_t)y * (size_t)W + (size_t)x] < nb_thr)
-                                    + ((int)g[(size_t)my * (size_t)W + (size_t)x] < nb_thr);
-                            tot_c += 2;
-                        }
-                    }
-                    if (tot_c > 0 && dark_c * 100 >= 12 * tot_c) {
-                        hit_art = 1;
-                        break;
-                    }
-                    if (tot_c > 0 && dark_c * 100 <= 5 * tot_c) clean_w++;
-                }
-                if (hit_art && clean_w >= 10) {
-                    bounded_mask |= (1 << s);
-                    if (s_nb[s] < min_b_nb) min_b_nb = s_nb[s];
-                }
-            }
+            bounded_mask = kp_phot_detect_bounded_white_margins(
+                g, W, H, rim_cap, det_rim, s_nb, nb_thr, &min_b_nb
+            );
         }
 
-        /* Symmetric interior white-gutter recovery: rescues full-bleed white-gutter pages whose dark
-         * artwork touches 3-4 page edges (or sits inside a 4-sided scanner rim) so o50 is dark,
-         * while strictly refusing night-sky splashes and ALL black-gutter pages!
-         * Note: a dual-bordered white gutter (b_lo && b_hi, 4..64px pure white flanked by thin borders)
-         * overrides a spurious dark-art band inside a dark panel (e.g. dark artwork flanking a dual-bordered white gutter)! */
-        int has_interior_white_gutter = 0;
-        int has_dual_bordered_white_gutter = 0;
+        int has_interior_white_gutter = 0, has_dual_bordered_white_gutter = 0;
         if (outer_is_dark_cand
             && s_nb[ord[2]] >= 30 && !(s_nb[ord[1]] < 30 && r_inner_med > otsu) && bounded_mask == 0
             && bright_permille >= 60 && W >= 128 && H >= 128) {
-            int white_g_thr = l_ink + (dyn * 82) / 100;
-            /* Horizontal interior white gutters */
-            int y_w0 = kp_max_i(rim_cap + 8, (H * 8) / 100), y_w1 = H - y_w0;
-            int px0 = kp_max_i(rim_cap + 2, W / 40), px1 = W - px0;
-            int max_wg_h = kp_clamp_i(H / 16, 20, 64);
-            int x_st = kp_max_i(1, (px1 - px0) / 128);
-            int rs_w = -1;
-            for (int y = y_w0; y <= y_w1 && !has_dual_bordered_white_gutter; y++) {
-                int is_wg = 0;
-                if (y < y_w1 && px1 > px0 + 32) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    int bc = 0, tc = 0;
-                    for (int x = px0; x < px1; x += x_st) {
-                        int mx = W - 1 - x;
-                        bc += ((int)row[x] >= white_g_thr) + ((int)row[mx] >= white_g_thr);
-                        tc += 2;
-                    }
-                    if (tc > 0 && bc * 100 >= 86 * tc) is_wg = 1;
-                }
-                if (is_wg) {
-                    if (rs_w < 0) rs_w = y;
-                } else if (rs_w >= 0) {
-                    int rlen = y - rs_w;
-                    if (rlen >= 4 && rlen <= max_wg_h) {
-                        int b_lo = kp_has_continuous_border_in_band_u8(g, W, H, px0, kp_max_i(0, rs_w - 6), px1, rs_w, otsu, 0.55, 0);
-                        int b_hi = kp_has_continuous_border_in_band_u8(g, W, H, px0, y, px1, kp_min_i(H, y + 6), otsu, 0.55, 0);
-                        /* Reject narrow bright panels/stripes inset inside solid black canvas:
-                         * (1) If BOTH outer bands [rs_w-22..rs_w-6) and [y+6..y+22) are >= 85% solid dark; OR
-                         * (2) If BOTH left & right outer page margins along [rs_w..y) (inside any thin rim)
-                         *     are >= 85% solid dark (a real full-bleed white gutter exits to page edges!). */
-                        int solid_blk_flanks = 0;
-                        int blk_thr_f = kp_min_i(otsu, l_ink + (dyn * 22) / 100);
-                        if (b_lo || b_hi) {
-                            int el0 = (det_rim[2] > 0 && det_rim[2] <= rim_cap) ? (det_rim[2] + 2) : 2;
-                            int er1 = W - ((det_rim[3] > 0 && det_rim[3] <= rim_cap) ? (det_rim[3] + 2) : 2);
-                            int ew_c = kp_clamp_i(W / 60, 8, 16);
-                            int el1 = kp_min_i(W / 2, el0 + ew_c);
-                            int er0 = kp_max_i(W / 2, er1 - ew_c);
-                            if (el1 > el0 && er1 > er0) {
-                                int64_t kl = 0, tl = 0, kr = 0, tr = 0;
-                                for (int gy = rs_w; gy < y; gy++) {
-                                    const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                    for (int gx = el0; gx < el1; gx++) { kl += ((int)gr[gx] < blk_thr_f); tl++; }
-                                    for (int gx = er0; gx < er1; gx++) { kr += ((int)gr[gx] < blk_thr_f); tr++; }
-                                }
-                                if (tl > 0 && tr > 0 && kl * 100LL >= 85LL * tl && kr * 100LL >= 85LL * tr) {
-                                    solid_blk_flanks = 1;
-                                }
-                            }
-                        }
-                        if (!solid_blk_flanks && b_lo && b_hi) {
-                            int oa0 = kp_max_i(0, rs_w - 22), oa1 = kp_max_i(0, rs_w - 6);
-                            int ob0 = kp_min_i(H, y + 6), ob1 = kp_min_i(H, y + 22);
-                            int64_t ka = 0, ta_f = 0, kb = 0, tb_f = 0;
-                            for (int gy = oa0; gy < oa1; gy++) {
-                                const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                for (int x = px0; x < px1; x += x_st) {
-                                    int mx = W - 1 - x;
-                                    ka += ((int)gr[x] < blk_thr_f) + ((int)gr[mx] < blk_thr_f);
-                                    ta_f += 2;
-                                }
-                            }
-                            for (int gy = ob0; gy < ob1; gy++) {
-                                const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                for (int x = px0; x < px1; x += x_st) {
-                                    int mx = W - 1 - x;
-                                    kb += ((int)gr[x] < blk_thr_f) + ((int)gr[mx] < blk_thr_f);
-                                    tb_f += 2;
-                                }
-                            }
-                            if (ta_f > 0 && tb_f > 0 && ka * 100LL >= 85LL * ta_f && kb * 100LL >= 85LL * tb_f) {
-                                solid_blk_flanks = 1;
-                            }
-                        }
-                        if (b_lo && b_hi && !solid_blk_flanks) {
-                            has_interior_white_gutter = 1;
-                            has_dual_bordered_white_gutter = 1;
-                        } else if (!has_full_dark_gutter && !solid_blk_flanks && (b_lo || b_hi)) {
-                            int64_t wc = 0, wt = 0, da = 0, ta = 0, db = 0, tb = 0;
-                            for (int gy = rs_w; gy < y; gy++) {
-                                const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                for (int x = px0; x < px1; x += x_st) {
-                                    int mx = W - 1 - x;
-                                    wc += ((int)gr[x] >= white_g_thr) + ((int)gr[mx] >= white_g_thr);
-                                    wt += 2;
-                                }
-                            }
-                            for (int gy = kp_max_i(0, rs_w - 12); gy < rs_w; gy++) {
-                                const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                for (int x = px0; x < px1; x += x_st) {
-                                    int mx = W - 1 - x;
-                                    da += ((int)gr[x] < otsu) + ((int)gr[mx] < otsu);
-                                    ta += 2;
-                                }
-                            }
-                            for (int gy = y; gy < kp_min_i(H, y + 12); gy++) {
-                                const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                for (int x = px0; x < px1; x += x_st) {
-                                    int mx = W - 1 - x;
-                                    db += ((int)gr[x] < otsu) + ((int)gr[mx] < otsu);
-                                    tb += 2;
-                                }
-                            }
-                            if (wt > 0 && ta > 0 && tb > 0
-                                && wc * 100LL >= 92LL * wt
-                                && da * 100LL >= 20LL * ta && db * 100LL >= 20LL * tb) {
-                                has_interior_white_gutter = 1;
-                            }
-                        }
-                    }
-                    rs_w = -1;
-                }
-            }
-            /* Vertical interior white gutters */
-            int x_w0 = kp_max_i(rim_cap + 8, (W * 8) / 100), x_w1 = W - x_w0;
-            int py0 = kp_max_i(rim_cap + 2, H / 40), py1 = H - py0;
-            int max_wg_w = kp_clamp_i(W / 16, 20, 64);
-            int y_st = kp_max_i(1, (py1 - py0) / 128);
-            rs_w = -1;
-            for (int x = x_w0; x <= x_w1 && !has_dual_bordered_white_gutter; x++) {
-                int is_wg = 0;
-                if (x < x_w1 && py1 > py0 + 32) {
-                    int bc = 0, tc = 0;
-                    for (int y = py0; y < py1; y += y_st) {
-                        int my = H - 1 - y;
-                        bc += ((int)g[(size_t)y * (size_t)W + (size_t)x] >= white_g_thr)
-                            + ((int)g[(size_t)my * (size_t)W + (size_t)x] >= white_g_thr);
-                        tc += 2;
-                    }
-                    if (tc > 0 && bc * 100 >= 86 * tc) is_wg = 1;
-                }
-                if (is_wg) {
-                    if (rs_w < 0) rs_w = x;
-                } else if (rs_w >= 0) {
-                    int rlen = x - rs_w;
-                    if (rlen >= 4 && rlen <= max_wg_w) {
-                        int b_lo = kp_has_continuous_border_in_band_u8(g, W, H, kp_max_i(0, rs_w - 6), py0, rs_w, py1, otsu, 0.55, 1);
-                        int b_hi = kp_has_continuous_border_in_band_u8(g, W, H, x, py0, kp_min_i(W, x + 6), py1, otsu, 0.55, 1);
-                        int solid_blk_flanks = 0;
-                        int blk_thr_f = kp_min_i(otsu, l_ink + (dyn * 22) / 100);
-                        if (b_lo || b_hi) {
-                            int et0 = (det_rim[0] > 0 && det_rim[0] <= rim_cap) ? (det_rim[0] + 2) : 2;
-                            int eb1 = H - ((det_rim[1] > 0 && det_rim[1] <= rim_cap) ? (det_rim[1] + 2) : 2);
-                            int eh_c = kp_clamp_i(H / 60, 8, 16);
-                            int et1 = kp_min_i(H / 2, et0 + eh_c);
-                            int eb0 = kp_max_i(H / 2, eb1 - eh_c);
-                            if (et1 > et0 && eb1 > eb0) {
-                                int64_t kt = 0, tt = 0, kb2 = 0, tb2 = 0;
-                                for (int gy = et0; gy < et1; gy++) {
-                                    const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                    for (int gx = rs_w; gx < x; gx++) { kt += ((int)gr[gx] < blk_thr_f); tt++; }
-                                }
-                                for (int gy = eb0; gy < eb1; gy++) {
-                                    const uint8_t *gr = g + (size_t)gy * (size_t)W;
-                                    for (int gx = rs_w; gx < x; gx++) { kb2 += ((int)gr[gx] < blk_thr_f); tb2++; }
-                                }
-                                if (tt > 0 && tb2 > 0 && kt * 100LL >= 85LL * tt && kb2 * 100LL >= 85LL * tb2) {
-                                    solid_blk_flanks = 1;
-                                }
-                            }
-                        }
-                        if (!solid_blk_flanks && b_lo && b_hi) {
-                            int oa0 = kp_max_i(0, rs_w - 22), oa1 = kp_max_i(0, rs_w - 6);
-                            int ob0 = kp_min_i(W, x + 6), ob1 = kp_min_i(W, x + 22);
-                            int64_t ka = 0, ta_f = 0, kb = 0, tb_f = 0;
-                            for (int gy = py0; gy < py1; gy += y_st) {
-                                int mgy = H - 1 - gy;
-                                const uint8_t *r1 = g + (size_t)gy * (size_t)W;
-                                const uint8_t *r2 = g + (size_t)mgy * (size_t)W;
-                                for (int gx = oa0; gx < oa1; gx++) {
-                                    ka += ((int)r1[gx] < blk_thr_f) + ((int)r2[gx] < blk_thr_f);
-                                    ta_f += 2;
-                                }
-                                for (int gx = ob0; gx < ob1; gx++) {
-                                    kb += ((int)r1[gx] < blk_thr_f) + ((int)r2[gx] < blk_thr_f);
-                                    tb_f += 2;
-                                }
-                            }
-                            if (ta_f > 0 && tb_f > 0 && ka * 100LL >= 85LL * ta_f && kb * 100LL >= 85LL * tb_f) {
-                                solid_blk_flanks = 1;
-                            }
-                        }
-                        if (b_lo && b_hi && !solid_blk_flanks) {
-                            has_interior_white_gutter = 1;
-                            has_dual_bordered_white_gutter = 1;
-                        } else if (!has_full_dark_gutter && !solid_blk_flanks && (b_lo || b_hi)) {
-                            int64_t wc = 0, wt = 0, da = 0, ta = 0, db = 0, tb = 0;
-                            for (int gy = py0; gy < py1; gy += y_st) {
-                                int mgy = H - 1 - gy;
-                                const uint8_t *r1 = g + (size_t)gy * (size_t)W;
-                                const uint8_t *r2 = g + (size_t)mgy * (size_t)W;
-                                for (int gx = rs_w; gx < x; gx++) {
-                                    wc += ((int)r1[gx] >= white_g_thr) + ((int)r2[gx] >= white_g_thr);
-                                    wt += 2;
-                                }
-                                for (int gx = kp_max_i(0, rs_w - 12); gx < rs_w; gx++) {
-                                    da += ((int)r1[gx] < otsu) + ((int)r2[gx] < otsu);
-                                    ta += 2;
-                                }
-                                for (int gx = x; gx < kp_min_i(W, x + 12); gx++) {
-                                    db += ((int)r1[gx] < otsu) + ((int)r2[gx] < otsu);
-                                    tb += 2;
-                                }
-                            }
-                            if (wt > 0 && ta > 0 && tb > 0
-                                && wc * 100LL >= 92LL * wt
-                                && da * 100LL >= 20LL * ta && db * 100LL >= 20LL * tb) {
-                                has_interior_white_gutter = 1;
-                            }
-                        }
-                    }
-                    rs_w = -1;
-                }
-            }
+            kp_phot_detect_interior_white_gutters(
+                g, W, H, l_ink, dyn, otsu, rim_cap, det_rim, has_full_dark_gutter,
+                &has_interior_white_gutter, &has_dual_bordered_white_gutter
+            );
         }
 
-        /* Exact D1-symmetric level-set side pooling (zero tie-breaking bias between Left & Right!):
-         * pools ALL sides whose s_nb[s] <= selected threshold, or ALL bounded sides achieving min_b_nb! */
+        /* Exact D1-symmetric level-set side pooling */
         int pool_mask = 0;
         if (has_full_dark_gutter && !has_dual_bordered_white_gutter) {
             inset_nonbright_permille = 1000;
@@ -2417,7 +2489,6 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
             recovered_by_interior_white = 1;
             inset_nonbright_permille = 0;
             inset_med = l_paper;
-            pool_mask = 0;
         } else if (s_nb[ord[2]] < 30) {
             int thr_nb = s_nb[ord[2]];
             inset_nonbright_permille = thr_nb;
@@ -2435,7 +2506,6 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
             recovered_by_interior_white = 1;
             inset_nonbright_permille = 0;
             inset_med = l_paper;
-            pool_mask = 0;
         } else {
             int thr_nb = s_nb[ord[2]];
             inset_nonbright_permille = thr_nb;
@@ -2470,63 +2540,17 @@ int kp_analyze_photometry_u8(const uint8_t *g, int W, int H, kp_photometry_t *ou
     out->inset_med = inset_med;
     out->inset_nonbright_permille = inset_nonbright_permille;
     out->rim_recovered = (sk == KP_SUBSTRATE_LIGHT && dyn >= 24 && (o50 - l_ink) * 100 < 20 * dyn && o50 < otsu) ? 1 : 0;
-    /* Record confirmed thin scanner rim thicknesses per side on LIGHT pages:
-     * - 4-sided rim_recovered (when not purely interior-white-recovered without >= 3 rimmed sides)
-     * - asymmetric 2-3-sided flatbed shadows (or 1-2px single-side scan hairlines) backed by a clean
-     *   >= 92% bright white paper margin (preserves real 1-sided 4px edge-bleed panel frames & sky!). */
     if (sk == KP_SUBSTRATE_LIGHT && W >= 64 && H >= 64 && dyn >= 24) {
-        int moat_thr = l_ink + (dyn * 75) / 100;
-        for (int s = 0; s < 4; s++) {
-            int r_s = det_rim[s];
-            if (r_s <= 0 || r_s > rim_cap) continue;
-            if (out->rim_recovered && (!recovered_by_interior_white || n_det_rims >= 3)) {
-                out->rim_px[s] = r_s;
-                continue;
-            }
-            if (!out->rim_recovered && n_det_rims < 2 && r_s > 2) continue;
-            int pad_p = kp_max_i(r_s + 2, rim_cap);
-            int m_d = 5;
-            int64_t m_ok = 0, m_tot = 0;
-            if (s == 0 || s == 1) {
-                int x0 = kp_clamp_i(pad_p, 0, W / 2), x1 = kp_clamp_i(W - pad_p, x0, W);
-                int y0 = (s == 0) ? (r_s + 1) : kp_max_i(0, H - r_s - 1 - m_d);
-                int y1 = kp_min_i(H, y0 + m_d);
-                for (int y = y0; y < y1; y++) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    for (int x = x0; x < x1; x++) m_ok += ((int)row[x] >= moat_thr);
-                }
-                m_tot = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
-            } else {
-                int y0 = kp_clamp_i(pad_p, 0, H / 2), y1 = kp_clamp_i(H - pad_p, y0, H);
-                int x0 = (s == 2) ? (r_s + 1) : kp_max_i(0, W - r_s - 1 - m_d);
-                int x1 = kp_min_i(W, x0 + m_d);
-                for (int y = y0; y < y1; y++) {
-                    const uint8_t *row = g + (size_t)y * (size_t)W;
-                    for (int x = x0; x < x1; x++) m_ok += ((int)row[x] >= moat_thr);
-                }
-                m_tot = (int64_t)(y1 - y0) * (int64_t)(x1 - x0);
-            }
-            if (m_tot > 0 && m_ok * 100LL >= 92LL * m_tot) {
-                out->rim_px[s] = r_s;
-            }
-        }
+        kp_phot_record_light_rims(g, W, H, l_ink, dyn, rim_cap, det_rim, n_det_rims, recovered_by_interior_white, out);
     }
     out->substrate_kind = sk;
-    if (sk == KP_SUBSTRATE_FLAT) {
-        out->bg_val = (o50 < 128) ? 0 : 255;
-    } else {
-        out->bg_val = (sk == KP_SUBSTRATE_DARK) ? 0 : 255;
-    }
+    out->bg_val = (sk == KP_SUBSTRATE_FLAT) ? ((o50 < 128) ? 0 : 255)
+                : ((sk == KP_SUBSTRATE_DARK) ? 0 : 255);
 
-    /* Check smooth outer illumination ramp ONLY on non-dark pages (never distorts dark night art) */
     if (sk != KP_SUBSTRATE_DARK && sk != KP_SUBSTRATE_FLAT) {
         kp_fit_outer_illumination_plane(g, W, H, l_ink, dyn_raw, otsu, out);
     }
 
-    /* Canonicalization LUT: zero-copy fast path on already-clean digital scans (l_ink<=12 && l_paper>=242,
-     * or dark substrates already spanning [<=24 .. >=215] so shaded dark fills are never crushed below ink floor!),
-     * handles low-contrast vintage newsprint (dyn>=56 with l_paper>=120, or >=140 on dark substrates),
-     * while strictly refusing to amplify dark-on-dark charcoal/night covers! */
     int min_paper_stretch = (sk == KP_SUBSTRATE_DARK) ? 140 : 120;
     int can_stretch = (dyn >= 56 && l_paper >= min_paper_stretch);
     int dark_already_clean = (sk == KP_SUBSTRATE_DARK && l_ink <= 24 && l_paper >= 215);

@@ -9,9 +9,9 @@ extern "C" {
 #endif
 
 #define KOMAPRESS_VERSION_MAJOR 4
-#define KOMAPRESS_VERSION_MINOR 0
-#define KOMAPRESS_VERSION_PATCH 2
-#define KOMAPRESS_VERSION_STRING "4.0.2"
+#define KOMAPRESS_VERSION_MINOR 1
+#define KOMAPRESS_VERSION_PATCH 0
+#define KOMAPRESS_VERSION_STRING "4.1.0"
 
 #define KOMAPRESS_MAX_DIM 32768
 
@@ -1165,6 +1165,17 @@ KP_API int kp_rtmdet_upsample_logits_sigmoid_f32(
     int stride,
     float *out_probs
 );
+/* Fast-120 ONNX protobuf trimmer: rewires RTMDet-Ins's `masks` output directly from
+ * `/Reshape_33` (120x120 logits) and drops the 960x960 `/Resize` + `/Sigmoid` tail.
+ * Sets *out_patched=1 and allocates *out_bytes (caller frees with kp_free_buf) on rewrite,
+ * or sets *out_patched=0 (*out_bytes=NULL, *out_len=0) when graph does not match. */
+KP_API int kp_rtmdet_rewrite_fast120_onnx(
+    const uint8_t *in_bytes,
+    size_t in_len,
+    uint8_t **out_bytes,
+    size_t *out_len,
+    int *out_patched
+);
 
 KP_API kp_rtmdet_t *kp_rtmdet_create(
     const char *model_path,
@@ -1203,7 +1214,18 @@ typedef struct kp_blob_list_t {
     int64_t data_len;
 } kp_blob_list_t;
 
+typedef struct kp_canvas_list_t {
+    int32_t count;
+    int32_t *widths;
+    int32_t *heights;
+    int32_t *rots;
+    int64_t *offsets;
+    uint8_t *data;
+    int64_t data_len;
+} kp_canvas_list_t;
+
 KP_API void kp_blob_list_free(kp_blob_list_t *list);
+KP_API void kp_canvas_list_free(kp_canvas_list_t *list);
 KP_API int kp_natural_compare(const char *a, const char *b);
 KP_API int kp_decode_image_mem_to_gray(
     const uint8_t *data,
@@ -1230,6 +1252,14 @@ KP_API int kp_encode_chapter_cached(
     int is_first_chapter,
     kp_blob_list_t *out_blobs
 );
+KP_API int kp_encode_chapter_canvases(
+    const char *source_path,
+    const kp_config_t *cfg,
+    kp_rtmdet_t *det,
+    int workers,
+    int is_first_chapter,
+    kp_canvas_list_t *out_canvases
+);
 KP_API int kp_xtc_build_file(
     const char *output_path,
     const char *title,
@@ -1241,6 +1271,42 @@ KP_API int kp_xtc_build_file(
     int n_chapters,
     const uint8_t *const *page_blobs,
     const int *page_sizes,
+    const int *page_rots,
+    int n_pages,
+    const kp_config_t *cfg,
+    int *out_total_pages,
+    int64_t *out_bytes
+);
+KP_API int kp_cbz_build_file(
+    const char *output_path,
+    const char *title,
+    const char *author,
+    const char *publisher,
+    const char *language,
+    const char *const *chapter_names,
+    const int *chapter_page_counts,
+    int n_chapters,
+    const uint8_t *const *page_grays,
+    const int *page_widths,
+    const int *page_heights,
+    const int *page_rots,
+    int n_pages,
+    const kp_config_t *cfg,
+    int *out_total_pages,
+    int64_t *out_bytes
+);
+KP_API int kp_epub_build_file(
+    const char *output_path,
+    const char *title,
+    const char *author,
+    const char *publisher,
+    const char *language,
+    const char *const *chapter_names,
+    const int *chapter_page_counts,
+    int n_chapters,
+    const uint8_t *const *page_grays,
+    const int *page_widths,
+    const int *page_heights,
     const int *page_rots,
     int n_pages,
     const kp_config_t *cfg,

@@ -13,12 +13,28 @@ Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full mang
 
 ---
 
+## Quick Start
+
+**Option 1 — Browser Web Studio (zero install, 100% local):**
+Open **[komapress.luke.zone](https://komapress.luke.zone)**, drop a `.cbz`, `.epub`, or folder of page images, pick your e-reader preset, and export `.xtc`, `.xtch`, `.cbz`, or Fixed-Layout `.epub`.
+
+**Option 2 — Native CLI (Linux & macOS):**
+```bash
+make                                                        # Build libkomapress + komapress CLI
+./build/komapress encode ch01.cbz ch02.cbz -o vol01.xtc     # 1-bit CrossPoint XTC (eego-a4 default)
+./build/komapress encode ch01.cbz -o vol01.cbz --device kindle-paperwhite  # Pre-cropped CBZ (+ComicInfo.xml)
+./build/komapress encode ch01.cbz -o vol01.epub --device kobo-libra        # Fixed-Layout EPUB 3.0
+```
+
+---
+
 ## Architecture & Features
 
 - **Neuro-Symbolic Variational Quotient-Graph Smart-Panel Engine (`1–6 panels/screen`):**
   Pairs Apache-2.0 4-class instance segmentation (`RTMDet-Ins-960`: panels, speech balloons, text lines, and SFX) with a freestanding C11 **Global Exact-$D_1$ Top-2 Geodesic + Atomic Quotient-Graph Anisotropic TV-L1 Variational Solver** (`kp_segment_ml_masks_u8`), a 10-axis symbolic safety arbiter (`kp_hybrid_arbitrate_u8`), and a multi-scale **2D Dynamic-Programming Packer** (`solo`, `vstack`, `hstack`, mask-isolated native 2D `composite` for overlapping diagonals, overhanging bubbles, and compact 2D clusters, plus 2-row `grid` layouts that scale smoothly from 3.7" pocket e-readers to 6.8" Paperwhite and 10"+ tablets). Speech balloons, dialogue clusters, frame-crossing katakana/SFX, and inter-panel horizontal/vertical gutter translator notes (with furigana/ruby) contract into indivisible atomic supernodes on an anisotropic structure-tensor quotient graph solved by diagonally preconditioned Chambolle-Pock PDHG over the foreground unit simplex — cleanly carving curved character breakouts, nested inset panels, slanted gutters, overhanging bubbles, and margin translator notes with zero dialogue/note bisection, zero erased ink, and exact $D_1$ horizontal mirror symmetry.
-  - **Native Hardware Acceleration (`libkomapress_ov.so`):** OpenVINO Fast-120 static/dynamic IR graph split preferring **Intel AI Boost NPU (`NPU_TURBO` + cached blobs) → Intel iGPU → CPU**, with async pipelined $D_1$ test-time augmentation.
-  - **Browser Hardware Acceleration (`komapress.luke.zone`):** Automatically selects **WebNN (NPU) → WebNN (GPU) → WebGPU → ORT WASM** alongside single-source freestanding C11 `web/wasm/komapress.wasm` (SIMD128).
+  - **Native Hardware Acceleration (`libkomapress_ov` + portable `libkomapress_ort`):** Automatically selects **OpenVINO Fast-120** (Intel AI Boost NPU with `NPU_TURBO` + cached blobs → Intel iGPU → CPU) or **ONNX Runtime Fast-120** (Apple CoreML ANE/Metal → NVIDIA CUDA → AVX2/ARM64 NEON CPU via in-memory C11 protobuf graph trimming), falling back seamlessly to the pure-C11 symbolic engine when weights or accelerators are absent.
+  - **Browser Hardware Acceleration (`komapress.luke.zone`):** Automatically selects **WebNN (NPU) → WebNN (GPU) → WebGPU → ORT WASM** alongside single-source freestanding C11 `web/wasm/komapress.wasm` (SIMD128). Both the 41 MB ONNX model weights and pinned `onnxruntime-web` runtime modules/WASM binaries are SHA-256 verified before execution and cached in `CacheStorage` for offline reuse (with optional self-hosted base URL override).
+- **Streaming Archive I/O & Multi-Format Export (`.xtc`, `.xtch`, `.cbz`, `.epub`):** Both the native CLI and Web Studio export CrossPoint 1-bit `.xtc`, 2-bit 4-level `.xtch`, `.cbz` with `ComicInfo.xml`, and Fixed-Layout Pre-Paginated `.epub` 3.0. Native CBZ/EPUB inputs stream page-by-page via concurrent `pread()` and write output archives atomically without loading entire multi-hundred-MB volumes into RAM.
 - **Double-Page Spread Handling (`--spread-mode split|auto_rotate|upright`):** Splits 2-page spreads and 3-page foldouts along quiet, bubble-safe binding seams, or automatically rotates continuous double-page splashes 90° for extra scale (`--keep-cover-upright` preserves upright covers).
 - **Print-Sharp E-Ink Preprocessing:**
   - **Page-Relative Photometry & Substrate Polarity:** Affine-invariant ink/paper canonicalization and Lambertian illumination flattening handle yellowed newsprint, lifted-black night pages, gray flashback gutters, and flatbed scanner shadows without hardcoded gray-level thresholds.
@@ -36,14 +52,14 @@ Small 3.7"–4.3" e-ink readers (EEGO A4, Xteink X4, Xteink X3) shrink full mang
 
 ```mermaid
 flowchart LR
-    A["CBZ / ZIP / EPUB / Folder"] --> B["Decode & Grayscale<br/>Contrast-Preserving Color"]
+    A["CBZ / ZIP / EPUB / Folder<br/>(Streaming pread)"] --> B["Decode & Grayscale<br/>Contrast-Preserving Color"]
     B --> C["Spread Handling<br/>Bubble-Safe Split or Auto-Rotate"]
     C --> D["Page Cleanup<br/>Photometry, Deskew, Folio Pruning & Spine Flat-Field"]
     D --> E["Neuro-Symbolic Segmentation<br/>RTMDet-Ins-960 + C11 Variational TV-L1 & 10-Axis Arbiter"]
     E --> F["Reading Order & Packing<br/>RTL/LTR DAG Order + Upright DP Layout"]
     F --> G["Resize & Descreen<br/>Halftone Suppression + Lanczos-3 + Safe Insets"]
-    G --> H["E-Ink Dithering<br/>1-Bit XTG & 2-Bit XTH (C11 SIMD)"]
-    H --> I["Export<br/>.xtc / .xtch (CLI) · .xtc/.xtch/.cbz/.epub (Web Studio)"]
+    G --> H["E-Ink Rendering<br/>1-Bit XTG / 2-Bit XTH / Grayscale PNG"]
+    H --> I["Export<br/>.xtc / .xtch / .cbz / .epub (CLI & Web Studio)"]
 ```
 
 ---
@@ -97,8 +113,11 @@ Requires a C11 compiler (`gcc` or `clang`), `libpng`, `zlib`, and optionally `li
 # Build static core (libkomapress_core.a), shared library (libkomapress.so), and CLI (komapress)
 make
 
-# Optional: build native OpenVINO NPU/iGPU/CPU backend (libkomapress_ov.so)
+# Optional: build native OpenVINO Intel NPU/iGPU/CPU backend (libkomapress_ov.so)
 make openvino OV_ROOT=/opt/intel/openvino/runtime
+
+# Optional: build portable ONNX Runtime CoreML/CUDA/CPU backend (libkomapress_ort.so/.dylib)
+make ort ORT_ROOT=/usr/local   # On macOS with Homebrew: `brew install onnxruntime && make ort`
 
 # Install headers, libraries, and CLI to /usr/local
 sudo make install
@@ -128,11 +147,14 @@ komapress devices
 komapress encode ch01.cbz ch02.cbz -o volume01.xtc \
   --device eego-a4 --dither hybrid_ostro --progress-bar --page-numbers --cache-dir ~/.cache/komapress/ch
 
-# Encode 2-bit 4-level grayscale .xtch with Intel NPU acceleration
-KOMAPRESS_DEVICE=NPU komapress encode ./chapter_dir -o volume01.xtch \
-  --device eego-a4 --bit-depth 2 --workers 4
+# Encode 2-bit 4-level grayscale .xtch with Intel NPU (OpenVINO) or Apple CoreML / CPU (ONNX Runtime)
+komapress encode ./chapter_dir -o volume01.xtch --device eego-a4 --bit-depth 2 --backend auto --workers 4
 
-# Audit panel segmentation quality on a single page (symbolic or hybrid OpenVINO)
+# Export pre-cropped .cbz (+ ComicInfo.xml) or Fixed-Layout Pre-Paginated .epub 3.0 for Kindle / Kobo / tablets
+komapress encode ch01.cbz ch02.cbz -o volume01.cbz --device kindle-paperwhite --title "Volume 1" --author "Author"
+komapress encode ch01.cbz ch02.cbz -o volume01.epub --device kobo-libra --title "Volume 1" --publisher "Press" --lang ja
+
+# Audit panel segmentation quality on a single page (symbolic, OpenVINO, or ONNX Runtime)
 komapress audit page01.png --device eego-a4 --model ~/.cache/komapress/models/rtmdet-manga-layout-960.onnx
 
 # Inspect an .xtc / .xtch volume
@@ -152,13 +174,14 @@ cfg.dither_mode = 4; /* hybrid_ostro */
 cfg.progress_bar = 1;
 cfg.page_numbers = 1;
 
-/* Optional OpenVINO NPU/iGPU/CPU RTMDet-Ins-960 detector (NULL uses clean-gutter prior) */
+/* Optional OpenVINO / ONNX Runtime RTMDet-Ins-960 detector (NULL uses clean-gutter prior) */
 kp_rtmdet_t *det = kp_rtmdet_create(NULL, "AUTO", NULL, 4, 1);
 
 kp_blob_list_t blobs = {0};
 kp_encode_chapter_cached("chapter_01.cbz", "./cache", &cfg, det, 4, 1, &blobs);
 
-/* Serialize blobs to .xtc via kp_xtc_build_file(...) */
+/* Serialize blobs to .xtc via kp_xtc_build_file(...),
+ * or render upright canvases via kp_encode_chapter_canvases(...) + kp_cbz_build_file(...) / kp_epub_build_file(...) */
 kp_blob_list_free(&blobs);
 kp_rtmdet_destroy(det);
 ```
@@ -167,15 +190,15 @@ kp_rtmdet_destroy(det);
 
 ## Verification & Development
 
-`komapress` ships with an 8-layer verification stack: machine-checked Lean 4, dual-solver Z3/`cvc5` SMT-LIB2, and CBMC symbolic proofs on core mathematical/bounds kernels, a 24,000-vector Lean↔C11 differential oracle, a 136-mutant meta-verification audit, multi-engine static analysis (core + host), ASan/UBSan + fuzzing, and browser WASM/Playwright parity tests:
+`komapress` uses an 8-layer verification stack with clear scope boundaries: **Layers 1–4** machine-check core mathematical, photometry, geodesic, PDHG, and container/memory-bounds kernels via Lean 4 (`0 sorry`, `0 axiom`), dual Z3/`cvc5` SMT-LIB2 proofs, 10 CBMC bit-exact C11 symbolic harnesses, and a 24,000-vector Lean↔C11 differential oracle; **Layers 5–8** verify the full end-to-end C11 segmentation, packing, host codec, and CLI pipelines with synthetic regression suites, metamorphic fuzzing, strict multi-engine static analysis (GCC `-fanalyzer` with leak & uninitialized-value checks enabled, `cppcheck`, Clang `--analyze`), ASan/UBSan, a 136-mutant 100%-kill audit, and browser WASM/Playwright E2E tests:
 
 ```bash
 make test       # All 11 native C11 core, host runtime & CLI test suites
 make test-san   # ASan + UBSan + float-cast-overflow (AVX2 + scalar) + CLI + fuzz smoke
 make test-neon  # ARM64 NEON freestanding cross-compilation check
 make wasm       # Rebuild WebAssembly SIMD128 binary (web/wasm/komapress.wasm)
-make formal     # Lean 4 + Dual Z3/cvc5 SMT + 10 CBMC harnesses + Lean<->C11 diff + 136-mutant audit
-make analyze    # GCC -fanalyzer + cppcheck + Clang --analyze (core + host)
+make formal     # Lean 4 + Dual Z3/cvc5 SMT + 10 CBMC harnesses + 24k-vector Lean<->C11 diff + 136-mutant audit
+make analyze    # Strict GCC -fanalyzer + cppcheck + Clang --analyze (core + host)
 make bench      # Performance, complexity-scaling & peak-RSS benchmark budgets
 make arch       # Acyclic 5-layer DAG, freestanding purity, Lean purity & hygiene gate
 node tests/test_wasm_parity.mjs          # Browser WASM SIMD128, Native CLI parity & heap leak check

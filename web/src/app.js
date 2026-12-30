@@ -1,4 +1,4 @@
-/** Main UI controller for komapress v4.0.2 static WebAssembly studio. */
+/** Main UI controller for komapress v4.1.0 static WebAssembly studio. */
 
 import {
   DEFAULT_CONFIG,

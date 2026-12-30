@@ -427,11 +427,11 @@ KP_API int cc_find_bboxes_subbox_ds(
 
     size_t ds_n = (size_t)sw_ds * (size_t)sh_ds;
     uint8_t *ds = (uint8_t *)calloc(ds_n, 1);
-    int *bin_x0 = (int *)malloc((size_t)sw_ds * sizeof(int));
-    int *bin_x1 = (int *)malloc((size_t)sw_ds * sizeof(int));
-    int *bin_y0 = (int *)malloc((size_t)sh_ds * sizeof(int));
-    int *bin_y1 = (int *)malloc((size_t)sh_ds * sizeof(int));
-    int *col_bin = (int *)malloc((size_t)bw * sizeof(int));
+    int *bin_x0 = (int *)calloc((size_t)sw_ds, sizeof(int));
+    int *bin_x1 = (int *)calloc((size_t)sw_ds, sizeof(int));
+    int *bin_y0 = (int *)calloc((size_t)sh_ds, sizeof(int));
+    int *bin_y1 = (int *)calloc((size_t)sh_ds, sizeof(int));
+    int *col_bin = (int *)calloc((size_t)bw, sizeof(int));
     if (!ds || !bin_x0 || !bin_x1 || !bin_y0 || !bin_y1 || !col_bin) {
         free(ds); free(bin_x0); free(bin_x1); free(bin_y0); free(bin_y1); free(col_bin);
         return -1;
@@ -979,7 +979,7 @@ KP_API int dilate_u8_c(
         return 0;
     }
 
-    uint8_t *tmp = (uint8_t *)malloc(n);
+    uint8_t *tmp = (uint8_t *)calloc(n, 1u);
     int *col_cnt = (int *)calloc((size_t)w, sizeof(int));
     if (!tmp || !col_cnt) {
         free(tmp);

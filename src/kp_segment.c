@@ -1519,6 +1519,7 @@ static inline int kp_seg_ctz64(uint64_t m) {
 static void kp_seg_erode_seeds(
     const int8_t *cand_seed, int w, int h, int rad, int keep_bg_edge, int8_t *out_seed, int8_t *htmp
 ) {
+    if (w <= 0 || h <= 0) return;
     size_t np = (size_t)w * (size_t)h;
     if (!htmp) {
         memset(out_seed, -1, np);
@@ -3098,123 +3099,29 @@ static int kp_seg_resolve_and_trim_gutter_notes(
     return 0;
 }
 
-KP_API int kp_segment_ml_masks_u8(
-    const uint8_t *gray,
-    int w,
-    int h,
-    const uint8_t *panel_masks,
-    const float *panel_confs,
-    int n_panels,
-    const uint8_t *balloon_masks,
-    const float *balloon_confs,
-    int n_balloons,
-    const int *text_boxes_xyxy,
-    int n_text_boxes,
-    int mask_w,
-    int mask_h,
-    int bg_val,
-    int rtl,
-    kp_region_list_t *out_list
+/* Stage 1: Neural Panel Proposal Canonicalization, NMS, Wrapper & Slice Pruning,
+ * Oversplit Merge, Single-Box Clean-Gutter Split, and Strict Inset-Over-Host Precedence.
+ * Returns 0 on success (with `*out_K` panels in `p_arr`), or -1 on allocation failure. */
+static int kp_seg_stage1_ingest_and_filter(
+    const uint8_t *g_eff, int is_dark, int w, int h, int rtl,
+    const uint8_t *panel_masks, const float *panel_confs, int n_panels,
+    const int *text_boxes_xyxy, int n_text_boxes,
+    size_t m_stride, kp_resample_plan_t *rplan,
+    kp_spmask_t p_arr[KP_SEG_MAX_PANELS], int *out_K,
+    uint8_t is_inset[KP_SEG_MAX_PANELS][KP_SEG_MAX_PANELS]
 ) {
-    if (!gray || !out_list || !valid_dims(w, h)) return -1;
-    memset(out_list, 0, sizeof(*out_list));
-    if (n_panels <= 0 || !panel_masks || !panel_confs) return 0;
-    if (!valid_dims(mask_w, mask_h)) return -1;
-    if (n_panels > 512) n_panels = 512;
-    if (n_balloons < 0 || !balloon_masks || !balloon_confs) n_balloons = 0;
-    if (n_balloons > 512) n_balloons = 512;
-    if (n_text_boxes < 0 || !text_boxes_xyxy) n_text_boxes = 0;
-    if (n_text_boxes > 1024) n_text_boxes = 1024;
-
-    size_t np = 0, m_stride = 0, m_tot_check = 0;
-    if (!kp_mul_size((size_t)w, (size_t)h, &np) || np == 0u) return -1;
-    if (!kp_mul_size((size_t)mask_w, (size_t)mask_h, &m_stride) || m_stride == 0u) return -1;
-    if (!kp_mul_size((size_t)kp_max_i(n_panels, n_balloons), m_stride, &m_tot_check)) return -1;
+    size_t np = (size_t)w * (size_t)h;
     int64_t page_area = (int64_t)np;
-    int is_dark = (bg_val == 0) ? 1 : 0;
-
-    /* Centralized owned resources (freed early when dead to cap peak RSS, and safely cleaned on any error) */
-    int ret = -1;
-    uint8_t *canon_owned = NULL;
-    uint8_t *ink = NULL;
-    kp_spmask_t p_arr[KP_SEG_MAX_PANELS];
-    memset(p_arr, 0, sizeof(p_arr));
-    int K = 0;
-    kp_resample_plan_t rplan;
-    memset(&rplan, 0, sizeof(rplan));
-    int rplan_init = 0;
-    int32_t *scratch_i32 = NULL;
-    uint8_t *scratch_u8_a = NULL;
-    uint8_t *scratch_u8_b = NULL;
-    int32_t *atom_id = NULL;
-    uint8_t *atom_kind = NULL;
-    int *gn_owner = NULL;
-    kp_sbox_t *snap_box = NULL;
-    kp_geo_feat_t *feat = NULL;
-    kp_geo_px_t *geo = NULL;
-    int32_t *node_of_px = NULL;
-    int32_t *atom_remap = NULL;
-    uint8_t *act_atom_kind = NULL;
-    int *act_gn_owner = NULL;
-    int32_t *act_px_idx = NULL;
-    kp_seg_edge_t *edges = NULL;
-    int64_t *deg_q20 = NULL;
-    uint8_t *cc_flags = NULL;
-    float *u_cur = NULL;
-    float *u_bar = NULL;
-    float *unary = NULL;
-    float *tau = NULL;
-    uint8_t *forbid_bg = NULL;
-    kp_pdhg_qf_t *dual_qf = NULL;
-    int64_t *div_q20 = NULL;
-    kp_pdhg_fast_edge_t *fe = NULL;
-    uint64_t *act_mask = NULL;
-    int32_t *adj_off = NULL;
-    int32_t *adj_edge = NULL;
-    int32_t *adj_cur = NULL;
-    uint64_t *edge_bits = NULL;
-    uint64_t *nxt_edge_bits = NULL;
-    uint64_t *node_bits = NULL;
-    uint64_t *nxt_node_bits = NULL;
-    int8_t *act_lbl = NULL;
-    uint8_t *m_scratch = NULL;
-    kp_seg_builder_t hb;
-    memset(&hb, 0, sizeof(hb));
-
-    /* Stage 0: Photometric Canonicalization & Ink Field */
-    const uint8_t *g_eff = gray;
-    {
-        kp_photometry_t ph;
-        if (kp_analyze_photometry_u8(gray, w, h, &ph) == 0 && (ph.plane_valid || ph.needs_lut)) {
-            canon_owned = (uint8_t *)malloc(np);
-            if (!canon_owned) goto cleanup;
-            if (kp_canonicalize_photometry_u8(gray, w, h, &ph, canon_owned) == 1) g_eff = canon_owned;
-            else { free(canon_owned); canon_owned = NULL; }
-        }
-    }
-
-    ink = (uint8_t *)malloc(np);
-    if (!ink) goto cleanup;
-    for (size_t i = 0; i < np; i++) {
-        ink[i] = is_dark ? ((g_eff[i] > 35u) ? 1u : 0u) : ((g_eff[i] < 220u) ? 1u : 0u);
-    }
-
-    /* Stage 1: Neural Panel Proposal Canonicalization, NMS, Wrapper Pruning, Oversplit Merge */
     int64_t min_panel_area = kp_max_i64(256, (page_area * 25LL) / 10000LL);
-
-    if (kp_resample_plan_init(&rplan, mask_w, mask_h, w, h, 1) != 0) goto cleanup;
-    rplan_init = 1;
+    int K = 0;
 
     for (int i = 0; i < n_panels; i++) {
         uint8_t *pm = (uint8_t *)calloc(np, 1u);
-        if (!pm) goto cleanup;
+        if (!pm) { *out_K = K; return -1; }
         const uint8_t *src_pm = panel_masks + (size_t)i * m_stride;
         int rx0 = 0, ry0 = 0, rx1 = 0, ry1 = 0;
-        int rrc = kp_resample_mask_roi_u8(&rplan, src_pm, &rx0, &ry0, &rx1, &ry1, NULL, NULL, pm);
-        if (rrc <= 0) {
-            free(pm);
-            continue;
-        }
+        int rrc = kp_resample_mask_roi_u8(rplan, src_pm, &rx0, &ry0, &rx1, &ry1, NULL, NULL, pm);
+        if (rrc <= 0) { free(pm); continue; }
         int x0 = w, y0 = h, x1 = -1, y1 = -1;
         int nzx0 = w, nzy0 = h, nzx1 = -1, nzy1 = -1;
         int64_t area = 0;
@@ -3298,12 +3205,8 @@ KP_API int kp_segment_ml_masks_u8(
         else free(pm);
     }
 
-    if (K <= 0) {
-        ret = 0;
-        goto cleanup;
-    }
+    if (K <= 0) { *out_K = 0; return 0; }
 
-    /* Canonical exact-D1 sort */
     for (int i = 1; i < K; i++) {
         kp_spmask_t key = p_arr[i];
         int j = i - 1;
@@ -3314,7 +3217,6 @@ KP_API int kp_segment_ml_masks_u8(
         p_arr[j + 1] = key;
     }
 
-    /* Near-duplicate NMS: only drop genuine duplicates of similar scale (NEVER drop strict inset panels!) */
     uint8_t drop[KP_SEG_MAX_PANELS];
     memset(drop, 0, sizeof(drop));
     for (int i = 0; i < K; i++) {
@@ -3332,8 +3234,6 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    /* Wrapper suppression: drop i iff >= 2 smaller children cover >= 68% of i's area (exact pixelwise union,
-     * which naturally deduplicates nested sub-insets C ⊂ B without double-counting!) */
     for (int i = 0; i < K; i++) {
         if (drop[i]) continue;
         int kids[KP_SEG_MAX_PANELS];
@@ -3341,9 +3241,7 @@ KP_API int kp_segment_ml_masks_u8(
         for (int j = 0; j < K; j++) {
             if (j == i || drop[j] || p_arr[j].area * 100LL >= 85LL * p_arr[i].area) continue;
             int64_t inter = kp_seg_pmask_inter(&p_arr[i], &p_arr[j], w);
-            if (inter * 100LL >= 75LL * kp_max_i64(1, p_arr[j].area)) {
-                kids[n_kids++] = j;
-            }
+            if (inter * 100LL >= 75LL * kp_max_i64(1, p_arr[j].area)) kids[n_kids++] = j;
         }
         if (n_kids >= 2) {
             int64_t union_cov = 0;
@@ -3358,17 +3256,10 @@ KP_API int kp_segment_ml_masks_u8(
                     }
                 }
             }
-            if (union_cov * 100LL >= 68LL * kp_max_i64(1, p_arr[i].area)) {
-                drop[i] = 1u;
-            }
+            if (union_cov * 100LL >= 68LL * kp_max_i64(1, p_arr[i].area)) drop[i] = 1u;
         }
     }
-    /* Post-wrapper flush-edge partial-slice suppression (exact-D1 order-independent!):
-     * After true wrappers (>= 2 children covering >= 68%) are dropped, if a smaller proposal `j`
-     * is >= 82% pixel-contained inside a surviving non-wrapper panel `i`, flush along 3 of `i`'s
-     * 4 sides (spanning >= 85% of one full axis AND flush with one outer end of the other axis),
-     * AND lacks a clean full-span gutter at the interior seam, `j` is a spurious partial sub-slice
-     * (never a genuine inset panel, which sits strictly inside on both axes!) -> drop `j`! */
+
     uint8_t drop_sub[KP_SEG_MAX_PANELS];
     memset(drop_sub, 0, sizeof(drop_sub));
     for (int j = 0; j < K; j++) {
@@ -3382,10 +3273,7 @@ KP_API int kp_segment_ml_masks_u8(
             int iw = bi.x1 - bi.x0, ih = bi.y1 - bi.y0;
             int ov_w = kp_max_i(0, kp_min_i(bi.x1, bj.x1) - kp_max_i(bi.x0, bj.x0));
             int ov_h = kp_max_i(0, kp_min_i(bi.y1, bj.y1) - kp_max_i(bi.y0, bj.y0));
-            int tol_x = kp_clamp_i(iw / 50, 8, 18);
-            int tol_y = kp_clamp_i(ih / 50, 8, 18);
-            /* Vertical flush slice: spans >= 90% of host height, flush with >= 1 vertical host end
-             * AND flush with exactly one left/right host edge (never a strictly-interior inset!). */
+            int tol_x = kp_clamp_i(iw / 50, 8, 18), tol_y = kp_clamp_i(ih / 50, 8, 18);
             if (ov_h * 100 >= 90 * kp_max_i(1, ih)
                 && (kp_abs_i(bj.y0 - bi.y0) <= tol_y || kp_abs_i(bj.y1 - bi.y1) <= tol_y)) {
                 int fl_l = (kp_abs_i(bj.x0 - bi.x0) <= tol_x);
@@ -3393,13 +3281,9 @@ KP_API int kp_segment_ml_masks_u8(
                 if (fl_l != fl_r) {
                     int seam = fl_l ? bj.x1 : bj.x0;
                     int sy0 = kp_max_i(bi.y0, bj.y0), sy1 = kp_min_i(bi.y1, bj.y1);
-                    if (!kp_seg_has_clean_seam_gutter(g_eff, w, h, is_dark, 1, seam, sy0, sy1)) {
-                        drop_sub[j] = 1u;
-                    }
+                    if (!kp_seg_has_clean_seam_gutter(g_eff, w, h, is_dark, 1, seam, sy0, sy1)) drop_sub[j] = 1u;
                 }
             }
-            /* Horizontal flush slice: spans >= 90% of host width, flush with >= 1 horizontal host end
-             * AND flush with exactly one top/bottom host edge. */
             if (!drop_sub[j] && ov_w * 100 >= 90 * kp_max_i(1, iw)
                 && (kp_abs_i(bj.x0 - bi.x0) <= tol_x || kp_abs_i(bj.x1 - bi.x1) <= tol_x)) {
                 int fl_t = (kp_abs_i(bj.y0 - bi.y0) <= tol_y);
@@ -3407,9 +3291,7 @@ KP_API int kp_segment_ml_masks_u8(
                 if (fl_t != fl_b) {
                     int seam = fl_t ? bj.y1 : bj.y0;
                     int sx0 = kp_max_i(bi.x0, bj.x0), sx1 = kp_min_i(bi.x1, bj.x1);
-                    if (!kp_seg_has_clean_seam_gutter(g_eff, w, h, is_dark, 0, seam, sx0, sx1)) {
-                        drop_sub[j] = 1u;
-                    }
+                    if (!kp_seg_has_clean_seam_gutter(g_eff, w, h, is_dark, 0, seam, sx0, sx1)) drop_sub[j] = 1u;
                 }
             }
         }
@@ -3423,12 +3305,10 @@ KP_API int kp_segment_ml_masks_u8(
     }
     K = nk;
 
-    /* Merge genuine internal-object oversplits with unbroken outer panel frames */
     if (K >= 2) {
         K = kp_seg_merge_internal_oversplits(p_arr, K, g_eff, is_dark, w, h);
     }
 
-    /* Check for unmistakable full-span clean gutter ONLY when neural detector returned 1 unsplit box */
     if (K == 1 && K < KP_SEG_MAX_PANELS) {
         int split_any = 1;
         while (split_any && K < KP_SEG_MAX_PANELS) {
@@ -3494,12 +3374,8 @@ KP_API int kp_segment_ml_masks_u8(
         }
     }
 
-    if (K <= 1) {
-        ret = 0;
-        goto cleanup;
-    }
+    if (K <= 1) { *out_K = K; return 0; }
 
-    /* Re-canonicalize K panels after merges/splits so panel indices are strictly D1-canonical! */
     for (int i = 1; i < K; i++) {
         kp_spmask_t key = p_arr[i];
         int j = i - 1;
@@ -3510,9 +3386,7 @@ KP_API int kp_segment_ml_masks_u8(
         p_arr[j + 1] = key;
     }
 
-    /* Strict Inset-Over-Host Partial Order (a < b): unified 55% threshold with NMS (zero dead zone!) */
-    uint8_t is_inset[KP_SEG_MAX_PANELS][KP_SEG_MAX_PANELS];
-    memset(is_inset, 0, sizeof(is_inset));
+    memset(is_inset, 0, (size_t)KP_SEG_MAX_PANELS * (size_t)KP_SEG_MAX_PANELS);
     for (int a = 0; a < K; a++) {
         for (int b = 0; b < K; b++) {
             if (a == b || p_arr[a].area * 100LL >= 55LL * p_arr[b].area) continue;
@@ -3528,8 +3402,6 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    /* Apply transitive inset precedence inside the inset's confident interior (`pm >= 145`) so the
-     * outer blurry neural fringe stays in the active band and snaps flush onto the inset's frame! */
     for (int a = 0; a < K; a++) {
         for (int b = 0; b < K; b++) {
             if (!is_inset[a][b]) continue;
@@ -3537,108 +3409,30 @@ KP_API int kp_segment_ml_masks_u8(
             for (int y = ab.y0; y < ab.y1; y++) {
                 const uint8_t *pa = p_arr[a].pm + (size_t)y * (size_t)w;
                 uint8_t *pb = p_arr[b].pm + (size_t)y * (size_t)w;
-                for (int x = ab.x0; x < ab.x1; x++) {
-                    if (pa[x] >= 145u) pb[x] = 0u;
-                }
+                for (int x = ab.x0; x < ab.x1; x++) if (pa[x] >= 145u) pb[x] = 0u;
             }
         }
     }
+    *out_K = K;
+    return 0;
+}
 
-    /* Allocate shared page-sized scratch arena ONCE and reuse across Stages 3-5 (zero repeated mmap/munmap!) */
-    scratch_i32 = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
-    scratch_u8_a = (uint8_t *)malloc(np);
-    scratch_u8_b = (uint8_t *)malloc(np);
-
-    /* Stage 3: Exact-D1 Atomic Quotient Contraction (Balloons, Text, SFX, Compact Glyphs) */
-    const int max_atoms = 16384;
-    atom_id = (int32_t *)calloc(np, sizeof(int32_t));
-    atom_kind = (uint8_t *)calloc((size_t)max_atoms, 1u);
-    int n_atoms = 0;
-    if (!scratch_i32 || !scratch_u8_a || !scratch_u8_b || !atom_id || !atom_kind
-        || kp_seg_contract_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
-                                 balloon_masks, balloon_confs, n_balloons,
-                                 text_boxes_xyxy, n_text_boxes, mask_w, mask_h,
-                                 &rplan,
-                                 atom_id, atom_kind, max_atoms, &n_atoms,
-                                 scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
-        goto cleanup;
-    }
-    kp_resample_plan_free(&rplan);
-    rplan_init = 0;
-
-    /* Snap coarse neural mask skirts strictly inside verified unbroken drawn panel frames,
-     * then run Stage 3C outlined cross-seam SFX contraction on the snapped masks! */
-    int wall_pos[KP_SEG_MAX_PANELS][4], wall_lo[KP_SEG_MAX_PANELS][4], wall_hi[KP_SEG_MAX_PANELS][4];
-    int wall_thick[KP_SEG_MAX_PANELS][4];
-    uint8_t inset_act[KP_SEG_MAX_PANELS];
-    const int32_t *aid_pre3c = (n_atoms > 0) ? atom_id : NULL;
-    kp_seg_snap_drawn_frame_walls(g_eff, is_dark, w, h, p_arr, K, aid_pre3c,
-                                  &is_inset[0][0], wall_pos, wall_lo, wall_hi, wall_thick, inset_act,
-                                  scratch_i32);
-    kp_seg_complete_enclosed_cavities(g_eff, is_dark, w, h, p_arr, K, aid_pre3c,
-                                      &is_inset[0][0], &wall_pos[0][0], inset_act,
-                                      scratch_i32, scratch_u8_a, scratch_u8_b);
-    if (kp_seg_contract_outlined_sfx_atoms(g_eff, is_dark, w, h, rtl, p_arr, K,
-                                           atom_id, atom_kind, max_atoms, &n_atoms,
-                                           scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
-        goto cleanup;
-    }
-    if (kp_seg_contract_gutter_note_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
-                                          atom_id, atom_kind, max_atoms, &n_atoms,
-                                          scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
-        goto cleanup;
-    }
-    const int32_t *aid_r = (n_atoms > 0) ? atom_id : NULL;
-
-    /* Hoist max_gap and pre-field Stage 3D gutter-note resolution:
-     * Resolving Stage 3D gutter-note owners BEFORE `kp_seg_compute_anisotropic_field` / `dirichlet` /
-     * `geo_seed` / `geodesic` allows a commutative exact-D1 second pass to clear stale foreign neural
-     * mask leakage (`k != owner_k`) on non-crisp paper pixels inside each resolved note's bbox BEFORE
-     * Dirichlet clamping and geodesic seeding, preventing ghost empty bottom/side margins on neighbor
-     * panels underneath an overhanging footnote while preserving 0-ULP D1 symmetry! */
-    int max_gap = kp_max_i(32, kp_round_half_even_d(0.06 * (double)kp_min_i(w, h)));
-    if (aid_r) {
-        int has_gutter_notes = 0;
-        for (int a = 1; a <= n_atoms; a++) {
-            if (atom_kind[a] == 4u || atom_kind[a] == 5u) { has_gutter_notes = 1; break; }
-        }
-        if (has_gutter_notes) {
-            if (kp_seg_resolve_and_trim_gutter_notes(
-                    g_eff, is_dark, w, h, rtl, p_arr, K, &wall_pos[0][0], &wall_thick[0][0],
-                    aid_r, atom_kind, n_atoms, max_gap, scratch_u8_b, &snap_box, &gn_owner) != 0) {
-                goto cleanup;
-            }
-        }
-    }
-
-    /* Stage 2 + Stage 4 Seed Fusion: Anisotropic 7x7 Structure-Tensor Conductance Field,
-     * unified 12-byte feature table (with top-2 neural probabilities), and seed masks!
-     * Partition shared scratch arena with zero overlap:
-     *   cand_seed = scratch_u8_a, geo_cand = scratch_u8_b,
-     *   htmp = scratch_i32[0..np), dirichlet = scratch_i32[np..2np),
-     *   geo_seed = scratch_i32[2np..3np), aux_ero = scratch_i32[3np..4np). */
-    int8_t *cand_seed = (int8_t *)scratch_u8_a;
-    int8_t *geo_cand = (int8_t *)scratch_u8_b;
-    int8_t *s_bytes = (int8_t *)scratch_i32;
-    int8_t *htmp_ws = s_bytes;
-    int8_t *dirichlet = s_bytes + np;
-    int8_t *geo_seed = s_bytes + 2u * np;
-    int8_t *aux_ero = s_bytes + 3u * np;
-
-    if (kp_seg_compute_anisotropic_field(g_eff, ink, p_arr, K, aid_r, w, h,
-                                         cand_seed, geo_cand, &feat) != 0) {
-        goto cleanup;
-    }
-
-    int L = K + 1; /* label 0 = bg/gutter; labels 1..K = panels 0..K-1 */
-    /* PDHG Dirichlet clamping uses a 5px crisp margin around unambiguous interiors/gutters
-     * (keeping pure blank page borders clamped to bg=0, while all blurry neural fringes and atoms
-     * stay 100% active!); global geodesic seeding retains the full KP_SEG_BAND_RAD=14px safety band! */
+/* Stage 2/4 helper: Lock verified closed drawn-border ink into `dirichlet`, and ensure every
+ * panel has sufficient eroded Dirichlet & geodesic seeds via relative-margin fallbacks. */
+static int32_t kp_seg_stage2_lock_borders_and_seeds(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    const kp_spmask_t *p_arr, int K, const kp_geo_feat_t *feat, const int32_t *aid_r,
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    int8_t *cand_seed, const int8_t *geo_cand,
+    int8_t *dirichlet, int8_t *geo_seed, int8_t *aux_ero, int8_t *htmp_ws
+) {
+    size_t np = (size_t)w * (size_t)h;
     kp_seg_erode_seeds(cand_seed, w, h, 5, 1, dirichlet, htmp_ws);
     kp_seg_erode_seeds(geo_cand, w, h, KP_SEG_BAND_RAD, 0, geo_seed, htmp_ws);
-    /* Lock uncontested verified closed drawn-border ink pixels (`b1k == m && b1v >= 220 && b2v == 0`)
-     * into `dirichlet` (NOT `geo_seed`, so `m` never expands outward!) so a 0px-flush shaded
-     * borderless neighbor cannot out-race `m` across `m`'s own high-contrast inner paper edge! */
+
     for (int m = 0; m < K; m++) {
         for (int side = 0; side < 4; side++) {
             int wp = wall_pos[m][side];
@@ -3654,9 +3448,6 @@ KP_API int kp_segment_ml_masks_u8(
                 size_t i_wp = is_v ? ((size_t)s * (size_t)w + (size_t)wp)
                                    : ((size_t)wp * (size_t)w + (size_t)s);
                 if (kp_feat_b1k(feat[i_wp]) != (int8_t)m || feat[i_wp].b1v < 220u || feat[i_wp].b2v != 0u) continue;
-                /* Require `m`'s own uncontested interior immediately behind the stroke (`wth+1..wth+2`,
-                 * smoothly continuous into `m`'s >=180 core within <=10px for <=1-cell stride-8
-                 * underprediction) so a wall jumping an empty gutter onto a neighbor NEVER locks! */
                 int cp_inA = wp + (wth + 1) * in_s;
                 int cp_inB = wp + (wth + 2) * in_s;
                 if (cp_inA < 0 || cp_inA >= lim || cp_inB < 0 || cp_inB >= lim) continue;
@@ -3695,154 +3486,98 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    /* Ensure every panel k has >= 64 eroded core pixels (protects thin strips & small insets!) */
+
     int32_t max_px_act = 0;
-    {
-        int64_t seed_cnt[KP_SEG_MAX_PANELS], gseed_cnt[KP_SEG_MAX_PANELS];
-        memset(seed_cnt, 0, sizeof(seed_cnt));
-        memset(gseed_cnt, 0, sizeof(gseed_cnt));
+    int64_t seed_cnt[KP_SEG_MAX_PANELS], gseed_cnt[KP_SEG_MAX_PANELS];
+    memset(seed_cnt, 0, sizeof(seed_cnt));
+    memset(gseed_cnt, 0, sizeof(gseed_cnt));
+    for (size_t i = 0; i < np; i++) {
+        int8_t d = dirichlet[i];
+        if (d < 0) max_px_act++;
+        else if (d >= 1 && (int)d <= K) seed_cnt[d - 1]++;
+        int gs = (int)geo_seed[i];
+        if (gs >= 0 && gs < K) gseed_cnt[gs]++;
+    }
+    int any_small = 0, any_gsmall = 0;
+    for (int k = 0; k < K; k++) {
+        if (seed_cnt[k] < 64) any_small = 1;
+        if (gseed_cnt[k] < 64) any_gsmall = 1;
+    }
+    if (any_small) {
+        kp_seg_erode_seeds(cand_seed, w, h, 3, 1, aux_ero, htmp_ws);
         for (size_t i = 0; i < np; i++) {
-            int8_t d = dirichlet[i];
-            if (d < 0) max_px_act++;
-            else if (d >= 1 && (int)d <= K) seed_cnt[d - 1]++;
-            int gs = (int)geo_seed[i];
-            if (gs >= 0 && gs < K) gseed_cnt[gs]++;
+            int s = (int)aux_ero[i] - 1;
+            if (s >= 0 && s < K && seed_cnt[s] < 64 && dirichlet[i] < 0) dirichlet[i] = aux_ero[i];
         }
-        int any_small = 0, any_gsmall = 0;
+    }
+    if (any_gsmall) {
+        uint8_t need_gs[KP_SEG_MAX_PANELS] = {0};
+        for (int k = 0; k < K; k++) need_gs[k] = (gseed_cnt[k] < 64) ? 1u : 0u;
+        kp_seg_erode_seeds(geo_cand, w, h, 3, 0, aux_ero, htmp_ws);
+        for (size_t i = 0; i < np; i++) {
+            int gs = (int)aux_ero[i];
+            if (gs >= 0 && gs < K && need_gs[gs] && geo_seed[i] < 0) {
+                geo_seed[i] = aux_ero[i];
+                gseed_cnt[gs]++;
+            }
+        }
+    }
+    int any_zero = 0;
+    for (int k = 0; k < K; k++) if (gseed_cnt[k] < 16) any_zero = 1;
+    if (any_zero) {
+        int8_t *rel_cand = cand_seed;
+        for (size_t i = 0; i < np; i++) {
+            int best_k = (int)kp_feat_b1k(feat[i]);
+            uint8_t best_v = feat[i].b1v, sec_v = feat[i].b2v;
+            rel_cand[i] = (best_k >= 0 && gseed_cnt[best_k] < 16
+                           && best_v >= 128u && (int)best_v - (int)sec_v >= 48)
+                          ? (int8_t)best_k : -1;
+        }
+        kp_seg_erode_seeds(rel_cand, w, h, 2, 0, aux_ero, htmp_ws);
+        for (size_t i = 0; i < np; i++) {
+            int gs = (int)aux_ero[i];
+            if (gs >= 0 && gs < K && geo_seed[i] < 0) {
+                geo_seed[i] = aux_ero[i];
+                gseed_cnt[gs]++;
+            }
+        }
         for (int k = 0; k < K; k++) {
-            if (seed_cnt[k] < 64) any_small = 1;
-            if (gseed_cnt[k] < 64) any_gsmall = 1;
-        }
-        if (any_small) {
-            kp_seg_erode_seeds(cand_seed, w, h, 3, 1, aux_ero, htmp_ws);
+            if (gseed_cnt[k] > 0) continue;
+            int best_margin = -256;
             for (size_t i = 0; i < np; i++) {
-                int s = (int)aux_ero[i] - 1;
-                if (s >= 0 && s < K && seed_cnt[s] < 64 && dirichlet[i] < 0) dirichlet[i] = aux_ero[i];
+                if (p_arr[k].pm[i] < 128u) continue;
+                uint8_t sec = (kp_feat_b1k(feat[i]) == (int8_t)k) ? feat[i].b2v : feat[i].b1v;
+                int m = (int)p_arr[k].pm[i] - (int)sec;
+                if (m > best_margin) best_margin = m;
             }
-        }
-        if (any_gsmall) {
-            uint8_t need_gs[KP_SEG_MAX_PANELS] = {0};
-            for (int k = 0; k < K; k++) need_gs[k] = (gseed_cnt[k] < 64) ? 1u : 0u;
-            kp_seg_erode_seeds(geo_cand, w, h, 3, 0, aux_ero, htmp_ws);
+            int thr_m = best_margin - 16;
             for (size_t i = 0; i < np; i++) {
-                int gs = (int)aux_ero[i];
-                if (gs >= 0 && gs < K && need_gs[gs] && geo_seed[i] < 0) {
-                    geo_seed[i] = aux_ero[i];
-                    gseed_cnt[gs]++;
-                }
-            }
-        }
-        /* Per-panel relative-margin fallback: guarantees ZERO admitted panels run with 0 geodesic
-         * seeds even when a soft mask sits in [128, 214] or overlaps a faint neighbor skirt! */
-        int any_zero = 0;
-        for (int k = 0; k < K; k++) if (gseed_cnt[k] < 16) any_zero = 1;
-        if (any_zero) {
-            int8_t *rel_cand = cand_seed;
-            for (size_t i = 0; i < np; i++) {
-                int best_k = (int)kp_feat_b1k(feat[i]);
-                uint8_t best_v = feat[i].b1v, sec_v = feat[i].b2v;
-                rel_cand[i] = (best_k >= 0 && gseed_cnt[best_k] < 16
-                               && best_v >= 128u && (int)best_v - (int)sec_v >= 48)
-                              ? (int8_t)best_k : -1;
-            }
-            kp_seg_erode_seeds(rel_cand, w, h, 2, 0, aux_ero, htmp_ws);
-            for (size_t i = 0; i < np; i++) {
-                int gs = (int)aux_ero[i];
-                if (gs >= 0 && gs < K && geo_seed[i] < 0) {
-                    geo_seed[i] = aux_ero[i];
-                    gseed_cnt[gs]++;
-                }
-            }
-            /* Final safety net for ultra-thin or softly contested panels still at 0 seeds */
-            for (int k = 0; k < K; k++) {
-                if (gseed_cnt[k] > 0) continue;
-                int best_margin = -256;
-                for (size_t i = 0; i < np; i++) {
-                    if (p_arr[k].pm[i] < 128u) continue;
-                    uint8_t sec = (kp_feat_b1k(feat[i]) == (int8_t)k) ? feat[i].b2v : feat[i].b1v;
-                    int m = (int)p_arr[k].pm[i] - (int)sec;
-                    if (m > best_margin) best_margin = m;
-                }
-                int thr_m = best_margin - 16;
-                for (size_t i = 0; i < np; i++) {
-                    if (p_arr[k].pm[i] < 128u || geo_seed[i] >= 0) continue;
-                    uint8_t sec = (kp_feat_b1k(feat[i]) == (int8_t)k) ? feat[i].b2v : feat[i].b1v;
-                    if ((int)p_arr[k].pm[i] - (int)sec >= thr_m) {
-                        geo_seed[i] = (int8_t)k;
-                        gseed_cnt[k]++;
-                    }
+                if (p_arr[k].pm[i] < 128u || geo_seed[i] >= 0) continue;
+                uint8_t sec = (kp_feat_b1k(feat[i]) == (int8_t)k) ? feat[i].b2v : feat[i].b1v;
+                if ((int)p_arr[k].pm[i] - (int)sec >= thr_m) {
+                    geo_seed[i] = (int8_t)k;
+                    gseed_cnt[k]++;
                 }
             }
         }
     }
+    return max_px_act;
+}
 
-    /* Run Exact-D1 Global Top-2 Anisotropic Geodesic Transform across the full W x H grid */
-    if (kp_seg_global_geodesic_top2(g_eff, is_dark, feat, p_arr, K, geo_seed, dirichlet, aid_r,
-                                    &wall_pos[0][0], &wall_lo[0][0], &wall_hi[0][0], &wall_thick[0][0],
-                                    inset_act, w, h, &geo) != 0) {
-        goto cleanup;
-    }
-
-    /* Allocate `node_of_px` AFTER geodesic frees `q.pool` (reuses freed heap & cuts peak RSS!) */
-    node_of_px = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
-    /* Compact active atom IDs [0 .. n_act_atoms - 1], then active band pixels [n_act_atoms .. n_act - 1]
-     * (single pass when n_atoms == 0 using exact `max_px_act` upper bound!). */
-    atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
-    act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
-    act_gn_owner = (aid_r && gn_owner) ? (int *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int)) : NULL;
-    act_px_idx = (int32_t *)kp_malloc_n((size_t)kp_max_i(1, max_px_act), sizeof(int32_t));
-    if (!node_of_px || (aid_r && (!atom_remap || !act_atom_kind || (gn_owner && !act_gn_owner))) || !act_px_idx) {
-        goto cleanup;
-    }
-    int32_t n_act = 0;
-    int32_t n_act_atoms = 0;
-    if (aid_r) {
-        for (int a = 0; a <= n_atoms; a++) atom_remap[a] = -1;
-        for (size_t i = 0; i < np; i++) {
-            int32_t aid = aid_r[i];
-            if (aid > 0) {
-                if (atom_remap[aid] < 0) {
-                    atom_remap[aid] = n_act;
-                    act_atom_kind[n_act] = atom_kind[aid];
-                    if (act_gn_owner) act_gn_owner[n_act] = gn_owner[aid];
-                    n_act++;
-                }
-                node_of_px[i] = atom_remap[aid];
-            } else if (dirichlet[i] >= 0) {
-                node_of_px[i] = -(int32_t)(dirichlet[i] + 1);
-            } else {
-                node_of_px[i] = 0;
-            }
-        }
-        n_act_atoms = n_act;
-        int32_t pi = 0;
-        for (size_t i = 0; i < np; i++) {
-            if (aid_r[i] == 0 && dirichlet[i] < 0) {
-                node_of_px[i] = n_act++;
-                act_px_idx[pi++] = (int32_t)i;
-            }
-        }
-    } else {
-        int32_t pi = 0;
-        for (size_t i = 0; i < np; i++) {
-            int8_t d = dirichlet[i];
-            if (d >= 0) {
-                node_of_px[i] = -(int32_t)(d + 1);
-            } else {
-                node_of_px[i] = n_act++;
-                act_px_idx[pi++] = (int32_t)i;
-            }
-        }
-    }
-    free(atom_remap); atom_remap = NULL;
-    free(gn_owner); gn_owner = NULL;
-    /* Both `dirichlet` and `geo_seed` inside `scratch_i32` are now dead -> reuse `scratch_i32` for `ilbl`! */
-
-    /* Build compact edge list touching >= 1 active node + accumulate exact-D1 Q20 node degree */
+/* Stage 4 helper: Build compact quotient-graph edge list, exact-D1 Q20 node degrees, and ink CC flags. */
+static int kp_seg_stage4_build_edges_and_ink_flags(
+    const uint8_t *ink, const kp_geo_feat_t *feat, const kp_spmask_t *p_arr, int K,
+    const int32_t *node_of_px, int32_t n_act, int w, int h, int max_gap,
+    int32_t *ilbl,
+    kp_seg_edge_t **out_edges, size_t *out_n_edges, int64_t **out_deg_q20,
+    uint8_t **out_cc_flags, int *out_n_ic
+) {
+    if (!ink || !feat || !node_of_px || w <= 0 || h <= 0) return -1;
+    size_t np = (size_t)w * (size_t)h;
     size_t n_edges = 0, edge_cap = (size_t)kp_max_i(64, n_act) * 2u + 256u;
-    edges = (kp_seg_edge_t *)kp_malloc_n(edge_cap, sizeof(kp_seg_edge_t));
-    deg_q20 = (int64_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), sizeof(int64_t));
-    if (!edges || !deg_q20) goto cleanup;
+    kp_seg_edge_t *edges = (kp_seg_edge_t *)kp_malloc_n(edge_cap, sizeof(kp_seg_edge_t));
+    int64_t *deg_q20 = (int64_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), sizeof(int64_t));
+    if (!edges || !deg_q20) { free(edges); free(deg_q20); return -1; }
 
     int edge_oom = 0;
     for (int y = 0; y < h && !edge_oom; y++) {
@@ -3857,54 +3592,44 @@ KP_API int kp_segment_ml_masks_u8(
                 continue;
             }
             int32_t u = nr[x];
-            /* Horizontal neighbor (x + 1, y) */
             if (x + 1 < w) {
                 int32_t v = nr[x + 1];
                 if (u != v && (u >= 0 || v >= 0)) {
                     if (n_edges >= edge_cap) {
-                        size_t ncap = 0, nbytes = 0;
-                        if (edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes)) {
+                        size_t nbytes = 0;
+                        if (edge_cap == 0u || edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes) || nbytes == 0u) {
                             edge_oom = 1; break;
                         }
-                        ncap = edge_cap * 2u;
                         kp_seg_edge_t *ne = (kp_seg_edge_t *)realloc(edges, nbytes);
                         if (!ne) { edge_oom = 1; break; }
-                        edges = ne; edge_cap = ncap;
+                        edges = ne; edge_cap *= 2u;
                     }
                     size_t p = row + (size_t)x;
                     float we = kp_seg_edge_weight_feat(feat, 0, p, p + 1u);
-                    int32_t eu = (u >= 0) ? u : v;
-                    int32_t ev = (u >= 0) ? v : u;
-                    edges[n_edges].u = eu;
-                    edges[n_edges].v = ev;
-                    edges[n_edges].w = we;
+                    int32_t eu = (u >= 0) ? u : v, ev = (u >= 0) ? v : u;
+                    edges[n_edges].u = eu; edges[n_edges].v = ev; edges[n_edges].w = we;
                     n_edges++;
                     int64_t wq = kp_seg_llround_d((double)we * 1048576.0);
                     deg_q20[eu] += wq;
                     if (ev >= 0) deg_q20[ev] += wq;
                 }
             }
-            /* Vertical neighbor (x, y + 1) */
             if (nr1) {
                 int32_t v = nr1[x];
                 if (u != v && (u >= 0 || v >= 0)) {
                     if (n_edges >= edge_cap) {
-                        size_t ncap = 0, nbytes = 0;
-                        if (edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes)) {
+                        size_t nbytes = 0;
+                        if (edge_cap == 0u || edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes) || nbytes == 0u) {
                             edge_oom = 1; break;
                         }
-                        ncap = edge_cap * 2u;
                         kp_seg_edge_t *ne = (kp_seg_edge_t *)realloc(edges, nbytes);
                         if (!ne) { edge_oom = 1; break; }
-                        edges = ne; edge_cap = ncap;
+                        edges = ne; edge_cap *= 2u;
                     }
                     size_t p = row + (size_t)x;
                     float we = kp_seg_edge_weight_feat(feat, 1, p, p + (size_t)w);
-                    int32_t eu = (u >= 0) ? u : v;
-                    int32_t ev = (u >= 0) ? v : u;
-                    edges[n_edges].u = eu;
-                    edges[n_edges].v = ev;
-                    edges[n_edges].w = we;
+                    int32_t eu = (u >= 0) ? u : v, ev = (u >= 0) ? v : u;
+                    edges[n_edges].u = eu; edges[n_edges].v = ev; edges[n_edges].w = we;
                     n_edges++;
                     int64_t wq = kp_seg_llround_d((double)we * 1048576.0);
                     deg_q20[eu] += wq;
@@ -3913,93 +3638,77 @@ KP_API int kp_segment_ml_masks_u8(
             }
         }
     }
-    if (edge_oom) goto cleanup;
+    if (edge_oom) { free(edges); free(deg_q20); return -1; }
 
-    /* Single CC pass over `ink` reusing `scratch_i32` before freeing `feat` (cuts peak RSS by 22 MB!):
-     * (1) bit 0 = tiny isolated outer gutter dust (< 8px and <= 4px extent strictly outside all panel boxes & masks);
-     * (2) bit 1 = ink CC physically connected to any confident neural mask (pm >= 128);
-     * (3) bit 2 = local detached stroke CC straddling `max_gap` (atomic non-shearing non-erasure!). */
-    int32_t *ilbl = scratch_i32;
     int n_ic = 0;
-    {
-        int *ibox = kp_seg_cc_label_dyn(ink, w, h, ilbl, 8192, 131072, &n_ic);
-        if (ibox && n_ic > 0) {
-            cc_flags = (uint8_t *)calloc((size_t)n_ic, 1u);
-            if (cc_flags) {
-                for (size_t i = 0; i < np; i++) {
-                    int32_t c = ilbl[i];
-                    if (c > 0 && c <= n_ic && !(cc_flags[c - 1] & 2u)) {
-                        uint8_t bv = feat[i].b1v;
-                        if (bv >= 128u) cc_flags[c - 1] |= 2u;
-                        else if (bv >= 32u) cc_flags[c - 1] |= 1u;
-                        else if (bv >= 13u) cc_flags[c - 1] |= 4u;
-                    }
-                }
-                for (int ci = 0; ci < n_ic; ci++) {
-                    uint8_t f = cc_flags[ci];
-                    int cx0 = ibox[ci * 5 + 0], cy0 = ibox[ci * 5 + 1];
-                    int cx1 = ibox[ci * 5 + 2], cy1 = ibox[ci * 5 + 3];
-                    int cw = cx1 - cx0, ch = cy1 - cy0;
-                    int ca = ibox[ci * 5 + 4];
-                    int in_pbox = 0, near_pbox = 0;
-                    for (int k = 0; k < K; k++) {
-                        kp_sbox_t kb = p_arr[k].box;
-                        int dx = kp_max_i(0, kp_max_i(kb.x0 - cx1, cx0 - kb.x1));
-                        int dy = kp_max_i(0, kp_max_i(kb.y0 - cy1, cy0 - kb.y1));
-                        if (dx == 0 && dy == 0) { in_pbox = 1; near_pbox = 1; break; }
-                        if (dx + dy <= max_gap) near_pbox = 1;
-                    }
-                    uint8_t out_f = 0u;
-                    if (!in_pbox && (f & 3u) == 0u && ca < 8 && kp_max_i(cw, ch) <= 4) {
-                        out_f = 1u; /* is_dust (strictly outside all panel boxes) */
-                    } else {
-                        if (f & 2u) {
-                            out_f |= 2u; /* ink_conn */
-                            /* Keep bounded connected overhangs (e.g. protruding swords/whips straddling
-                             * conn_max_gap) atomic so tips never shear, without swallowing huge frames! */
-                            int min_far = 1000000000;
-                            for (int k = 0; k < K; k++) {
-                                kp_sbox_t kb = p_arr[k].box;
-                                int fx = kp_max_i(0, kp_max_i(kb.x0 - cx0, cx1 - kb.x1));
-                                int fy = kp_max_i(0, kp_max_i(kb.y0 - cy0, cy1 - kb.y1));
-                                if (fx + fy < min_far) min_far = fx + fy;
-                            }
-                            if (min_far <= max_gap * 6) out_f |= 4u;
-                        } else if (kp_max_i(cw, ch) <= max_gap * 2 && (near_pbox || (f & 5u))) {
-                            out_f |= 4u; /* cc_any_near: keep straddling local detached stroke intact */
-                        }
-                    }
-                    cc_flags[ci] = out_f;
+    uint8_t *cc_flags = NULL;
+    int *ibox = kp_seg_cc_label_dyn(ink, w, h, ilbl, 8192, 131072, &n_ic);
+    if (ibox && n_ic > 0) {
+        cc_flags = (uint8_t *)calloc((size_t)n_ic, 1u);
+        if (cc_flags) {
+            for (size_t i = 0; i < np; i++) {
+                int32_t c = ilbl[i];
+                if (c > 0 && c <= n_ic && !(cc_flags[c - 1] & 2u)) {
+                    uint8_t bv = feat[i].b1v;
+                    if (bv >= 128u) cc_flags[c - 1] |= 2u;
+                    else if (bv >= 32u) cc_flags[c - 1] |= 1u;
+                    else if (bv >= 13u) cc_flags[c - 1] |= 4u;
                 }
             }
+            for (int ci = 0; ci < n_ic; ci++) {
+                uint8_t f = cc_flags[ci];
+                int cx0 = ibox[ci * 5 + 0], cy0 = ibox[ci * 5 + 1];
+                int cx1 = ibox[ci * 5 + 2], cy1 = ibox[ci * 5 + 3];
+                int cw = cx1 - cx0, ch = cy1 - cy0, ca = ibox[ci * 5 + 4];
+                int in_pbox = 0, near_pbox = 0;
+                for (int k = 0; k < K; k++) {
+                    kp_sbox_t kb = p_arr[k].box;
+                    int dx = kp_max_i(0, kp_max_i(kb.x0 - cx1, cx0 - kb.x1));
+                    int dy = kp_max_i(0, kp_max_i(kb.y0 - cy1, cy0 - kb.y1));
+                    if (dx == 0 && dy == 0) { in_pbox = 1; near_pbox = 1; break; }
+                    if (dx + dy <= max_gap) near_pbox = 1;
+                }
+                uint8_t out_f = 0u;
+                if (!in_pbox && (f & 3u) == 0u && ca < 8 && kp_max_i(cw, ch) <= 4) {
+                    out_f = 1u;
+                } else if (f & 2u) {
+                    out_f |= 2u;
+                    int min_far = 1000000000;
+                    for (int k = 0; k < K; k++) {
+                        kp_sbox_t kb = p_arr[k].box;
+                        int fx = kp_max_i(0, kp_max_i(kb.x0 - cx0, cx1 - kb.x1));
+                        int fy = kp_max_i(0, kp_max_i(kb.y0 - cy0, cy1 - kb.y1));
+                        if (fx + fy < min_far) min_far = fx + fy;
+                    }
+                    if (min_far <= max_gap * 6) out_f |= 4u;
+                } else if (kp_max_i(cw, ch) <= max_gap * 2 && (near_pbox || (f & 5u))) {
+                    out_f |= 4u;
+                }
+                cc_flags[ci] = out_f;
+            }
         }
-        free(ibox);
     }
-    free(feat); feat = NULL;
+    free(ibox);
 
-    /* Allocate primal u, u_bar, unary d, forbid_bg, dual q, and Q20 divergence accumulator */
-    size_t nl = 0, eq_sz = 0;
-    if (!kp_mul_size((size_t)kp_max_i(1, n_act), (size_t)L, &nl)
-        || !kp_mul_size(kp_max_i64(1, (int64_t)n_edges) > 0 ? (size_t)(n_edges > 0 ? n_edges : 1u) : 1u, (size_t)L, &eq_sz)) {
-        goto cleanup;
-    }
-    u_cur = (float *)kp_calloc_n(nl, sizeof(float));
-    u_bar = (float *)kp_calloc_n(nl, sizeof(float));
-    unary = (float *)kp_calloc_n(nl, sizeof(float));
-    tau = (float *)kp_malloc_n((size_t)kp_max_i(1, n_act), sizeof(float));
-    forbid_bg = (uint8_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), 1u);
-    dual_qf = (kp_pdhg_qf_t *)kp_calloc_n(eq_sz, sizeof(kp_pdhg_qf_t));
-    div_q20 = (int64_t *)kp_malloc_n(nl, sizeof(int64_t));
+    *out_edges = edges;
+    *out_n_edges = n_edges;
+    *out_deg_q20 = deg_q20;
+    *out_cc_flags = cc_flags;
+    *out_n_ic = n_ic;
+    return 0;
+}
 
-    if (!u_cur || !u_bar || !unary || !tau || !forbid_bg || !dual_qf || !div_q20) {
-        goto cleanup;
-    }
-
-    /* Populate atomic supernode unary potentials in exact int64_t (0-ULP D1!).
-     * Balloons (kind 1) integrate neural overlap across the balloon body (handles protruding
-     * dialogue crossing borders cleanly); text/SFX (kind 2) & compact glyphs (kind 3) fuse
-     * geodesic-gated neural fidelity with global anisotropic geodesic reachability so cross-gutter
-     * blurry neural skirts can never steal a neighbor panel's SFX or glyphs! */
+/* Stage 4 helper: Populate atomic supernode and active-pixel geodesic-gated unary potentials. */
+static int kp_seg_stage4_populate_unaries(
+    const uint8_t *ink, const kp_spmask_t *p_arr, int K, int w, int h, int max_gap,
+    const kp_geo_px_t *geo, const int32_t *node_of_px,
+    int32_t n_act_atoms, int32_t n_act,
+    const uint8_t *act_atom_kind, const int *act_gn_owner, const kp_sbox_t *snap_box,
+    const int32_t *act_px_idx, const int64_t *deg_q20,
+    const int32_t *ilbl, const uint8_t *cc_flags, int n_ic,
+    float *unary, uint8_t *forbid_bg, float *tau, float *u_cur
+) {
+    int L = K + 1;
     if (n_act_atoms > 0) {
         size_t ak_n = 0;
         int64_t *a_sum = kp_mul_size((size_t)n_act_atoms, (size_t)K, &ak_n)
@@ -4009,115 +3718,97 @@ KP_API int kp_segment_ml_masks_u8(
         kp_sbox_t *a_box = (kp_sbox_t *)kp_malloc_n((size_t)n_act_atoms, sizeof(kp_sbox_t));
         if (!a_sum || !a_geo || !a_cnt || !a_box) {
             free(a_sum); free(a_geo); free(a_cnt); free(a_box);
-            goto cleanup;
+            return -1;
         }
-        {
-            for (int a = 0; a < n_act_atoms; a++) {
-                a_box[a] = kp_sbox_mk(w, h, -1, -1);
-            }
-            for (int y = 0; y < h; y++) {
-                size_t row = (size_t)y * (size_t)w;
-                for (int x = 0; x < w; x++) {
-                    size_t p = row + (size_t)x;
-                    int32_t nid = node_of_px[p];
-                    if (nid < 0 || nid >= n_act_atoms) continue;
-                    kp_sbox_t *ab = &a_box[nid];
-                    if (x < ab->x0) ab->x0 = x;
-                    if (x + 1 > ab->x1) ab->x1 = x + 1;
-                    if (y < ab->y0) ab->y0 = y;
-                    if (y + 1 > ab->y1) ab->y1 = y + 1;
-                    a_cnt[nid]++;
-                    int64_t *sr = a_sum + (size_t)nid * (size_t)K;
-                    int64_t *gr = a_geo + (size_t)nid * (size_t)K;
-                    kp_geo_px_t gp_at = geo[p];
-                    int use_geo = (act_atom_kind[nid] != 1u && (int32_t)gp_at.d1 < KP_GEO_MAX_DIST);
-                    for (int k = 0; k < K; k++) {
-                        if (use_geo) {
-                            float g_ml = kp_geo_gate_ml_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, k);
-                            float g_rc = kp_geo_gate_reach_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, gp_at.k2, k);
-                            sr[k] += kp_seg_llround_d((double)p_arr[k].pm[p] * (double)g_ml * 16.0);
-                            gr[k] += kp_seg_llround_d((double)g_rc * 1024.0);
-                        } else {
-                            sr[k] += (int64_t)p_arr[k].pm[p] * 16LL;
-                        }
+        for (int a = 0; a < n_act_atoms; a++) a_box[a] = kp_sbox_mk(w, h, -1, -1);
+        for (int y = 0; y < h; y++) {
+            size_t row = (size_t)y * (size_t)w;
+            for (int x = 0; x < w; x++) {
+                size_t p = row + (size_t)x;
+                int32_t nid = node_of_px[p];
+                if (nid < 0 || nid >= n_act_atoms) continue;
+                kp_sbox_t *ab = &a_box[nid];
+                if (x < ab->x0) ab->x0 = x;
+                if (x + 1 > ab->x1) ab->x1 = x + 1;
+                if (y < ab->y0) ab->y0 = y;
+                if (y + 1 > ab->y1) ab->y1 = y + 1;
+                a_cnt[nid]++;
+                int64_t *sr = a_sum + (size_t)nid * (size_t)K;
+                int64_t *gr = a_geo + (size_t)nid * (size_t)K;
+                kp_geo_px_t gp_at = geo[p];
+                int use_geo = (act_atom_kind[nid] != 1u && (int32_t)gp_at.d1 < KP_GEO_MAX_DIST);
+                for (int k = 0; k < K; k++) {
+                    if (use_geo) {
+                        float g_ml = kp_geo_gate_ml_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, k);
+                        float g_rc = kp_geo_gate_reach_at((int32_t)gp_at.d1, gp_at.k1, (int32_t)gp_at.d2, gp_at.k2, k);
+                        sr[k] += kp_seg_llround_d((double)p_arr[k].pm[p] * (double)g_ml * 16.0);
+                        gr[k] += kp_seg_llround_d((double)g_rc * 1024.0);
+                    } else {
+                        sr[k] += (int64_t)p_arr[k].pm[p] * 16LL;
                     }
                 }
             }
-
-            for (int a = 0; a < n_act_atoms; a++) {
-                forbid_bg[a] = 1u;
-                float deg_f = (float)((double)deg_q20[a] / 1048576.0);
-                float scale = 3.0f * (deg_f > 4.0f ? deg_f : 4.0f);
-                float *dr = unary + (size_t)a * (size_t)L;
-                int64_t tot = 0, gtot = 0;
-                const int64_t *sr = a_sum + (size_t)a * (size_t)K;
-                const int64_t *gr = a_geo + (size_t)a * (size_t)K;
-                for (int k = 0; k < K; k++) { tot += sr[k]; gtot += gr[k]; }
-                if (act_atom_kind[a] == 4u || act_atom_kind[a] == 5u) {
-                    int owner_k = act_gn_owner ? act_gn_owner[a] : -1;
-                    if (owner_k >= 0 && owner_k < K) {
+        }
+        for (int a = 0; a < n_act_atoms; a++) {
+            forbid_bg[a] = 1u;
+            float deg_f = (float)((double)deg_q20[a] / 1048576.0);
+            float scale = 3.0f * (deg_f > 4.0f ? deg_f : 4.0f);
+            float *dr = unary + (size_t)a * (size_t)L;
+            int64_t tot = 0, gtot = 0;
+            const int64_t *sr = a_sum + (size_t)a * (size_t)K;
+            const int64_t *gr = a_geo + (size_t)a * (size_t)K;
+            for (int k = 0; k < K; k++) { tot += sr[k]; gtot += gr[k]; }
+            if (act_atom_kind[a] == 4u || act_atom_kind[a] == 5u) {
+                int owner_k = act_gn_owner ? act_gn_owner[a] : -1;
+                if (owner_k >= 0 && owner_k < K) {
                         dr[owner_k + 1] = -scale;
                         continue;
                     }
-                    /* Unresolved Stage 3D cluster: match the exact post-snap L3 `max_gap` boundary!
-                     * Interior/near-panel clusters (`tot > 0` or within `max_gap` of any `snap_box[k]`,
-                     * e.g. sky twigs) preserve `forbid_bg = 1u`; strictly detached outer-margin text
-                     * (`tot == 0` AND beyond `max_gap` of every `snap_box[k]`) stays background! */
-                    int near_panel = (tot > 0) ? 1 : 0;
-                    if (!near_panel && a_box[a].x1 > a_box[a].x0) {
-                        for (int k = 0; k < K; k++) {
-                            kp_sbox_t kb = snap_box ? snap_box[k] : p_arr[k].box;
-                            int dx = kp_max_i(0, kp_max_i(kb.x0 - a_box[a].x1, a_box[a].x0 - kb.x1));
-                            int dy = kp_max_i(0, kp_max_i(kb.y0 - a_box[a].y1, a_box[a].y0 - kb.y1));
-                            if (dx + dy <= max_gap) { near_panel = 1; break; }
-                        }
+                int near_panel = (tot > 0) ? 1 : 0;
+                if (!near_panel && a_box[a].x1 > a_box[a].x0) {
+                    for (int k = 0; k < K; k++) {
+                        kp_sbox_t kb = snap_box ? snap_box[k] : p_arr[k].box;
+                        int dx = kp_max_i(0, kp_max_i(kb.x0 - a_box[a].x1, a_box[a].x0 - kb.x1));
+                        int dy = kp_max_i(0, kp_max_i(kb.y0 - a_box[a].y1, a_box[a].y0 - kb.y1));
+                        if (dx + dy <= max_gap) { near_panel = 1; break; }
                     }
-                    if (!near_panel) {
+                }
+                if (!near_panel) {
                         forbid_bg[a] = 0u;
                         dr[0] = -scale;
                         continue;
                     }
+            }
+            if (tot > 0 || gtot > 0) {
+                float inv_t = (tot > 0) ? (1.0f / (float)tot) : 0.0f;
+                float inv_g = (gtot > 0) ? (1.0f / (float)gtot) : 0.0f;
+                float w_ml = (gtot > 0) ? 0.55f : 1.0f;
+                float w_geo = (gtot > 0) ? 0.45f : 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float score = w_ml * ((float)sr[k] * inv_t) + w_geo * ((float)gr[k] * inv_g);
+                    dr[k + 1] = -scale * score;
                 }
-                if (tot > 0 || gtot > 0) {
-                    float inv_t = (tot > 0) ? (1.0f / (float)tot) : 0.0f;
-                    float inv_g = (gtot > 0) ? (1.0f / (float)gtot) : 0.0f;
-                    float w_ml = (gtot > 0) ? 0.55f : 1.0f;
-                    float w_geo = (gtot > 0) ? 0.45f : 0.0f;
-                    for (int k = 0; k < K; k++) {
-                        float score = w_ml * ((float)sr[k] * inv_t) + w_geo * ((float)gr[k] * inv_g);
-                        dr[k + 1] = -scale * score;
-                    }
-                } else if (a_box[a].x1 > a_box[a].x0) {
-                    float best_pr = 0.0f;
-                    for (int k = 0; k < K; k++) {
-                        float pr = kp_seg_noncolliding_prox(a_box[a], p_arr, K, k, max_gap, w, h);
-                        dr[k + 1] = -scale * pr;
-                        if (pr > best_pr) best_pr = pr;
-                    }
-                    if (best_pr <= 0.0f) {
-                        forbid_bg[a] = 0u;
-                        dr[0] = -scale;
-                    }
+            } else if (a_box[a].x1 > a_box[a].x0) {
+                float best_pr = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float pr = kp_seg_noncolliding_prox(a_box[a], p_arr, K, k, max_gap, w, h);
+                    dr[k + 1] = -scale * pr;
+                    if (pr > best_pr) best_pr = pr;
                 }
+                if (best_pr <= 0.0f) { forbid_bg[a] = 0u; dr[0] = -scale; }
             }
         }
-        free(a_sum);
-        free(a_geo);
-        free(a_cnt);
-        free(a_box);
+        free(a_sum); free(a_geo); free(a_cnt); free(a_box);
     }
 
-    /* Populate active pixel node unary potentials using exact global anisotropic geodesic gating */
     int conn_max_gap = max_gap * 3;
     for (int32_t i = n_act_atoms; i < n_act; i++) {
         int32_t pi = i - n_act_atoms;
         size_t p = (size_t)act_px_idx[pi];
         float *dr = unary + (size_t)i * (size_t)L;
         kp_geo_px_t gp_at = geo[p];
-        int32_t d1p = (int32_t)gp_at.d1;
-        int32_t d2p = (int32_t)gp_at.d2;
-        int8_t k1p = gp_at.k1;
-        int8_t k2p = gp_at.k2;
+        int32_t d1p = (int32_t)gp_at.d1, d2p = (int32_t)gp_at.d2;
+        int8_t k1p = gp_at.k1, k2p = gp_at.k2;
         uint8_t cf_p = 0u;
         if (cc_flags && ilbl) {
             int32_t c = ilbl[p];
@@ -4132,7 +3823,6 @@ KP_API int kp_segment_ml_masks_u8(
             float gate_ml = kp_geo_gate_ml_at(d1p, k1p, d2p, k);
             float p_eff = pv * gate_ml;
             if (p_eff > p_eff_max) p_eff_max = p_eff;
-            /* Pure scale-invariant Top-2 geodesic affinity strictly for verified (k1, k2) panels */
             float gate_reach = kp_geo_gate_reach_at(d1p, k1p, d2p, k2p, k);
             float geo_term = (is_real_ink && d1p < KP_GEO_MAX_DIST) ? (0.32f * gate_reach) : 0.0f;
             dr[k + 1] = -0.55f * p_eff - geo_term;
@@ -4152,9 +3842,6 @@ KP_API int kp_segment_ml_masks_u8(
                 }
             }
             if (any_near) {
-                /* Non-erasure constraint: non-dust ink inside, connected to, or within max_gap of a
-                 * neural panel cannot take background label 0, while detached unpredicted panels
-                 * remain observable to the 10-axis hybrid safety arbiter! */
                 forbid_bg[i] = 1u;
                 if (p_eff_max < 0.10f && d1p >= KP_GEO_MAX_DIST) {
                     for (int k = 0; k < K; k++) {
@@ -4169,18 +3856,9 @@ KP_API int kp_segment_ml_masks_u8(
             dr[0] = -0.35f * (1.0f - p_eff_max);
         }
     }
-    free(act_atom_kind); act_atom_kind = NULL;
-    free(act_gn_owner); act_gn_owner = NULL;
-    free(geo); geo = NULL;
-    free(cc_flags); cc_flags = NULL;
 
-    /* Precompute Pock-Chambolle diagonal primal step sizes tau_i = 0.98 / deg_w[i] */
     for (int32_t i = 0; i < n_act; i++) {
         tau[i] = kp_seg_pdhg_primal_tau_inline(deg_q20[i]);
-    }
-
-    /* Initialize primal u_cur from unary potentials (exact D1) */
-    for (int32_t i = 0; i < n_act; i++) {
         const float *dr = unary + (size_t)i * (size_t)L;
         float *ur = u_cur + (size_t)i * (size_t)L;
         int start_k = forbid_bg[i] ? 1 : 0;
@@ -4191,53 +3869,55 @@ KP_API int kp_segment_ml_masks_u8(
         }
         ur[best_k] = 1.0f;
     }
+    return 0;
+}
 
-    memcpy(u_bar, u_cur, nl * sizeof(float));
-
-    /* Diagonally-Preconditioned Chambolle-Pock PDHG (Exact Q20 divergence => 0-ULP D1!)
-     * Exact-0-ULP L1-resident 64-bit active-frontier bitsets (`edge_bits` & `node_bits`) visit
-     * ONLY awake edges & nodes in strict ascending memory order (maximizing hardware prefetch)
-     * while interleaved `dual_qf = {q, fq}` eliminates dual cache misses and maintains exact
-     * associative int64 Q20 divergence deltas (`fq_n - fq_o`) — 0-ULP bit-exact!
-     * At it = 23, 31, 39, 47, 55, evaluates the Lean-proved exact epsilon-strongly-convex
-     * weak-duality gap certificate `P(u) - D_low(q) >= 0` and stops when avg_gap <= 5e-5/node! */
+/* Stage 4 helper: Diagonally-Preconditioned Chambolle-Pock PDHG with L1-resident active-frontier
+ * bitsets and Lean-proved exact Q20 weak-duality gap early-stop certificate. */
+static int kp_seg_stage4_solve_pdhg(
+    int32_t n_act, int L, size_t n_edges, const kp_seg_edge_t *edges,
+    const float *unary, const uint8_t *forbid_bg, const float *tau,
+    float *u_cur, float *u_bar, kp_pdhg_qf_t *dual_qf, int64_t *div_q20
+) {
+    if (n_act <= 0 || L <= 1 || L > KP_SEG_MAX_PANELS + 1) return 0;
     const float eps_convex = 1e-3f;
     float tmp_in[KP_SEG_MAX_PANELS + 1];
     float tmp_out[KP_SEG_MAX_PANELS + 1];
+    memset(tmp_in, 0, sizeof(tmp_in));
+    memset(tmp_out, 0, sizeof(tmp_out));
     const uint64_t KP_STEADY_BIT = (1ULL << 63);
     const uint64_t KP_LABEL_MASK = ~KP_STEADY_BIT;
+    size_t nl = (size_t)n_act * (size_t)L;
     size_t n_edges_alloc = (n_edges > 0u) ? n_edges : 1u;
-    size_t n_act_alloc = (size_t)kp_max_i(1, n_act);
+    size_t n_act_alloc = (size_t)n_act;
     size_t adj_cnt = 0u;
     for (size_t ei = 0; ei < n_edges; ei++) adj_cnt += (edges[ei].v >= 0) ? 2u : 1u;
     size_t adj_alloc = (adj_cnt > 0u) ? adj_cnt : 1u;
     size_t e_words = (n_edges > 0u) ? ((n_edges + 63u) >> 6) : 1u;
-    size_t n_words = (n_act > 0) ? (((size_t)n_act + 63u) >> 6) : 1u;
+    size_t n_words = ((size_t)n_act + 63u) >> 6;
 
-    fe = (kp_pdhg_fast_edge_t *)kp_malloc_n(n_edges_alloc, sizeof(kp_pdhg_fast_edge_t));
-    act_mask = (uint64_t *)kp_calloc_n(n_act_alloc, sizeof(uint64_t));
-    adj_off = (int32_t *)kp_calloc_n((size_t)n_act + 1u, sizeof(int32_t));
-    adj_edge = (int32_t *)kp_malloc_n(adj_alloc, sizeof(int32_t));
-    adj_cur = (int32_t *)kp_malloc_n(n_act_alloc, sizeof(int32_t));
-    edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
-    nxt_edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
-    node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
-    nxt_node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
+    kp_pdhg_fast_edge_t *fe = (kp_pdhg_fast_edge_t *)kp_calloc_n(n_edges_alloc, sizeof(kp_pdhg_fast_edge_t));
+    uint64_t *act_mask = (uint64_t *)kp_calloc_n(n_act_alloc, sizeof(uint64_t));
+    int32_t *adj_off = (int32_t *)kp_calloc_n((size_t)n_act + 1u, sizeof(int32_t));
+    int32_t *adj_edge = (int32_t *)kp_calloc_n(adj_alloc, sizeof(int32_t));
+    int32_t *adj_cur = (int32_t *)kp_calloc_n(n_act_alloc, sizeof(int32_t));
+    uint64_t *edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
+    uint64_t *nxt_edge_bits = (uint64_t *)kp_calloc_n(e_words, sizeof(uint64_t));
+    uint64_t *node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
+    uint64_t *nxt_node_bits = (uint64_t *)kp_calloc_n(n_words, sizeof(uint64_t));
     if (!fe || !act_mask || !adj_off || !adj_edge || !adj_cur
         || !edge_bits || !nxt_edge_bits || !node_bits || !nxt_node_bits) {
-        goto cleanup;
+        free(fe); free(act_mask); free(adj_off); free(adj_edge); free(adj_cur);
+        free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
+        return -1;
     }
 
-    /* Populate fast edges and CSR node->edge adjacency in O(n_edges) */
     for (size_t ei = 0; ei < n_edges; ei++) {
         float we = edges[ei].w;
         float wc = (we > 0.0f) ? ((we > 1024.0f) ? 1024.0f : we) : 0.0f;
         int32_t u = edges[ei].u, v = edges[ei].v;
-        fe[ei].u = u;
-        fe[ei].v = v;
-        fe[ei].hw = 0.5f * wc;
-        fe[ei].sw = 0.484375f * wc;
-        fe[ei].qmask = 0ULL;
+        fe[ei].u = u; fe[ei].v = v;
+        fe[ei].hw = 0.5f * wc; fe[ei].sw = 0.484375f * wc; fe[ei].qmask = 0ULL;
         adj_off[u + 1]++;
         if (v >= 0) adj_off[v + 1]++;
     }
@@ -4250,8 +3930,9 @@ KP_API int kp_segment_ml_masks_u8(
         adj_edge[adj_cur[u]++] = (int32_t)ei;
         if (v >= 0) adj_edge[adj_cur[v]++] = (int32_t)ei;
     }
-    free(adj_cur); adj_cur = NULL;
+    free(adj_cur);
 
+    memcpy(u_bar, u_cur, nl * sizeof(float));
     for (int32_t i = 0; i < n_act; i++) {
         const float *ubr = u_bar + (size_t)i * (size_t)L;
         uint64_t m = 0ULL;
@@ -4280,20 +3961,16 @@ KP_API int kp_segment_ml_masks_u8(
                     kp_pdhg_qf_t *qfr = dual_qf + ei * (size_t)L;
                     int64_t *du_acc = div_q20 + (size_t)u * (size_t)L;
                     int64_t *dv_acc = div_q20 + (size_t)v * (size_t)L;
-                    uint64_t m = (mu | mv) & KP_LABEL_MASK;
-                    uint64_t nqm = 0ULL;
+                    uint64_t m = (mu | mv) & KP_LABEL_MASK, nqm = 0ULL;
                     int e_chg = 0;
                     while (m) {
-                        int k = kp_seg_ctz64(m);
-                        m &= m - 1ULL;
+                        int k = kp_seg_ctz64(m); m &= m - 1ULL;
                         float qn = 0.0f;
                         int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(0.0f, ubu[k], ubv[k], hw, sw, &qn);
                         if (qn != 0.0f) {
                             nqm |= (1ULL << (unsigned)k);
-                            any_dual_chg = 1;
-                            e_chg = 1;
-                            qfr[k].q = qn;
-                            qfr[k].fq = (int32_t)fq_n;
+                            any_dual_chg = 1; e_chg = 1;
+                            qfr[k].q = qn; qfr[k].fq = (int32_t)fq_n;
                             if (fq_n != 0) { du_acc[k] += fq_n; dv_acc[k] -= fq_n; }
                         }
                     }
@@ -4307,21 +3984,17 @@ KP_API int kp_segment_ml_masks_u8(
                     const float *ubu = u_bar + (size_t)u * (size_t)L;
                     kp_pdhg_qf_t *qfr = dual_qf + ei * (size_t)L;
                     int64_t *du_acc = div_q20 + (size_t)u * (size_t)L;
-                    uint64_t m = (mu | sm) & KP_LABEL_MASK;
-                    uint64_t nqm = 0ULL;
+                    uint64_t m = (mu | sm) & KP_LABEL_MASK, nqm = 0ULL;
                     int e_chg = 0;
                     while (m) {
-                        int k = kp_seg_ctz64(m);
-                        m &= m - 1ULL;
+                        int k = kp_seg_ctz64(m); m &= m - 1ULL;
                         float ubv_k = (k == sl) ? 1.0f : 0.0f;
                         float qn = 0.0f;
                         int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(0.0f, ubu[k], ubv_k, hw, sw, &qn);
                         if (qn != 0.0f) {
                             nqm |= (1ULL << (unsigned)k);
-                            any_dual_chg = 1;
-                            e_chg = 1;
-                            qfr[k].q = qn;
-                            qfr[k].fq = (int32_t)fq_n;
+                            any_dual_chg = 1; e_chg = 1;
+                            qfr[k].q = qn; qfr[k].fq = (int32_t)fq_n;
                             if (fq_n != 0) du_acc[k] += fq_n;
                         }
                     }
@@ -4337,13 +4010,11 @@ KP_API int kp_segment_ml_masks_u8(
                 size_t e_base = w_i << 6;
                 uint64_t nxt_w = 0ULL;
                 while (ew) {
-                    int bit = kp_seg_ctz64(ew);
-                    ew &= ew - 1ULL;
+                    int bit = kp_seg_ctz64(ew); ew &= ew - 1ULL;
                     size_t ei = e_base + (size_t)bit;
                     kp_pdhg_fast_edge_t *e = &fe[ei];
                     int32_t u = e->u, v = e->v;
-                    uint64_t mq = e->qmask;
-                    uint64_t mu = act_mask[u];
+                    uint64_t mq = e->qmask, mu = act_mask[u];
                     if (v >= 0) {
                         uint64_t mv = act_mask[v];
                         if (mq == 0ULL && mu == mv && (mu & KP_STEADY_BIT)) continue;
@@ -4353,28 +4024,20 @@ KP_API int kp_segment_ml_masks_u8(
                         kp_pdhg_qf_t *qfr = dual_qf + ei * (size_t)L;
                         int64_t *du_acc = div_q20 + (size_t)u * (size_t)L;
                         int64_t *dv_acc = div_q20 + (size_t)v * (size_t)L;
-                        uint64_t m = (mq | mu | mv) & KP_LABEL_MASK;
-                        uint64_t nqm = 0ULL;
+                        uint64_t m = (mq | mu | mv) & KP_LABEL_MASK, nqm = 0ULL;
                         int e_chg = 0, flux_chg = 0;
                         while (m) {
-                            int k = kp_seg_ctz64(m);
-                            m &= m - 1ULL;
-                            float qo = qfr[k].q;
-                            float qn = 0.0f;
+                            int k = kp_seg_ctz64(m); m &= m - 1ULL;
+                            float qo = qfr[k].q, qn = 0.0f;
                             int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(qo, ubu[k], ubv[k], hw, sw, &qn);
                             if (qn != 0.0f) nqm |= (1ULL << (unsigned)k);
                             if (qn != qo) {
-                                any_dual_chg = 1;
-                                e_chg = 1;
+                                any_dual_chg = 1; e_chg = 1;
                                 qfr[k].q = qn;
                                 int64_t fq_o = (int64_t)qfr[k].fq;
                                 qfr[k].fq = (int32_t)fq_n;
                                 int64_t dfq = fq_n - fq_o;
-                                if (dfq != 0) {
-                                    du_acc[k] += dfq;
-                                    dv_acc[k] -= dfq;
-                                    flux_chg = 1;
-                                }
+                                if (dfq != 0) { du_acc[k] += dfq; dv_acc[k] -= dfq; flux_chg = 1; }
                             }
                         }
                         e->qmask = nqm;
@@ -4391,28 +4054,21 @@ KP_API int kp_segment_ml_masks_u8(
                         const float *ubu = u_bar + (size_t)u * (size_t)L;
                         kp_pdhg_qf_t *qfr = dual_qf + ei * (size_t)L;
                         int64_t *du_acc = div_q20 + (size_t)u * (size_t)L;
-                        uint64_t m = (mq | mu | sm) & KP_LABEL_MASK;
-                        uint64_t nqm = 0ULL;
+                        uint64_t m = (mq | mu | sm) & KP_LABEL_MASK, nqm = 0ULL;
                         int e_chg = 0, flux_chg = 0;
                         while (m) {
-                            int k = kp_seg_ctz64(m);
-                            m &= m - 1ULL;
+                            int k = kp_seg_ctz64(m); m &= m - 1ULL;
                             float ubv_k = (k == sl) ? 1.0f : 0.0f;
-                            float qo = qfr[k].q;
-                            float qn = 0.0f;
+                            float qo = qfr[k].q, qn = 0.0f;
                             int64_t fq_n = kp_seg_pdhg_dual_flux_q20_inline(qo, ubu[k], ubv_k, hw, sw, &qn);
                             if (qn != 0.0f) nqm |= (1ULL << (unsigned)k);
                             if (qn != qo) {
-                                any_dual_chg = 1;
-                                e_chg = 1;
+                                any_dual_chg = 1; e_chg = 1;
                                 qfr[k].q = qn;
                                 int64_t fq_o = (int64_t)qfr[k].fq;
                                 qfr[k].fq = (int32_t)fq_n;
                                 int64_t dfq = fq_n - fq_o;
-                                if (dfq != 0) {
-                                    du_acc[k] += dfq;
-                                    flux_chg = 1;
-                                }
+                                if (dfq != 0) { du_acc[k] += dfq; flux_chg = 1; }
                             }
                         }
                         e->qmask = nqm;
@@ -4435,15 +4091,13 @@ KP_API int kp_segment_ml_masks_u8(
                 int32_t n_base = (int32_t)(w_i << 6);
                 uint64_t nxt_nw = 0ULL;
                 while (nw) {
-                    int bit = kp_seg_ctz64(nw);
-                    nw &= nw - 1ULL;
+                    int bit = kp_seg_ctz64(nw); nw &= nw - 1ULL;
                     int32_t i = n_base + bit;
-                    const float *dr = unary + (size_t)i * (size_t)L;
-                    const int64_t *divr = div_q20 + (size_t)i * (size_t)L;
-                    float *ur = u_cur + (size_t)i * (size_t)L;
-                    float *ubr = u_bar + (size_t)i * (size_t)L;
-                    int chg = kp_pdhg_primal_step_node(dr, divr, ur, ubr, L, (int)forbid_bg[i],
-                                                       tau[i], eps_convex, tmp_in, tmp_out, &act_mask[i]);
+                    int chg = kp_pdhg_primal_step_node(
+                        unary + (size_t)i * (size_t)L, div_q20 + (size_t)i * (size_t)L,
+                        u_cur + (size_t)i * (size_t)L, u_bar + (size_t)i * (size_t)L,
+                        L, (int)forbid_bg[i], tau[i], eps_convex, tmp_in, tmp_out, &act_mask[i]
+                    );
                     if (chg) {
                         any_primal_chg = 1;
                         nxt_nw |= (1ULL << (unsigned)bit);
@@ -4472,37 +4126,26 @@ KP_API int kp_segment_ml_masks_u8(
                         if (gik < min_g1) { min_g2 = min_g1; min_g1 = gik; }
                         else if (gik < min_g2) { min_g2 = gik; }
                     }
-                    double eps_d = (double)eps_convex;
-                    double gap12 = min_g2 - min_g1;
+                    double eps_d = (double)eps_convex, gap12 = min_g2 - min_g1;
                     double d_lb = min_g1 + 0.5 * eps_d;
-                    if (gap12 < eps_d) {
-                        double rem = eps_d - gap12;
-                        d_lb -= (rem * rem) / (2.0 * eps_d);
-                    }
+                    if (gap12 < eps_d) { double rem = eps_d - gap12; d_lb -= (rem * rem) / (2.0 * eps_d); }
                     dn_q20 += kp_seg_llround_d(d_lb * 1048576.0);
                 }
                 if (!do_update) {
                     double ud = 0.0, usq = 0.0;
                     int sk0 = forbid_bg[i] ? 1 : 0;
-                    for (int k = sk0; k < L; k++) {
-                        double uk = (double)ur[k];
-                        ud += uk * (double)dr[k];
-                        usq += uk * uk;
-                    }
+                    for (int k = sk0; k < L; k++) { double uk = (double)ur[k]; ud += uk * (double)dr[k]; usq += uk * uk; }
                     pu_q20 += kp_seg_llround_d((ud + 0.5 * (double)eps_convex * usq) * 1048576.0);
                     continue;
                 }
-                float *ubr = u_bar + (size_t)i * (size_t)L;
-                int chg = kp_pdhg_primal_step_node(dr, divr, ur, ubr, L, (int)forbid_bg[i],
-                                                   tau[i], eps_convex, tmp_in, tmp_out, &act_mask[i]);
+                int chg = kp_pdhg_primal_step_node(
+                    dr, divr, ur, u_bar + (size_t)i * (size_t)L,
+                    L, (int)forbid_bg[i], tau[i], eps_convex, tmp_in, tmp_out, &act_mask[i]
+                );
                 if (check_gap) {
                     int sk0 = forbid_bg[i] ? 1 : 0;
                     double ud = 0.0, usq = 0.0;
-                    for (int k = sk0; k < L; k++) {
-                        double uk = (double)ur[k];
-                        ud += uk * (double)dr[k];
-                        usq += uk * uk;
-                    }
+                    for (int k = sk0; k < L; k++) { double uk = (double)ur[k]; ud += uk * (double)dr[k]; usq += uk * uk; }
                     pu_q20 += kp_seg_llround_d((ud + 0.5 * (double)eps_convex * usq) * 1048576.0);
                 }
                 if (chg) {
@@ -4521,8 +4164,6 @@ KP_API int kp_segment_ml_masks_u8(
         }
         if (!any_dual_chg && !any_primal_chg) break;
         if (check_gap && n_act > 0) {
-            /* Exact-D1 Q20 Weak-Duality Primal-Dual Gap Certificate (Lean 4 proved!):
-             * Stop early when certified average duality gap <= 5e-5/node (`gap_q20 <= n_act * 52`). */
             int64_t tv_q20 = 0, db_q20 = 0;
             for (size_t ei = 0; ei < n_edges; ei++) {
                 const kp_pdhg_fast_edge_t *e = &fe[ei];
@@ -4558,98 +4199,57 @@ KP_API int kp_segment_ml_masks_u8(
         uint64_t *swp_eb = edge_bits; edge_bits = nxt_edge_bits; nxt_edge_bits = swp_eb;
         uint64_t *swp_nb = node_bits; node_bits = nxt_node_bits; nxt_node_bits = swp_nb;
     }
-    free(fe); fe = NULL;
-    free(act_mask); act_mask = NULL;
-    free(adj_off); adj_off = NULL;
-    free(adj_edge); adj_edge = NULL;
-    free(edge_bits); edge_bits = NULL;
-    free(nxt_edge_bits); nxt_edge_bits = NULL;
-    free(node_bits); node_bits = NULL;
-    free(nxt_node_bits); nxt_node_bits = NULL;
 
-    /* Decode unique argmax label per active node & materialize final owner map into `scratch_u8_b` */
-    act_lbl = (int8_t *)malloc((size_t)kp_max_i(1, n_act));
-    int8_t *owner = (int8_t *)scratch_u8_b;
-    if (!act_lbl) goto cleanup;
-    for (int32_t i = 0; i < n_act; i++) {
-        const float *ur = u_cur + (size_t)i * (size_t)L;
-        int start_k = forbid_bg[i] ? 1 : 0;
-        int best_k = start_k;
-        float best_u = ur[start_k];
-        for (int k = start_k + 1; k < L; k++) {
-            if (ur[k] > best_u) { best_u = ur[k]; best_k = k; }
-        }
-        act_lbl[i] = (int8_t)(best_k - 1); /* -1 = bg, 0..K-1 = panel */
-    }
-    for (size_t i = 0; i < np; i++) {
-        int32_t nid = node_of_px[i];
-        if (nid >= 0) owner[i] = act_lbl[nid];
-        else owner[i] = (int8_t)((-nid - 1) - 1); /* -1 = bg, 0..K-1 = panel */
-    }
+    free(fe); free(act_mask); free(adj_off); free(adj_edge);
+    free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
+    return 0;
+}
 
-    free(act_lbl); act_lbl = NULL;
-    free(u_cur); u_cur = NULL;
-    free(u_bar); u_bar = NULL;
-    free(unary); unary = NULL;
-    free(tau); tau = NULL;
-    free(forbid_bg); forbid_bg = NULL;
-    free(dual_qf); dual_qf = NULL;
-    free(div_q20); div_q20 = NULL;
-    free(edges); edges = NULL;
-    free(deg_q20); deg_q20 = NULL;
-    free(act_px_idx); act_px_idx = NULL;
-    free(node_of_px); node_of_px = NULL;
-    free(atom_kind); atom_kind = NULL;
-    for (int k = 0; k < K; k++) { free(p_arr[k].pm); p_arr[k].pm = NULL; }
-    free(canon_owned); canon_owned = NULL;
-
-    kp_sbox_t boxes_k[KP_SEG_MAX_PANELS];
-    int64_t ink_cnt_k[KP_SEG_MAX_PANELS];
-    kp_seg_stage5_cleanup_and_boxes(owner, ink, atom_id, K, w, h,
-                                    scratch_u8_a, scratch_i32, boxes_k, ink_cnt_k);
-    free(atom_id); atom_id = NULL;
-    free(scratch_i32); scratch_i32 = NULL;
-    free(scratch_u8_a); scratch_u8_a = NULL;
-    free(ink); ink = NULL;
-
-    int active_ids[KP_SEG_MAX_PANELS];
-    int flat_b[KP_SEG_MAX_PANELS * 4];
-    int ord_idx[KP_SEG_MAX_PANELS];
+/* Stage 5 helper: Order surviving panels & build final flat-arena region list with exact masks. */
+static int kp_seg_stage5_emit_regions(
+    const int8_t *owner, const kp_sbox_t boxes_k[KP_SEG_MAX_PANELS],
+    const int64_t ink_cnt_k[KP_SEG_MAX_PANELS], int K, int w, int h, int rtl,
+    kp_region_list_t *out_list
+) {
+    kp_sbox_t adj_boxes[KP_SEG_MAX_PANELS];
+    int active_ids[KP_SEG_MAX_PANELS], flat_b[KP_SEG_MAX_PANELS * 4], ord_idx[KP_SEG_MAX_PANELS];
     int n_out = 0;
     for (int k = 0; k < K; k++) {
         if (ink_cnt_k[k] < 64 || boxes_k[k].x1 <= boxes_k[k].x0 || boxes_k[k].y1 <= boxes_k[k].y0) continue;
-        boxes_k[k].x0 = kp_max_i(0, boxes_k[k].x0 - 1);
-        boxes_k[k].y0 = kp_max_i(0, boxes_k[k].y0 - 1);
-        boxes_k[k].x1 = kp_min_i(w, boxes_k[k].x1 + 1);
-        boxes_k[k].y1 = kp_min_i(h, boxes_k[k].y1 + 1);
+        adj_boxes[k].x0 = kp_max_i(0, boxes_k[k].x0 - 1);
+        adj_boxes[k].y0 = kp_max_i(0, boxes_k[k].y0 - 1);
+        adj_boxes[k].x1 = kp_min_i(w, boxes_k[k].x1 + 1);
+        adj_boxes[k].y1 = kp_min_i(h, boxes_k[k].y1 + 1);
         active_ids[n_out] = k;
-        flat_b[n_out * 4 + 0] = boxes_k[k].x0; flat_b[n_out * 4 + 1] = boxes_k[k].y0;
-        flat_b[n_out * 4 + 2] = boxes_k[k].x1; flat_b[n_out * 4 + 3] = boxes_k[k].y1;
+        flat_b[n_out * 4 + 0] = adj_boxes[k].x0; flat_b[n_out * 4 + 1] = adj_boxes[k].y0;
+        flat_b[n_out * 4 + 2] = adj_boxes[k].x1; flat_b[n_out * 4 + 3] = adj_boxes[k].y1;
         ord_idx[n_out] = n_out;
         n_out++;
     }
-    if (n_out <= 1) {
-        ret = 0;
-        goto cleanup;
-    }
+    if (n_out <= 1) return 0;
 
     int tol = kp_max_i(6, kp_round_half_even_d(0.012 * (double)kp_max_i(w, h)));
     if (order_panel_boxes_c(flat_b, n_out, rtl ? 1 : 0, tol, ord_idx) != 0) {
         for (int i = 0; i < n_out; i++) ord_idx[i] = i;
     }
 
+    kp_seg_builder_t hb;
+    memset(&hb, 0, sizeof(hb));
+    uint8_t *m_scratch = NULL;
     size_t m_scratch_cap = 0u;
     for (int oi = 0; oi < n_out; oi++) {
         int k = active_ids[ord_idx[oi]];
-        kp_sbox_t tb = boxes_k[k];
+        kp_sbox_t tb = adj_boxes[k];
         int tw = tb.x1 - tb.x0, th = tb.y1 - tb.y0;
+        if (tw <= 0 || th <= 0) continue;
         size_t msz = 0;
-        if (!kp_mul_size((size_t)tw, (size_t)th, &msz) || msz > (64u * 1024u * 1024u)) goto cleanup;
-        if (msz > m_scratch_cap) {
+        if (!kp_mul_size((size_t)tw, (size_t)th, &msz) || msz == 0u || msz > (64u * 1024u * 1024u)) {
+            free(m_scratch); kp_seg_builder_free(&hb); return -1;
+        }
+        if (!m_scratch || msz > m_scratch_cap) {
             uint8_t *nm = (uint8_t *)realloc(m_scratch, msz);
-            if (!nm) goto cleanup;
-            m_scratch = nm;
-            m_scratch_cap = msz;
+            if (!nm) { free(m_scratch); kp_seg_builder_free(&hb); return -1; }
+            m_scratch = nm; m_scratch_cap = msz;
         }
         int64_t own_cnt = 0;
         for (int y = 0; y < th; y++) {
@@ -4665,25 +4265,294 @@ KP_API int kp_segment_ml_masks_u8(
         int ok = (own_cnt == (int64_t)tw * (int64_t)th)
             ? kp_seg_builder_push(&hb, tb, NULL, 0, 0)
             : kp_seg_builder_push(&hb, tb, m_scratch, tw, th);
-        if (!ok) goto cleanup;
+        if (!ok) { free(m_scratch); kp_seg_builder_free(&hb); return -1; }
     }
+    free(m_scratch);
     kp_seg_builder_move(&hb, out_list);
-    ret = 0;
+    return 0;
+}
+
+KP_API int kp_segment_ml_masks_u8(
+    const uint8_t *gray,
+    int w,
+    int h,
+    const uint8_t *panel_masks,
+    const float *panel_confs,
+    int n_panels,
+    const uint8_t *balloon_masks,
+    const float *balloon_confs,
+    int n_balloons,
+    const int *text_boxes_xyxy,
+    int n_text_boxes,
+    int mask_w,
+    int mask_h,
+    int bg_val,
+    int rtl,
+    kp_region_list_t *out_list
+) {
+    if (!gray || !out_list || !valid_dims(w, h)) return -1;
+    memset(out_list, 0, sizeof(*out_list));
+    if (n_panels <= 0 || !panel_masks || !panel_confs) return 0;
+    if (!valid_dims(mask_w, mask_h)) return -1;
+    if (n_panels > 512) n_panels = 512;
+    if (n_balloons < 0 || !balloon_masks || !balloon_confs) n_balloons = 0;
+    if (n_balloons > 512) n_balloons = 512;
+    if (n_text_boxes < 0 || !text_boxes_xyxy) n_text_boxes = 0;
+    if (n_text_boxes > 1024) n_text_boxes = 1024;
+
+    size_t np = 0, m_stride = 0, m_tot_check = 0;
+    if (!kp_mul_size((size_t)w, (size_t)h, &np) || np == 0u) return -1;
+    if (!kp_mul_size((size_t)mask_w, (size_t)mask_h, &m_stride) || m_stride == 0u) return -1;
+    if (!kp_mul_size((size_t)kp_max_i(n_panels, n_balloons), m_stride, &m_tot_check)) return -1;
+    int is_dark = (bg_val == 0) ? 1 : 0;
+
+    int ret = -1;
+    uint8_t *canon_owned = NULL, *ink = NULL;
+    kp_spmask_t p_arr[KP_SEG_MAX_PANELS];
+    memset(p_arr, 0, sizeof(p_arr));
+    int K = 0;
+    kp_resample_plan_t rplan;
+    memset(&rplan, 0, sizeof(rplan));
+    int rplan_init = 0;
+    int32_t *scratch_i32 = NULL, *atom_id = NULL, *node_of_px = NULL, *atom_remap = NULL, *act_px_idx = NULL;
+    uint8_t *scratch_u8_a = NULL, *scratch_u8_b = NULL, *atom_kind = NULL, *act_atom_kind = NULL;
+    uint8_t *cc_flags = NULL, *forbid_bg = NULL;
+    int *gn_owner = NULL, *act_gn_owner = NULL;
+    kp_sbox_t *snap_box = NULL;
+    kp_geo_feat_t *feat = NULL;
+    kp_geo_px_t *geo = NULL;
+    kp_seg_edge_t *edges = NULL;
+    int64_t *deg_q20 = NULL, *div_q20 = NULL;
+    float *u_cur = NULL, *u_bar = NULL, *unary = NULL, *tau = NULL;
+    kp_pdhg_qf_t *dual_qf = NULL;
+    int8_t *act_lbl = NULL;
+
+    /* Stage 0: Photometric Canonicalization & Ink Field */
+    const uint8_t *g_eff = gray;
+    {
+        kp_photometry_t ph;
+        if (kp_analyze_photometry_u8(gray, w, h, &ph) == 0 && (ph.plane_valid || ph.needs_lut)) {
+            canon_owned = (uint8_t *)malloc(np);
+            if (!canon_owned) goto cleanup;
+            if (kp_canonicalize_photometry_u8(gray, w, h, &ph, canon_owned) == 1) g_eff = canon_owned;
+            else { free(canon_owned); canon_owned = NULL; }
+        }
+    }
+    ink = (uint8_t *)malloc(np);
+    if (!ink) goto cleanup;
+    for (size_t i = 0; i < np; i++) {
+        ink[i] = is_dark ? ((g_eff[i] > 35u) ? 1u : 0u) : ((g_eff[i] < 220u) ? 1u : 0u);
+    }
+
+    /* Stage 1: Neural Proposal Ingestion, NMS, Wrapper/Slice Pruning & Inset Precedence */
+    if (kp_resample_plan_init(&rplan, mask_w, mask_h, w, h, 1) != 0) goto cleanup;
+    rplan_init = 1;
+    uint8_t is_inset[KP_SEG_MAX_PANELS][KP_SEG_MAX_PANELS];
+    memset(is_inset, 0, sizeof(is_inset));
+    if (kp_seg_stage1_ingest_and_filter(
+            g_eff, is_dark, w, h, rtl, panel_masks, panel_confs, n_panels,
+            text_boxes_xyxy, n_text_boxes, m_stride, &rplan, p_arr, &K, is_inset) != 0) {
+        goto cleanup;
+    }
+    if (K <= 1) { ret = 0; goto cleanup; }
+
+    /* Stage 3: Shared Scratch Arena, Atomic Quotient Contraction, Wall Snapping & Gutter Notes */
+    scratch_i32 = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
+    scratch_u8_a = (uint8_t *)malloc(np);
+    scratch_u8_b = (uint8_t *)malloc(np);
+    const int max_atoms = 16384;
+    atom_id = (int32_t *)calloc(np, sizeof(int32_t));
+    atom_kind = (uint8_t *)calloc((size_t)max_atoms, 1u);
+    int n_atoms = 0;
+    if (!scratch_i32 || !scratch_u8_a || !scratch_u8_b || !atom_id || !atom_kind
+        || kp_seg_contract_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
+                                 balloon_masks, balloon_confs, n_balloons,
+                                 text_boxes_xyxy, n_text_boxes, mask_w, mask_h,
+                                 &rplan, atom_id, atom_kind, max_atoms, &n_atoms,
+                                 scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
+        goto cleanup;
+    }
+    kp_resample_plan_free(&rplan);
+    rplan_init = 0;
+
+    int wall_pos[KP_SEG_MAX_PANELS][4], wall_lo[KP_SEG_MAX_PANELS][4], wall_hi[KP_SEG_MAX_PANELS][4];
+    int wall_thick[KP_SEG_MAX_PANELS][4];
+    uint8_t inset_act[KP_SEG_MAX_PANELS];
+    const int32_t *aid_pre3c = (n_atoms > 0) ? atom_id : NULL;
+    kp_seg_snap_drawn_frame_walls(g_eff, is_dark, w, h, p_arr, K, aid_pre3c,
+                                  &is_inset[0][0], wall_pos, wall_lo, wall_hi, wall_thick, inset_act,
+                                  scratch_i32);
+    kp_seg_complete_enclosed_cavities(g_eff, is_dark, w, h, p_arr, K, aid_pre3c,
+                                      &is_inset[0][0], &wall_pos[0][0], inset_act,
+                                      scratch_i32, scratch_u8_a, scratch_u8_b);
+    if (kp_seg_contract_outlined_sfx_atoms(g_eff, is_dark, w, h, rtl, p_arr, K,
+                                           atom_id, atom_kind, max_atoms, &n_atoms,
+                                           scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
+        goto cleanup;
+    }
+    if (kp_seg_contract_gutter_note_atoms(g_eff, ink, is_dark, w, h, rtl, p_arr, K,
+                                          atom_id, atom_kind, max_atoms, &n_atoms,
+                                          scratch_i32, scratch_u8_a, scratch_u8_b) != 0) {
+        goto cleanup;
+    }
+    const int32_t *aid_r = (n_atoms > 0) ? atom_id : NULL;
+
+    int max_gap = kp_max_i(32, kp_round_half_even_d(0.06 * (double)kp_min_i(w, h)));
+    if (aid_r) {
+        int has_gutter_notes = 0;
+        for (int a = 1; a <= n_atoms; a++) {
+            if (atom_kind[a] == 4u || atom_kind[a] == 5u) { has_gutter_notes = 1; break; }
+        }
+        if (has_gutter_notes
+            && kp_seg_resolve_and_trim_gutter_notes(
+                    g_eff, is_dark, w, h, rtl, p_arr, K, &wall_pos[0][0], &wall_thick[0][0],
+                    aid_r, atom_kind, n_atoms, max_gap, scratch_u8_b, &snap_box, &gn_owner) != 0) {
+            goto cleanup;
+        }
+    }
+
+    /* Stage 2 + Stage 4: Anisotropic Field, Seeds, Top-2 Geodesic & Active Quotient Graph */
+    int8_t *cand_seed = (int8_t *)scratch_u8_a;
+    int8_t *geo_cand = (int8_t *)scratch_u8_b;
+    int8_t *s_bytes = (int8_t *)scratch_i32;
+    int8_t *htmp_ws = s_bytes, *dirichlet = s_bytes + np, *geo_seed = s_bytes + 2u * np, *aux_ero = s_bytes + 3u * np;
+    if (kp_seg_compute_anisotropic_field(g_eff, ink, p_arr, K, aid_r, w, h, cand_seed, geo_cand, &feat) != 0) {
+        goto cleanup;
+    }
+    int L = K + 1;
+    int32_t max_px_act = kp_seg_stage2_lock_borders_and_seeds(
+        g_eff, is_dark, w, h, p_arr, K, feat, aid_r,
+        wall_pos, wall_lo, wall_hi, wall_thick,
+        cand_seed, geo_cand, dirichlet, geo_seed, aux_ero, htmp_ws
+    );
+    if (kp_seg_global_geodesic_top2(g_eff, is_dark, feat, p_arr, K, geo_seed, dirichlet, aid_r,
+                                    &wall_pos[0][0], &wall_lo[0][0], &wall_hi[0][0], &wall_thick[0][0],
+                                    inset_act, w, h, &geo) != 0) {
+        goto cleanup;
+    }
+
+    node_of_px = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
+    atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
+    act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
+    act_gn_owner = (aid_r && gn_owner) ? (int *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int)) : NULL;
+    act_px_idx = (int32_t *)kp_malloc_n((size_t)kp_max_i(1, max_px_act), sizeof(int32_t));
+    if (!node_of_px || (aid_r && (!atom_remap || !act_atom_kind || (gn_owner && !act_gn_owner))) || !act_px_idx) {
+        goto cleanup;
+    }
+    int32_t n_act = 0, n_act_atoms = 0;
+    if (aid_r) {
+        for (int a = 0; a <= n_atoms; a++) atom_remap[a] = -1;
+        for (size_t i = 0; i < np; i++) {
+            int32_t aid = aid_r[i];
+            if (aid > 0) {
+                if (atom_remap[aid] < 0) {
+                    atom_remap[aid] = n_act;
+                    act_atom_kind[n_act] = atom_kind[aid];
+                    if (act_gn_owner) act_gn_owner[n_act] = gn_owner[aid];
+                    n_act++;
+                }
+                node_of_px[i] = atom_remap[aid];
+            } else if (dirichlet[i] >= 0) {
+                node_of_px[i] = -(int32_t)(dirichlet[i] + 1);
+            } else {
+                node_of_px[i] = 0;
+            }
+        }
+        n_act_atoms = n_act;
+        int32_t pi = 0;
+        for (size_t i = 0; i < np; i++) {
+            if (aid_r[i] == 0 && dirichlet[i] < 0) { node_of_px[i] = n_act++; act_px_idx[pi++] = (int32_t)i; }
+        }
+    } else {
+        int32_t pi = 0;
+        for (size_t i = 0; i < np; i++) {
+            int8_t d = dirichlet[i];
+            if (d >= 0) node_of_px[i] = -(int32_t)(d + 1);
+            else { node_of_px[i] = n_act++; act_px_idx[pi++] = (int32_t)i; }
+        }
+    }
+    free(atom_remap); atom_remap = NULL;
+    free(gn_owner); gn_owner = NULL;
+
+    size_t n_edges = 0;
+    int n_ic = 0;
+    if (kp_seg_stage4_build_edges_and_ink_flags(
+            ink, feat, p_arr, K, node_of_px, n_act, w, h, max_gap,
+            scratch_i32, &edges, &n_edges, &deg_q20, &cc_flags, &n_ic) != 0) {
+        goto cleanup;
+    }
+    free(feat); feat = NULL;
+
+    size_t nl = 0, eq_sz = 0;
+    if (!kp_mul_size((size_t)kp_max_i(1, n_act), (size_t)L, &nl)
+        || !kp_mul_size((n_edges > 0u) ? n_edges : 1u, (size_t)L, &eq_sz)) {
+        goto cleanup;
+    }
+    u_cur = (float *)kp_calloc_n(nl, sizeof(float));
+    u_bar = (float *)kp_calloc_n(nl, sizeof(float));
+    unary = (float *)kp_calloc_n(nl, sizeof(float));
+    tau = (float *)kp_malloc_n((size_t)kp_max_i(1, n_act), sizeof(float));
+    forbid_bg = (uint8_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), 1u);
+    dual_qf = (kp_pdhg_qf_t *)kp_calloc_n(eq_sz, sizeof(kp_pdhg_qf_t));
+    div_q20 = (int64_t *)kp_malloc_n(nl, sizeof(int64_t));
+    if (!u_cur || !u_bar || !unary || !tau || !forbid_bg || !dual_qf || !div_q20) goto cleanup;
+
+    if (kp_seg_stage4_populate_unaries(
+            ink, p_arr, K, w, h, max_gap, geo, node_of_px, n_act_atoms, n_act,
+            act_atom_kind, act_gn_owner, snap_box, act_px_idx, deg_q20,
+            scratch_i32, cc_flags, n_ic, unary, forbid_bg, tau, u_cur) != 0) {
+        goto cleanup;
+    }
+    free(act_atom_kind); act_atom_kind = NULL;
+    free(act_gn_owner); act_gn_owner = NULL;
+    free(geo); geo = NULL;
+    free(cc_flags); cc_flags = NULL;
+
+    if (kp_seg_stage4_solve_pdhg(n_act, L, n_edges, edges, unary, forbid_bg, tau, u_cur, u_bar, dual_qf, div_q20) != 0) {
+        goto cleanup;
+    }
+
+    /* Stage 5: Decode Argmax Owner Map, Cleanup & Emit Ordered Regions */
+    act_lbl = (int8_t *)malloc((size_t)kp_max_i(1, n_act));
+    int8_t *owner = (int8_t *)scratch_u8_b;
+    if (!act_lbl) goto cleanup;
+    for (int32_t i = 0; i < n_act; i++) {
+        const float *ur = u_cur + (size_t)i * (size_t)L;
+        int start_k = forbid_bg[i] ? 1 : 0;
+        int best_k = start_k;
+        float best_u = ur[start_k];
+        for (int k = start_k + 1; k < L; k++) if (ur[k] > best_u) { best_u = ur[k]; best_k = k; }
+        act_lbl[i] = (int8_t)(best_k - 1);
+    }
+    for (size_t i = 0; i < np; i++) {
+        int32_t nid = node_of_px[i];
+        owner[i] = (nid >= 0) ? act_lbl[nid] : (int8_t)((-nid - 1) - 1);
+    }
+    free(act_lbl); act_lbl = NULL;
+    free(u_cur); u_cur = NULL; free(u_bar); u_bar = NULL; free(unary); unary = NULL;
+    free(tau); tau = NULL; free(forbid_bg); forbid_bg = NULL; free(dual_qf); dual_qf = NULL;
+    free(div_q20); div_q20 = NULL; free(edges); edges = NULL; free(deg_q20); deg_q20 = NULL;
+    free(act_px_idx); act_px_idx = NULL; free(node_of_px); node_of_px = NULL; free(atom_kind); atom_kind = NULL;
+    for (int k = 0; k < K; k++) { free(p_arr[k].pm); p_arr[k].pm = NULL; }
+    free(canon_owned); canon_owned = NULL;
+
+    kp_sbox_t boxes_k[KP_SEG_MAX_PANELS];
+    int64_t ink_cnt_k[KP_SEG_MAX_PANELS];
+    kp_seg_stage5_cleanup_and_boxes(owner, ink, atom_id, K, w, h, scratch_u8_a, scratch_i32, boxes_k, ink_cnt_k);
+    free(atom_id); atom_id = NULL; free(scratch_i32); scratch_i32 = NULL;
+    free(scratch_u8_a); scratch_u8_a = NULL; free(ink); ink = NULL;
+
+    ret = kp_seg_stage5_emit_regions(owner, boxes_k, ink_cnt_k, K, w, h, rtl, out_list);
 
 cleanup:
     if (rplan_init) kp_resample_plan_free(&rplan);
-    free(m_scratch);
-    kp_seg_builder_free(&hb);
     free(act_lbl);
-    free(fe); free(act_mask); free(adj_off); free(adj_edge); free(adj_cur);
-    free(edge_bits); free(nxt_edge_bits); free(node_bits); free(nxt_node_bits);
     free(u_cur); free(u_bar); free(unary); free(tau); free(forbid_bg); free(dual_qf); free(div_q20);
     free(cc_flags); free(edges); free(deg_q20); free(act_px_idx); free(act_atom_kind); free(act_gn_owner);
     free(atom_remap); free(node_of_px); free(geo); free(feat);
     free(atom_id); free(atom_kind); free(gn_owner); free(snap_box);
     free(scratch_i32); free(scratch_u8_a); free(scratch_u8_b);
     for (int k = 0; k < K; k++) free(p_arr[k].pm);
-    free(ink);
-    free(canon_owned);
+    free(ink); free(canon_owned);
     return ret;
 }

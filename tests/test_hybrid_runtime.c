@@ -1453,6 +1453,526 @@ static void test_codecs_zip_crc_epub_cache_and_cli_regressions(void) {
     if (system(rm_cmd) != 0) {}
 }
 
+/* Helper to read an entire small test file and verify a substring or ZIP member */
+static uint8_t *test_read_all(const char *path, size_t *out_len) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long sz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (sz < 0) { fclose(fp); return NULL; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1u);
+    if (!buf) { fclose(fp); return NULL; }
+    size_t nr = (sz > 0) ? fread(buf, 1u, (size_t)sz, fp) : 0u;
+    fclose(fp);
+    if (nr != (size_t)sz) { free(buf); return NULL; }
+    buf[nr] = 0u;
+    *out_len = nr;
+    return buf;
+}
+
+static uint16_t test_rd16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static uint32_t test_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Extract a named entry from a small standard ZIP file (verifies LFH + method + CRC-32) */
+static uint8_t *test_zip_get_entry(
+    const uint8_t *zbuf, size_t zlen, const char *target, size_t *out_len, uint16_t *out_method
+) {
+    if (!zbuf || zlen < 22u) return NULL;
+    size_t eocd = SIZE_MAX;
+    for (size_t p = zlen - 22u; ; p--) {
+        if (test_rd32(zbuf + p) == 0x06054b50u && p + 22u + (size_t)test_rd16(zbuf + p + 20) == zlen) {
+            eocd = p;
+            break;
+        }
+        if (p == 0u) break;
+    }
+    if (eocd == SIZE_MAX) return NULL;
+    uint16_t n_ent = test_rd16(zbuf + eocd + 10);
+    uint32_t cd_sz = test_rd32(zbuf + eocd + 12);
+    uint32_t cd_off = test_rd32(zbuf + eocd + 16);
+    if ((uint64_t)cd_off + (uint64_t)cd_sz > (uint64_t)zlen) return NULL;
+    size_t pos = cd_off, end = cd_off + cd_sz;
+    size_t tlen = strlen(target);
+    for (uint16_t i = 0; i < n_ent && end - pos >= 46u; i++) {
+        if (test_rd32(zbuf + pos) != 0x02014b50u) break;
+        uint16_t method = test_rd16(zbuf + pos + 10);
+        uint32_t crc = test_rd32(zbuf + pos + 16);
+        uint32_t csz = test_rd32(zbuf + pos + 20);
+        uint32_t usz = test_rd32(zbuf + pos + 24);
+        uint16_t nlen = test_rd16(zbuf + pos + 28);
+        uint16_t elen = test_rd16(zbuf + pos + 30);
+        uint16_t clen = test_rd16(zbuf + pos + 32);
+        uint32_t loff = test_rd32(zbuf + pos + 42);
+        if (46u + nlen + elen + clen > end - pos) break;
+        if (nlen == tlen && memcmp(zbuf + pos + 46u, target, tlen) == 0) {
+            if ((uint64_t)loff + 30u > zlen || test_rd32(zbuf + loff) != 0x04034b50u) return NULL;
+            size_t doff = (size_t)loff + 30u + test_rd16(zbuf + loff + 26) + test_rd16(zbuf + loff + 28);
+            if (doff + csz > zlen) return NULL;
+            uint8_t *raw = (uint8_t *)malloc((size_t)usz + 1u);
+            if (!raw) return NULL;
+            if (method == 0u) {
+                if (csz != usz) { free(raw); return NULL; }
+                memcpy(raw, zbuf + doff, usz);
+            } else if (method == 8u) {
+                z_stream zs;
+                memset(&zs, 0, sizeof(zs));
+                zs.next_in = (Bytef *)(uintptr_t)(zbuf + doff);
+                zs.avail_in = csz;
+                zs.next_out = raw;
+                zs.avail_out = usz;
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) { free(raw); return NULL; }
+                int zrc = inflate(&zs, Z_FINISH);
+                inflateEnd(&zs);
+                if (zrc != Z_STREAM_END || zs.total_out != usz) { free(raw); return NULL; }
+            } else {
+                free(raw); return NULL;
+            }
+            if ((uint32_t)crc32(0UL, raw, usz) != crc) { free(raw); return NULL; }
+            raw[usz] = 0u;
+            if (out_len) *out_len = usz;
+            if (out_method) *out_method = method;
+            return raw;
+        }
+        pos += 46u + nlen + elen + clen;
+    }
+    return NULL;
+}
+
+static void test_streaming_zip_cbz_epub_export_and_cli(void) {
+    char tmp_dir[] = "/tmp/kp_stream_fmt_XXXXXX";
+    KP_CHECK(mkdtemp(tmp_dir) != NULL);
+
+    /* 1) Streaming multi-worker CBZ (mixed STORE + DEFLATE): workers=1 vs workers=4 bit-exact parity! */
+    uint8_t pgms[4][240 * 320 + 32];
+    uint32_t pgm_lens[4];
+    for (int i = 0; i < 4; i++) {
+        int hn = snprintf((char *)pgms[i], 32, "P5\n240 320\n255\n");
+        memset(pgms[i] + hn, 245u, 240u * 320u);
+        for (int y = 20 + i * 10; y < 140 + i * 10; y++) {
+            memset(pgms[i] + hn + (size_t)y * 240u + 20u, (uint8_t)(25 + i * 15), 200u);
+        }
+        for (int y = 180; y < 290; y++) {
+            memset(pgms[i] + hn + (size_t)y * 240u + 20u, (uint8_t)(60 + i * 10), 200u);
+        }
+        pgm_lens[i] = (uint32_t)(hn + 240 * 320);
+    }
+
+    char cbz_in[512];
+    snprintf(cbz_in, sizeof(cbz_in), "%s/stream_in.cbz", tmp_dir);
+    const char *in_names[4] = { "01.pgm", "02.pgm", "03.pgm", "04.pgm" };
+    const uint8_t *in_datas[4] = { pgms[0], pgms[1], pgms[2], pgms[3] };
+    uint16_t in_methods[4] = { 0u, 8u, 0u, 8u };
+    write_zip_file_multi(cbz_in, in_names, in_datas, pgm_lens, in_methods, NULL, 4);
+
+    kp_config_t cfg;
+    kp_config_default(&cfg);
+    cfg.width = 240; cfg.height = 320; cfg.layout_mode = 2; cfg.bit_depth = 1;
+    cfg.progress_bar = 1; cfg.page_numbers = 1;
+
+    kp_blob_list_t b1 = {0}, b4 = {0};
+    KP_CHECK_EQ(kp_encode_chapter_cached(cbz_in, NULL, &cfg, NULL, 1, 1, &b1), 0);
+    KP_CHECK_EQ(kp_encode_chapter_cached(cbz_in, NULL, &cfg, NULL, 4, 1, &b4), 0);
+    KP_CHECK_EQ(b1.count, 4);
+    KP_CHECK_EQ(b4.count, 4);
+    KP_CHECK_EQ(b1.data_len, b4.data_len);
+    KP_CHECK(memcmp(b1.data, b4.data, (size_t)b1.data_len) == 0);
+    kp_blob_list_free(&b1);
+    kp_blob_list_free(&b4);
+
+    /* 2) kp_encode_chapter_canvases + kp_cbz_build_file + kp_epub_build_file + full round-trip */
+    kp_canvas_list_t cv1 = {0}, cv4 = {0};
+    KP_CHECK_EQ(kp_encode_chapter_canvases(cbz_in, &cfg, NULL, 1, 1, &cv1), 0);
+    KP_CHECK_EQ(kp_encode_chapter_canvases(cbz_in, &cfg, NULL, 4, 1, &cv4), 0);
+    KP_CHECK_EQ(cv1.count, 4);
+    KP_CHECK_EQ(cv4.count, 4);
+    KP_CHECK_EQ(cv1.data_len, cv4.data_len);
+    KP_CHECK(memcmp(cv1.data, cv4.data, (size_t)cv1.data_len) == 0);
+    kp_canvas_list_free(&cv4);
+
+    const uint8_t *grays[4];
+    int ws[4], hs[4], rots[4];
+    for (int i = 0; i < 4; i++) {
+        grays[i] = cv1.data + cv1.offsets[i];
+        ws[i] = cv1.widths[i];
+        hs[i] = cv1.heights[i];
+        rots[i] = cv1.rots[i];
+    }
+    const char *cnames[2] = { "Ch & 1", "Ch <2>" };
+    int ccounts[2] = { 2, 2 };
+    char out_cbz[512], out_epub[512];
+    snprintf(out_cbz, sizeof(out_cbz), "%s/exported.cbz", tmp_dir);
+    snprintf(out_epub, sizeof(out_epub), "%s/exported.epub", tmp_dir);
+
+    int tp = 0; int64_t tb = 0;
+    KP_CHECK_EQ(kp_cbz_build_file(out_cbz, "Test & <Manga>", "Author", "Pub", "ja",
+                                  cnames, ccounts, 2, grays, ws, hs, rots, 4, &cfg, &tp, &tb), 0);
+    KP_CHECK_EQ(tp, 4);
+    KP_CHECK(tb > 500);
+
+    /* Inspect generated CBZ ComicInfo.xml + stored PNGs */
+    size_t cbz_sz = 0u;
+    uint8_t *cbz_bytes = test_read_all(out_cbz, &cbz_sz);
+    KP_CHECK(cbz_bytes != NULL && cbz_sz == (size_t)tb);
+    size_t ci_len = 0u; uint16_t ci_meth = 99u;
+    uint8_t *ci_xml = test_zip_get_entry(cbz_bytes, cbz_sz, "ComicInfo.xml", &ci_len, &ci_meth);
+    KP_CHECK(ci_xml != NULL);
+    KP_CHECK(strstr((const char *)ci_xml, "<Title>Test &amp; &lt;Manga&gt;</Title>") != NULL);
+    KP_CHECK(strstr((const char *)ci_xml, "<Manga>YesAndRightToLeft</Manga>") != NULL);
+    KP_CHECK(strstr((const char *)ci_xml, "<PageCount>4</PageCount>") != NULL);
+    KP_CHECK(strstr((const char *)ci_xml, "Type=\"FrontCover\" Bookmark=\"Ch &amp; 1\"") != NULL);
+    KP_CHECK(strstr((const char *)ci_xml, "Bookmark=\"Ch &lt;2&gt;\"") != NULL);
+    free(ci_xml);
+    size_t p1_len = 0u; uint16_t p1_meth = 99u;
+    uint8_t *p1_png = test_zip_get_entry(cbz_bytes, cbz_sz, "page_0001.png", &p1_len, &p1_meth);
+    KP_CHECK(p1_png != NULL && p1_meth == 0u && p1_len > 32u);
+    KP_CHECK(memcmp(p1_png, "\x89PNG", 4) == 0);
+    free(p1_png);
+    free(cbz_bytes);
+
+    /* Round-trip generated CBZ back through streaming reader */
+    kp_blob_list_t rt_cbz = {0};
+    KP_CHECK_EQ(kp_encode_chapter_cached(out_cbz, NULL, &cfg, NULL, 2, 1, &rt_cbz), 0);
+    KP_CHECK_EQ(rt_cbz.count, 4);
+    kp_blob_list_free(&rt_cbz);
+
+    /* Build Fixed-Layout Pre-Paginated EPUB 3.0 (LTR) */
+    kp_config_t ecfg = cfg;
+    ecfg.rtl = 0;
+    KP_CHECK_EQ(kp_epub_build_file(out_epub, "LTR <Book>", "Writer", "Press", "en",
+                                   cnames, ccounts, 2, grays, ws, hs, rots, 4, &ecfg, &tp, &tb), 0);
+    KP_CHECK_EQ(tp, 4);
+    KP_CHECK(tb > 1000);
+
+    size_t epub_sz = 0u;
+    uint8_t *epub_bytes = test_read_all(out_epub, &epub_sz);
+    KP_CHECK(epub_bytes != NULL && epub_sz == (size_t)tb);
+    /* EPUB OCF spec: `mimetype` MUST be entry #0 at offset 0, stored uncompressed, zero extra bytes */
+    KP_CHECK(epub_sz > 58u);
+    KP_CHECK_EQ(test_rd32(epub_bytes + 0), 0x04034b50u);
+    KP_CHECK_EQ(test_rd16(epub_bytes + 8), 0u);  /* method = STORE */
+    KP_CHECK_EQ(test_rd16(epub_bytes + 26), 8u); /* strlen("mimetype") */
+    KP_CHECK_EQ(test_rd16(epub_bytes + 28), 0u); /* extra_len = 0 */
+    KP_CHECK(memcmp(epub_bytes + 30u, "mimetypeapplication/epub+zip", 28u) == 0);
+
+    uint8_t *opf_xml = test_zip_get_entry(epub_bytes, epub_sz, "OEBPS/content.opf", NULL, NULL);
+    KP_CHECK(opf_xml != NULL);
+    KP_CHECK(strstr((const char *)opf_xml, "rendition:layout\">pre-paginated") != NULL);
+    KP_CHECK(strstr((const char *)opf_xml, "page-progression-direction=\"ltr\"") != NULL);
+    KP_CHECK(strstr((const char *)opf_xml, "<dc:publisher>Press</dc:publisher>") != NULL);
+    KP_CHECK(strstr((const char *)opf_xml, "properties=\"cover-image\"") != NULL);
+    free(opf_xml);
+
+    uint8_t *nav_xml = test_zip_get_entry(epub_bytes, epub_sz, "OEBPS/nav.xhtml", NULL, NULL);
+    KP_CHECK(nav_xml != NULL && strstr((const char *)nav_xml, "Ch &lt;2&gt;") != NULL);
+    free(nav_xml);
+    uint8_t *ncx_xml = test_zip_get_entry(epub_bytes, epub_sz, "OEBPS/toc.ncx", NULL, NULL);
+    KP_CHECK(ncx_xml != NULL && strstr((const char *)ncx_xml, "text/page_0003.xhtml") != NULL);
+    free(ncx_xml);
+    free(epub_bytes);
+
+    /* Round-trip generated EPUB back through streaming spine reader */
+    kp_blob_list_t rt_epub = {0};
+    KP_CHECK_EQ(kp_encode_chapter_cached(out_epub, NULL, &ecfg, NULL, 2, 1, &rt_epub), 0);
+    KP_CHECK_EQ(rt_epub.count, 4);
+    kp_blob_list_free(&rt_epub);
+
+    /* Negative controls: invalid counts & chapter overflow rejected cleanly */
+    int bad_cnts[2] = { 3, 3 };
+    KP_CHECK_EQ(kp_cbz_build_file(out_cbz, "T", "", "", "en", cnames, bad_cnts, 2, grays, ws, hs, rots, 4, &cfg, NULL, NULL), -1);
+    KP_CHECK_EQ(kp_epub_build_file(out_epub, "T", "", "", "en", cnames, bad_cnts, 2, grays, ws, hs, rots, 4, &cfg, NULL, NULL), -1);
+    KP_CHECK_EQ(kp_cbz_build_file(out_cbz, "T", "", "", "en", NULL, NULL, 0, grays, ws, hs, rots, 0, &cfg, NULL, NULL), -1);
+    kp_canvas_list_free(&cv1);
+
+    /* 3) CLI `.cbz` and `.epub` encode + invalid --format / --backend rejection */
+    if (access("./build/komapress", X_OK) == 0) {
+        char cli_cbz[512], cli_epub[512], cmd[2048];
+        snprintf(cli_cbz, sizeof(cli_cbz), "%s/cli_out.cbz", tmp_dir);
+        snprintf(cli_epub, sizeof(cli_epub), "%s/cli_out.epub", tmp_dir);
+        snprintf(cmd, sizeof(cmd),
+                 "./build/komapress encode '%s' -o '%s' --layout whole --width 240 --height 320 "
+                 "--title 'CLI CBZ' --author 'Auth' --publisher 'Pub' --lang ja --workers 2 >/dev/null 2>&1",
+                 cbz_in, cli_cbz);
+        KP_CHECK_EQ(system(cmd), 0);
+        snprintf(cmd, sizeof(cmd),
+                 "./build/komapress encode '%s' -o '%s' --layout whole --width 240 --height 320 "
+                 "--format epub --ltr --title 'CLI EPUB' --workers 2 >/dev/null 2>&1",
+                 cbz_in, cli_epub);
+        KP_CHECK_EQ(system(cmd), 0);
+
+        kp_blob_list_t chk = {0};
+        KP_CHECK_EQ(kp_encode_chapter_cached(cli_cbz, NULL, &cfg, NULL, 2, 1, &chk), 0);
+        KP_CHECK_EQ(chk.count, 4);
+        kp_blob_list_free(&chk);
+        KP_CHECK_EQ(kp_encode_chapter_cached(cli_epub, NULL, &cfg, NULL, 2, 1, &chk), 0);
+        KP_CHECK_EQ(chk.count, 4);
+        kp_blob_list_free(&chk);
+
+        /* Negative CLI flag controls */
+        snprintf(cmd, sizeof(cmd), "./build/komapress encode '%s' -o '%s/x.cbz' --format bogus >/dev/null 2>&1", cbz_in, tmp_dir);
+        KP_CHECK(system(cmd) != 0);
+        snprintf(cmd, sizeof(cmd), "./build/komapress encode '%s' -o '%s/x.xtc' --backend bogus >/dev/null 2>&1", cbz_in, tmp_dir);
+        KP_CHECK(system(cmd) != 0);
+    }
+
+    char rm_cmd[600];
+    snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
+    if (system(rm_cmd) != 0) {}
+}
+
+/* Protobuf builder helpers for synthetic Fast-120 ONNX tests */
+typedef struct {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} test_pb_t;
+
+static void tpb_push(test_pb_t *p, const uint8_t *d, size_t n) {
+    if (p->len + n > p->cap) {
+        size_t nc = p->cap ? p->cap * 2u : 256u;
+        while (nc < p->len + n) nc *= 2u;
+        uint8_t *nb = (uint8_t *)realloc(p->buf, nc);
+        KP_CHECK(nb != NULL);
+        p->buf = nb; p->cap = nc;
+    }
+    memcpy(p->buf + p->len, d, n);
+    p->len += n;
+}
+static void tpb_vi(test_pb_t *p, uint64_t v) {
+    uint8_t b[10]; size_t k = 0;
+    while (v >= 0x80u) { b[k++] = (uint8_t)((v & 0x7Fu) | 0x80u); v >>= 7; }
+    b[k++] = (uint8_t)(v & 0x7Fu);
+    tpb_push(p, b, k);
+}
+static void tpb_ld(test_pb_t *p, uint32_t fn, const uint8_t *body, size_t n) {
+    tpb_vi(p, ((uint64_t)fn << 3) | 2u);
+    tpb_vi(p, (uint64_t)n);
+    tpb_push(p, body, n);
+}
+static void tpb_str(test_pb_t *p, uint32_t fn, const char *s) {
+    tpb_ld(p, fn, (const uint8_t *)s, strlen(s));
+}
+static void tpb_varint_field(test_pb_t *p, uint32_t fn, uint64_t v) {
+    tpb_vi(p, ((uint64_t)fn << 3) | 0u);
+    tpb_vi(p, v);
+}
+static void tpb_dim(test_pb_t *p, uint64_t v) {
+    test_pb_t d = {0};
+    tpb_varint_field(&d, 1u, v);
+    tpb_ld(p, 1u, d.buf, d.len);
+    free(d.buf);
+}
+static void tpb_value_info(test_pb_t *p, uint32_t field_num, const char *name, uint64_t elem_type, const uint64_t *dims, int nd) {
+    test_pb_t shp = {0}, ttp = {0}, tp = {0}, vi = {0};
+    for (int i = 0; i < nd; i++) tpb_dim(&shp, dims[i]);
+    tpb_varint_field(&ttp, 1u, elem_type);
+    tpb_ld(&ttp, 2u, shp.buf, shp.len);
+    tpb_ld(&tp, 1u, ttp.buf, ttp.len);
+    tpb_str(&vi, 1u, name);
+    tpb_ld(&vi, 2u, tp.buf, tp.len);
+    tpb_ld(p, field_num, vi.buf, vi.len);
+    free(shp.buf); free(ttp.buf); free(tp.buf); free(vi.buf);
+}
+static void tpb_const_tensor_node(
+    test_pb_t *graph, const char *node_name, const char *out_name,
+    uint64_t data_type, const uint64_t *dims, int nd, const void *raw_data, size_t raw_bytes
+) {
+    test_pb_t tens = {0}, attr = {0}, node = {0};
+    for (int i = 0; i < nd; i++) tpb_varint_field(&tens, 1u, dims[i]);
+    tpb_varint_field(&tens, 2u, data_type);
+    tpb_ld(&tens, 9u, (const uint8_t *)raw_data, raw_bytes); /* raw_data = field 9 */
+    tpb_str(&attr, 1u, "value");
+    tpb_ld(&attr, 5u, tens.buf, tens.len); /* t = field 5 */
+    tpb_varint_field(&attr, 20u, 4u);      /* type = TENSOR (4) */
+    tpb_str(&node, 2u, out_name);
+    tpb_str(&node, 3u, node_name);
+    tpb_str(&node, 4u, "Constant");
+    tpb_ld(&node, 5u, attr.buf, attr.len);
+    tpb_ld(graph, 1u, node.buf, node.len);
+    free(tens.buf); free(attr.buf); free(node.buf);
+}
+
+static void test_fast120_onnx_trimmer_and_ort_backend(void) {
+    /* 1) Positive synthetic Fast-120 ONNX protobuf rewrite (Reshape -> Resize (+Constant) -> Sigmoid -> masks) */
+    {
+        test_pb_t g = {0}, model = {0};
+        test_pb_t n1 = {0}, n2 = {0}, n3 = {0}, n4 = {0};
+        tpb_str(&n1, 1u, "a"); tpb_str(&n1, 1u, "b"); tpb_str(&n1, 2u, "/Reshape_33_output_0");
+        tpb_str(&n1, 3u, "/Reshape_33"); tpb_str(&n1, 4u, "Reshape");
+        tpb_ld(&g, 1u, n1.buf, n1.len);
+
+        tpb_str(&n2, 2u, "/Constant_156_output_0");
+        tpb_str(&n2, 3u, "/Constant_156"); tpb_str(&n2, 4u, "Constant");
+        tpb_ld(&g, 1u, n2.buf, n2.len);
+
+        tpb_str(&n3, 1u, "/Reshape_33_output_0"); tpb_str(&n3, 1u, ""); tpb_str(&n3, 1u, "/Constant_156_output_0");
+        tpb_str(&n3, 2u, "/Resize_output_0"); tpb_str(&n3, 3u, "/Resize"); tpb_str(&n3, 4u, "Resize");
+        tpb_ld(&g, 1u, n3.buf, n3.len);
+
+        tpb_str(&n4, 1u, "/Resize_output_0"); tpb_str(&n4, 2u, "masks");
+        tpb_str(&n4, 3u, "/Sigmoid_1"); tpb_str(&n4, 4u, "Sigmoid");
+        tpb_ld(&g, 1u, n4.buf, n4.len);
+
+        uint64_t mdims[4] = { 1, 10, 960, 960 };
+        tpb_value_info(&g, 12u, "masks", 1u, mdims, 4);
+        tpb_varint_field(&model, 1u, 7u);
+        tpb_ld(&model, 7u, g.buf, g.len);
+
+        uint8_t *patched = NULL;
+        size_t patched_len = 0u;
+        int did_patch = 0;
+        KP_CHECK_EQ(kp_rtmdet_rewrite_fast120_onnx(model.buf, model.len, &patched, &patched_len, &did_patch), 0);
+        KP_CHECK_EQ(did_patch, 1);
+        KP_CHECK(patched != NULL && patched_len > 0u && patched_len < model.len);
+        /* Verify /Resize, /Sigmoid_1, and /Constant_156 were removed while /Reshape_33 and masks remain */
+        char *txt = (char *)malloc(patched_len + 1u);
+        KP_CHECK(txt != NULL);
+        for (size_t i = 0; i < patched_len; i++) txt[i] = (patched[i] >= 32 && patched[i] < 127) ? (char)patched[i] : '.';
+        txt[patched_len] = '\0';
+        KP_CHECK(strstr(txt, "/Resize") == NULL);
+        KP_CHECK(strstr(txt, "/Sigmoid_1") == NULL);
+        KP_CHECK(strstr(txt, "/Constant_156") == NULL);
+        KP_CHECK(strstr(txt, "/Reshape_33") != NULL);
+        KP_CHECK(strstr(txt, "masks") != NULL);
+        /* Verify dim_value 960 (varint 0xC0 0x07) was rewritten to 120 (varint 0x78) */
+        int found_960 = 0, found_120 = 0;
+        for (size_t i = 0; i + 1u < patched_len; i++) {
+            if (i + 2u < patched_len && patched[i] == 0x08u && patched[i + 1] == 0xC0u && patched[i + 2] == 0x07u) found_960++;
+            if (patched[i] == 0x08u && patched[i + 1] == 0x78u) found_120++;
+        }
+        KP_CHECK_EQ(found_960, 0);
+        KP_CHECK(found_120 >= 2);
+        free(txt);
+        kp_free_buf(patched);
+
+        /* Negative control 1: Extra consumer of /Reshape_33_output_0 MUST abort rewrite safely */
+        test_pb_t extra = {0}, g2 = {0}, m2 = {0};
+        tpb_push(&g2, g.buf, g.len);
+        tpb_str(&extra, 1u, "/Reshape_33_output_0"); tpb_str(&extra, 2u, "side_out");
+        tpb_str(&extra, 3u, "/Identity"); tpb_str(&extra, 4u, "Identity");
+        tpb_ld(&g2, 1u, extra.buf, extra.len);
+        tpb_ld(&m2, 7u, g2.buf, g2.len);
+        patched = NULL; patched_len = 0u; did_patch = 1;
+        KP_CHECK_EQ(kp_rtmdet_rewrite_fast120_onnx(m2.buf, m2.len, &patched, &patched_len, &did_patch), 0);
+        KP_CHECK_EQ(did_patch, 0);
+        KP_CHECK(patched == NULL);
+        free(extra.buf); free(g2.buf); free(m2.buf);
+
+        /* Negative control 2: Malformed / truncated protobuf bytes fail safely without crash or leak */
+        const uint8_t junk[8] = { 0x3Au, 0xFFu, 0xFFu, 0xFFu, 0x01u, 0x02u, 0x03u, 0x04u };
+        KP_CHECK_EQ(kp_rtmdet_rewrite_fast120_onnx(junk, sizeof(junk), &patched, &patched_len, &did_patch), 0);
+        KP_CHECK_EQ(did_patch, 0);
+        KP_CHECK(patched == NULL);
+
+        free(n1.buf); free(n2.buf); free(n3.buf); free(n4.buf); free(g.buf); free(model.buf);
+    }
+
+    /* 2) Live ONNX Runtime C API E2E test (runs whenever build/libkomapress_ort.{so,dylib} is built!) */
+#ifdef __APPLE__
+    const char *ort_shlib = "./build/libkomapress_ort.dylib";
+#else
+    const char *ort_shlib = "./build/libkomapress_ort.so";
+#endif
+    if (access(ort_shlib, R_OK) == 0) {
+        char tmp_dir[] = "/tmp/kp_ort_e2e_XXXXXX";
+        KP_CHECK(mkdtemp(tmp_dir) != NULL);
+        char onnx_p[512];
+        snprintf(onnx_p, sizeof(onnx_p), "%s/synth_rtmdet.onnx", tmp_dir);
+
+        /* Build minimal valid ONNX IR v7 / opset 11 RTMDet-shaped model with Fast-120 tail:
+         * Constant(120x120 logits) -> Reshape(/Reshape_33) -> Resize(+Constant) -> Sigmoid -> masks (960x960).
+         * kp_rtmdet_create trims the Resize+Sigmoid tail in memory, sets mask_stride=8, and runs real ORT! */
+        float dets_data[2 * 5] = {
+            160.0f, 30.0f, 800.0f, 460.0f, 0.96f,
+            160.0f, 500.0f, 800.0f, 930.0f, 0.95f
+        };
+        int64_t lbls_data[2] = { 1, 1 };
+        int64_t rsh_shape[4] = { 1, 2, 120, 120 };
+        float scale_data[4] = { 1.0f, 1.0f, 8.0f, 8.0f };
+        float *msks_data = (float *)calloc(2u * 120u * 120u, sizeof(float));
+        KP_CHECK(msks_data != NULL);
+        for (int y = 0; y < 120; y++) {
+            for (int x = 0; x < 120; x++) {
+                msks_data[0 * 14400 + y * 120 + x] = (x >= 20 && x < 100 && y >= 4 && y < 58) ? 4.0f : -4.0f;
+                msks_data[1 * 14400 + y * 120 + x] = (x >= 20 && x < 100 && y >= 62 && y < 116) ? 4.0f : -4.0f;
+            }
+        }
+
+        test_pb_t g = {0}, opset = {0}, model = {0};
+        uint64_t in_d[4] = { 1, 3, 960, 960 };
+        uint64_t d_d[3] = { 1, 2, 5 };
+        uint64_t l_d[2] = { 1, 2 };
+        uint64_t s_d[1] = { 4 };
+        uint64_t m120_d[4] = { 1, 2, 120, 120 };
+        uint64_t m960_d[4] = { 1, 2, 960, 960 };
+        tpb_const_tensor_node(&g, "c_dets", "dets", 1u, d_d, 3, dets_data, sizeof(dets_data));
+        tpb_const_tensor_node(&g, "c_lbls", "labels", 7u, l_d, 2, lbls_data, sizeof(lbls_data));
+        tpb_const_tensor_node(&g, "c_msks", "raw_logits", 1u, m120_d, 4, msks_data, 2u * 120u * 120u * sizeof(float));
+        tpb_const_tensor_node(&g, "c_shape", "rsh_shape", 7u, s_d, 1, rsh_shape, sizeof(rsh_shape));
+        tpb_const_tensor_node(&g, "/Constant_156", "/Constant_156_output_0", 1u, s_d, 1, scale_data, sizeof(scale_data));
+        {
+            test_pb_t nr = {0}, nrs = {0}, nsg = {0};
+            tpb_str(&nr, 1u, "raw_logits"); tpb_str(&nr, 1u, "rsh_shape");
+            tpb_str(&nr, 2u, "/Reshape_33_output_0"); tpb_str(&nr, 3u, "/Reshape_33"); tpb_str(&nr, 4u, "Reshape");
+            tpb_ld(&g, 1u, nr.buf, nr.len);
+
+            tpb_str(&nrs, 1u, "/Reshape_33_output_0"); tpb_str(&nrs, 1u, ""); tpb_str(&nrs, 1u, "/Constant_156_output_0");
+            tpb_str(&nrs, 2u, "/Resize_output_0"); tpb_str(&nrs, 3u, "/Resize"); tpb_str(&nrs, 4u, "Resize");
+            tpb_ld(&g, 1u, nrs.buf, nrs.len);
+
+            tpb_str(&nsg, 1u, "/Resize_output_0"); tpb_str(&nsg, 2u, "masks");
+            tpb_str(&nsg, 3u, "/Sigmoid_1"); tpb_str(&nsg, 4u, "Sigmoid");
+            tpb_ld(&g, 1u, nsg.buf, nsg.len);
+            free(nr.buf); free(nrs.buf); free(nsg.buf);
+        }
+        tpb_str(&g, 2u, "synth_rtmdet");
+        tpb_value_info(&g, 11u, "input", 1u, in_d, 4);
+        tpb_value_info(&g, 12u, "dets", 1u, d_d, 3);
+        tpb_value_info(&g, 12u, "labels", 7u, l_d, 2);
+        tpb_value_info(&g, 12u, "masks", 1u, m960_d, 4);
+
+        tpb_varint_field(&opset, 2u, 11u); /* opset version = 11 */
+        tpb_varint_field(&model, 1u, 7u);  /* ir_version = 7 */
+        tpb_ld(&model, 7u, g.buf, g.len);
+        tpb_ld(&model, 8u, opset.buf, opset.len);
+
+        FILE *fp = fopen(onnx_p, "wb");
+        KP_CHECK(fp != NULL);
+        KP_CHECK_EQ(fwrite(model.buf, 1u, model.len, fp), model.len);
+        fclose(fp);
+        free(msks_data); free(g.buf); free(opset.buf); free(model.buf);
+
+        const char *prev_be = getenv("KOMAPRESS_BACKEND");
+        const char *prev_lib = getenv("KOMAPRESS_ORT_LIB");
+        setenv("KOMAPRESS_BACKEND", "ort", 1);
+        setenv("KOMAPRESS_ORT_LIB", ort_shlib, 1);
+
+        kp_rtmdet_t *det = kp_rtmdet_create(onnx_p, "CPU", NULL, 2, 1);
+        KP_CHECK(det != NULL);
+        KP_CHECK(strncmp(kp_rtmdet_device_name(det), "ONNXRuntime:", 12) == 0);
+
+        kp_canvas_t p = kp_canvas_new(400, 600, 255);
+        kp_canvas_draw_panel(&p, 24, 24, 376, 280, 4, 170, 12);
+        kp_canvas_draw_panel(&p, 24, 320, 376, 576, 4, 170, 12);
+        kp_region_list_t rl = {0};
+        int bg = 255;
+        KP_CHECK_EQ(kp_rtmdet_detect_u8(det, p.px, p.w, p.h, 1, 480, 800, 1, 1, &rl, &bg), 0);
+        KP_CHECK_EQ(rl.count, 2);
+        kp_region_list_free(&rl);
+        kp_canvas_free(&p);
+        kp_rtmdet_destroy(det);
+
+        if (prev_be) setenv("KOMAPRESS_BACKEND", prev_be, 1); else unsetenv("KOMAPRESS_BACKEND");
+        if (prev_lib) setenv("KOMAPRESS_ORT_LIB", prev_lib, 1); else unsetenv("KOMAPRESS_ORT_LIB");
+
+        char rm_cmd[600];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", tmp_dir);
+        if (system(rm_cmd) != 0) {}
+    }
+}
+
 int main(int argc, char **argv) {
     kp_test_init(argc, argv);
     KP_RUN_TEST(test_sha256_nist_vectors);
@@ -1463,5 +1983,7 @@ int main(int argc, char **argv) {
     KP_RUN_TEST(test_codec_security_zip64_epub_and_cache_sig);
     KP_RUN_TEST(test_systems_hardening_resampler_epub_audit_and_bounds);
     KP_RUN_TEST(test_codecs_zip_crc_epub_cache_and_cli_regressions);
+    KP_RUN_TEST(test_streaming_zip_cbz_epub_export_and_cli);
+    KP_RUN_TEST(test_fast120_onnx_trimmer_and_ort_backend);
     return kp_test_summary("test_hybrid_runtime");
 }

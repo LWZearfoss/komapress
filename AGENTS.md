@@ -25,7 +25,7 @@ This document encodes the permanent engineering principles, mandatory adversaria
      - **L3 Variational Segmentation:** `src/kp_seg_internal.h`, `src/kp_seg_atoms.c`, `src/kp_seg_walls.c`, `src/kp_segment.c`
      - **L4 Packing, Rendering & Container:** `src/kp_dither.c`, `src/kp_pack.c`, `src/kp_xtc.c`
      - **L5 Pipeline & QA:** `src/kp_pipeline.c`, `src/kp_audit.c`
-   - Hosted native runtime (`src/host/kp_ov_backend.cpp`, `src/host/kp_rtmdet.c`, `src/host/kp_codec.c`, `src/host/main.c`) builds `libkomapress.so`, optional OpenVINO `libkomapress_ov.so`, and the `komapress` CLI.
+   - Hosted native runtime (`src/host/kp_ov_backend.cpp`, `src/host/kp_ort_backend.c`, `src/host/kp_rtmdet.c`, `src/host/kp_codec.c`, `src/host/main.c`) builds `libkomapress.so`, optional OpenVINO `libkomapress_ov.so`, optional ONNX Runtime `libkomapress_ort.so`, and the `komapress` CLI (`.xtc`/`.xtch`/`.cbz`/`.epub`).
    - Browser Web Studio (`web/`) loads single-source freestanding SIMD128 `web/wasm/komapress.wasm` alongside `web/src/hybrid_detector.js` (`WebNN NPU -> WebNN GPU -> WebGPU -> ORT WASM`).
    - Whenever an algorithm change alters rendered `.xtc`/`.xtch` bytes, bump `kp_config_cache_signature()` in `src/kp_pipeline.c` so downstream caches invalidate deterministically.
 

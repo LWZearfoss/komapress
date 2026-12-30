@@ -163,1253 +163,1108 @@ static int kp_seg_wall_inward_corners(
     return hits;
 }
 
-void kp_seg_snap_drawn_frame_walls(
+/* Compute exact-D1 inset-excluded 10%-trimmed body boxes `trim_box[k]` and per-panel
+ * inset occlusion bitmask `inset_occ_mask[k]` so narrow corner bulges (<=10% of span)
+ * or foreground insets sitting across a host's border never hide the host's drawn walls! */
+static void kp_seg_walls_compute_trim_boxes(
+    int w, int h, const kp_spmask_t *p_arr, int K,
+    const uint8_t *is_inset, const uint8_t has_host[KP_SEG_MAX_PANELS],
+    const uint32_t *pm_bits,
+    kp_sbox_t trim_box[KP_SEG_MAX_PANELS],
+    uint32_t inset_occ_mask[KP_SEG_MAX_PANELS]
+) {
+    for (int k = 0; k < K; k++) { trim_box[k] = p_arr[k].box; inset_occ_mask[k] = 0u; }
+    if (!pm_bits || w <= 0 || h <= 0) return;
+    int max_dim = kp_max_i(w, h);
+    int *ehist = (int *)calloc((size_t)max_dim * 2u, sizeof(int));
+    int *cy0_arr = (int *)kp_malloc_n((size_t)w, sizeof(int));
+    int *cy1_arr = (int *)kp_malloc_n((size_t)w, sizeof(int));
+    int *act_x = (int *)kp_malloc_n((size_t)w, sizeof(int));
+    if (ehist && cy0_arr && cy1_arr && act_x) {
+        int *h_lo = ehist;
+        int *h_hi = ehist + max_dim;
+        for (int k = 0; k < K; k++) {
+            kp_sbox_t bk = p_arr[k].box;
+            int bx0 = kp_max_i(0, bk.x0), bx1 = kp_min_i(w, bk.x1);
+            int by0 = kp_max_i(0, bk.y0), by1 = kp_min_i(h, bk.y1);
+            if (bx1 - bx0 < 48 || by1 - by0 < 48) continue;
+            uint32_t bit_k = 1u << (unsigned)k;
+            uint32_t ins_k = 0u;
+            for (int a = 0; a < K; a++) {
+                if (a == k) continue;
+                int is_sub = (is_inset && is_inset[a * KP_SEG_MAX_PANELS + k]) ? 1 : 0;
+                if (!is_sub && p_arr[a].area * 100LL < 55LL * p_arr[k].area && has_host[a]) {
+                    kp_sbox_t ba = p_arr[a].box;
+                    int ix0 = kp_max_i(bx0, ba.x0), iy0 = kp_max_i(by0, ba.y0);
+                    int ix1 = kp_min_i(bx1, ba.x1), iy1 = kp_min_i(by1, ba.y1);
+                    if (ix1 - ix0 > 24 && iy1 - iy0 > 24) {
+                        int64_t ov = (int64_t)(ix1 - ix0) * (int64_t)(iy1 - iy0);
+                        int64_t a_ba = kp_max_i64(1, (int64_t)(ba.x1 - ba.x0) * (int64_t)(ba.y1 - ba.y0));
+                        if (ov * 100LL >= 30LL * a_ba) is_sub = 1;
+                    }
+                }
+                if (is_sub) ins_k |= (1u << (unsigned)a);
+            }
+            inset_occ_mask[k] = ins_k;
+            memset(h_lo + bx0, 0, (size_t)(bx1 - bx0) * sizeof(int));
+            memset(h_hi + bx0, 0, (size_t)(bx1 - bx0) * sizeof(int));
+            int nr = 0;
+            for (int y = by0; y < by1; y++) {
+                const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
+                int rx0 = w;
+                for (int x = bx0; x < bx1; x++) {
+                    uint32_t m = pr[x];
+                    if ((m & bit_k) && !(m & ins_k)) { rx0 = x; break; }
+                }
+                if (rx0 < w) {
+                    int rx1 = rx0;
+                    for (int x = bx1 - 1; x > rx0; x--) {
+                        uint32_t m = pr[x];
+                        if ((m & bit_k) && !(m & ins_k)) { rx1 = x; break; }
+                    }
+                    h_lo[rx0]++;
+                    h_hi[rx1]++;
+                    nr++;
+                }
+            }
+            int act_n = 0;
+            for (int x = bx0; x < bx1; x++) {
+                cy0_arr[x] = h;
+                cy1_arr[x] = -1;
+                act_x[act_n++] = x;
+            }
+            for (int y = by0; y < by1 && act_n > 0; y++) {
+                const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
+                int next_n = 0;
+                for (int ai = 0; ai < act_n; ai++) {
+                    int x = act_x[ai];
+                    uint32_t m = pr[x];
+                    if ((m & bit_k) && !(m & ins_k)) cy0_arr[x] = y;
+                    else act_x[next_n++] = x;
+                }
+                act_n = next_n;
+            }
+            act_n = 0;
+            for (int x = bx0; x < bx1; x++) {
+                if (cy0_arr[x] < h) act_x[act_n++] = x;
+            }
+            for (int y = by1 - 1; y >= by0 && act_n > 0; y--) {
+                const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
+                int next_n = 0;
+                for (int ai = 0; ai < act_n; ai++) {
+                    int x = act_x[ai];
+                    uint32_t m = pr[x];
+                    if ((m & bit_k) && !(m & ins_k)) cy1_arr[x] = y;
+                    else act_x[next_n++] = x;
+                }
+                act_n = next_n;
+            }
+            int nx0 = bx0, nx1 = bx1;
+            if (nr >= 32) {
+                int tr = (nr * 10) / 100;
+                int acc = 0;
+                for (int x = bx0; x < bx1; x++) { acc += h_lo[x]; if (acc > tr) { nx0 = x; break; } }
+                acc = 0;
+                for (int x = bx1 - 1; x >= bx0; x--) { acc += h_hi[x]; if (acc > tr) { nx1 = x + 1; break; } }
+            }
+            memset(h_lo + by0, 0, (size_t)(by1 - by0) * sizeof(int));
+            memset(h_hi + by0, 0, (size_t)(by1 - by0) * sizeof(int));
+            int nc = 0;
+            for (int x = bx0; x < bx1; x++) {
+                if (cy1_arr[x] >= cy0_arr[x]) {
+                    h_lo[cy0_arr[x]]++;
+                    h_hi[cy1_arr[x]]++;
+                    nc++;
+                }
+            }
+            int ny0 = by0, ny1 = by1;
+            if (nc >= 32) {
+                int tc = (nc * 10) / 100;
+                int acc = 0;
+                for (int y = by0; y < by1; y++) { acc += h_lo[y]; if (acc > tc) { ny0 = y; break; } }
+                acc = 0;
+                for (int y = by1 - 1; y >= by0; y--) { acc += h_hi[y]; if (acc > tc) { ny1 = y + 1; break; } }
+            }
+            if (nx1 - nx0 >= 48 && ny1 - ny0 >= 48) {
+                trim_box[k] = kp_sbox_mk(nx0, ny0, nx1, ny1);
+            }
+        }
+    }
+    free(ehist); free(cy0_arr); free(cy1_arr); free(act_x);
+}
+
+/* Build Round-2 exterior-bulge-cleared occupancy bitfield and lock certified outer corners. */
+static uint32_t *kp_seg_walls_build_round2_bits(
     const uint8_t *g_eff, int is_dark, int w, int h,
-    kp_spmask_t *p_arr, int K, const int32_t *atom_id,
-    const uint8_t *is_inset,
+    const kp_spmask_t *p_arr, int K, const int32_t *atom_id,
+    const uint32_t *pm_bits,
     int wall_pos[KP_SEG_MAX_PANELS][4],
     int wall_lo[KP_SEG_MAX_PANELS][4],
     int wall_hi[KP_SEG_MAX_PANELS][4],
     int wall_thick[KP_SEG_MAX_PANELS][4],
-    uint8_t inset_act[KP_SEG_MAX_PANELS],
-    int32_t *scratch_i32
+    uint8_t blocked_by_other[KP_SEG_MAX_PANELS][4],
+    uint8_t blocked_near_edge[KP_SEG_MAX_PANELS][4],
+    uint8_t corner_locked[KP_SEG_MAX_PANELS][4]
 ) {
-    memset(inset_act, 0, (size_t)KP_SEG_MAX_PANELS);
-    uint8_t has_host[KP_SEG_MAX_PANELS];
-    uint32_t non_host_mask[KP_SEG_MAX_PANELS];
-    memset(has_host, 0, sizeof(has_host));
-    for (int k = 0; k < K; k++) {
+    int any_retry = 0;
+    for (int k = 0; k < K && !any_retry; k++) {
         for (int s = 0; s < 4; s++) {
-            wall_pos[k][s] = -1;
-            wall_lo[k][s] = 0;
-            wall_hi[k][s] = 0;
-            wall_thick[k][s] = 4;
+            if (blocked_by_other[k][s]) { any_retry = 1; break; }
         }
-        kp_sbox_t bk = p_arr[k].box;
-        int64_t ba_k = kp_max_i64(1, (int64_t)(bk.x1 - bk.x0) * (int64_t)(bk.y1 - bk.y0));
-        uint32_t nhm = 0u;
-        for (int m = 0; m < K; m++) {
-            if (m == k) continue;
-            int host = (is_inset && is_inset[k * KP_SEG_MAX_PANELS + m]) ? 1 : 0;
-            if (!host && p_arr[k].area * 100LL < 55LL * p_arr[m].area) {
-                kp_sbox_t bm = p_arr[m].box;
-                int ix0 = kp_max_i(bk.x0, bm.x0), iy0 = kp_max_i(bk.y0, bm.y0);
-                int ix1 = kp_min_i(bk.x1, bm.x1), iy1 = kp_min_i(bk.y1, bm.y1);
-                if (ix1 - ix0 > 24 && iy1 - iy0 > 24) {
-                    int64_t ov = (int64_t)(ix1 - ix0) * (int64_t)(iy1 - iy0);
-                    if (ov * 100LL >= 30LL * ba_k) host = 1;
-                }
-            }
-            if (host) has_host[k] = 1u;
-            else nhm |= (1u << (unsigned)m);
-        }
-        non_host_mask[k] = nhm;
     }
-
+    if (!any_retry || !pm_bits) return NULL;
     size_t np = (size_t)w * (size_t)h;
-    uint32_t *pm_bits = (uint32_t *)scratch_i32;
-    if (pm_bits) {
-        memset(pm_bits, 0, np * sizeof(uint32_t));
-        for (int m = 0; m < K; m++) {
-            uint32_t bit = 1u << (unsigned)m;
-            const uint8_t *pm_m = p_arr[m].pm;
-            kp_sbox_t bm = p_arr[m].box;
-            int my0 = kp_max_i(0, bm.y0), my1 = kp_min_i(h, bm.y1);
-            int mx0 = kp_max_i(0, bm.x0), mx1 = kp_min_i(w, bm.x1);
-            for (int y = my0; y < my1; y++) {
-                const uint8_t *sr = pm_m + (size_t)y * (size_t)w;
-                uint32_t *dr = pm_bits + (size_t)y * (size_t)w;
-                for (int x = mx0; x < mx1; x++) {
-                    if (sr[x] >= 128u) dr[x] |= bit;
+    uint32_t *pm_bits_r2 = (uint32_t *)kp_malloc_n(np, sizeof(uint32_t));
+    if (!pm_bits_r2) return NULL;
+    memcpy(pm_bits_r2, pm_bits, np * sizeof(uint32_t));
+
+    for (int k = 0; k < K; k++) {
+        uint32_t clr = ~(1u << (unsigned)k);
+        for (int side = 0; side < 4; side++) {
+            int wp = wall_pos[k][side];
+            if (wp < 0 || blocked_near_edge[k][side]) continue;
+            int is_v = (side < 2), out_s = (side == 0 || side == 2) ? -1 : 1;
+            int lim = is_v ? w : h, s_lim = is_v ? h : w;
+            int n_perp = 0, perp_cont = 0;
+            int ps0 = is_v ? 2 : 0;
+            for (int psi = 0; psi < 2; psi++) {
+                int ps = ps0 + psi;
+                int pw = wall_pos[k][ps];
+                if (pw < 0) continue;
+                n_perp++;
+                int p_out = (ps == 0 || ps == 2) ? -1 : 1;
+                int p_th = kp_clamp_i(wall_thick[k][ps], 3, 6);
+                int cont_ok = 1;
+                for (int off = 1; off <= 7 && cont_ok; off++) {
+                    int cp = wp + off * out_s;
+                    if (cp < 0 || cp >= lim) { cont_ok = 0; break; }
+                    int has_i = 0;
+                    for (int tw_i = 0; tw_i <= p_th && !has_i; tw_i++) {
+                        int pt = pw - tw_i * p_out;
+                        if (pt < 0 || pt >= s_lim) break;
+                        size_t idx = is_v ? ((size_t)pt * (size_t)w + (size_t)cp)
+                                          : ((size_t)cp * (size_t)w + (size_t)pt);
+                        uint8_t vt = g_eff[idx];
+                        if (is_dark ? (vt > 110u) : (vt < 145u)) has_i = 1;
+                    }
+                    if (!has_i) cont_ok = 0;
+                }
+                if (cont_ok) perp_cont++;
+            }
+            if (blocked_by_other[k][side] && n_perp > 0 && perp_cont == n_perp) continue;
+            if (n_perp == 2 && perp_cont == 0) corner_locked[k][side] = 1u;
+            int c_lo = kp_max_i(0, wall_lo[k][side] - 8);
+            int c_hi = kp_min_i(s_lim, wall_hi[k][side] + 8);
+            int b_lo = is_v ? p_arr[k].box.x0 : p_arr[k].box.y0;
+            int b_hi = is_v ? p_arr[k].box.x1 : p_arr[k].box.y1;
+            for (int s = c_lo; s < c_hi; s++) {
+                int in_span = (s >= wall_lo[k][side] && s < wall_hi[k][side]);
+                if (in_span && !kp_seg_wall_closed_at(g_eff, is_dark, w, h, is_v, out_s, wp, s, wall_thick[k][side])) {
+                    continue;
+                }
+                for (int off = 2; ; off++) {
+                    int cp = wp + off * out_s;
+                    if (out_s < 0 ? (cp < b_lo) : (cp >= b_hi)) break;
+                    if (cp < 0 || cp >= lim) break;
+                    size_t idx = is_v ? ((size_t)s * (size_t)w + (size_t)cp)
+                                      : ((size_t)cp * (size_t)w + (size_t)s);
+                    if (atom_id && atom_id[idx] != 0) continue;
+                    pm_bits_r2[idx] &= clr;
+                }
+            }
+        }
+    }
+    return pm_bits_r2;
+}
+
+/* Exact-D1 continuous wall endpoint tracing inside [span_lo, span_hi) + unbroken 64px corner extension. */
+static void kp_seg_walls_trace_endpoints(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    int is_vert, int out_s, int best_wp, int best_wt,
+    int span_lo, int span_hi, int s0, int s1,
+    int k_is_inset_cand, const uint32_t *pm_bits_cur, uint32_t nh_k,
+    int *out_lo, int *out_hi
+) {
+    int lim = is_vert ? w : h;
+    int s_lim = is_vert ? h : w;
+    int mid_lo = (s0 + s1 - 1) / 2;
+    int mid_hi = (s0 + s1) / 2;
+    int ws_lo = span_hi, ws_hi = span_lo;
+    int probe_tw = kp_clamp_i(best_wt, 3, 5);
+    for (int dir_t = -1; dir_t <= 1; dir_t += 2) {
+        int gap_run = 0;
+        int s_start = (dir_t < 0) ? mid_hi : mid_lo;
+        for (int s = s_start; s >= span_lo && s < span_hi; s += dir_t) {
+            int has_i = 0;
+            for (int tw_i = 0; tw_i <= probe_tw && !has_i; tw_i++) {
+                int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
+                size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
+                                    : ((size_t)pt * (size_t)w + (size_t)s);
+                uint8_t vt = g_eff[it];
+                if (is_dark ? (vt > 110u) : (vt < 145u)) has_i = 1;
+            }
+            if (has_i) {
+                gap_run = 0;
+                if (s < ws_lo) ws_lo = s;
+                if (s + 1 > ws_hi) ws_hi = s + 1;
+            } else {
+                gap_run++;
+                if (gap_run > 16) break;
+            }
+        }
+    }
+    if (ws_lo < ws_hi) {
+        int p_ex1 = kp_clamp_i(best_wp + out_s, 0, lim - 1);
+        int p_ex2 = kp_clamp_i(best_wp + 2 * out_s, 0, lim - 1);
+        int p_in1 = kp_clamp_i(best_wp - out_s, 0, lim - 1);
+        if (ws_lo <= span_lo + 4) {
+            int ext_lim = kp_max_i(0, span_lo - 64);
+            int no_gap_run = 0, cand_lo = ws_lo;
+            for (int s = ws_lo - 1; s >= ext_lim; s--) {
+                size_t i0 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_in1)
+                                    : ((size_t)p_in1 * (size_t)w + (size_t)s);
+                if (pm_bits_cur && (pm_bits_cur[i0] & nh_k)) break;
+                int has_i = 0;
+                uint8_t vw = is_dark ? 0u : 255u;
+                for (int tw_i = 0; tw_i <= kp_min_i(3, probe_tw); tw_i++) {
+                    int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
+                    size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
+                                        : ((size_t)pt * (size_t)w + (size_t)s);
+                    uint8_t vt = g_eff[it];
+                    if (is_dark ? (vt > 110u) : (vt < 145u)) {
+                        if (!has_i || (is_dark ? (vt > vw) : (vt < vw))) vw = vt;
+                        has_i = 1;
+                    }
+                }
+                if (!has_i) break;
+                size_t ix1 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex1)
+                                     : ((size_t)p_ex1 * (size_t)w + (size_t)s);
+                size_t ix2 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex2)
+                                     : ((size_t)p_ex2 * (size_t)w + (size_t)s);
+                int gclr = kp_seg_wall_ext_clear(vw, g_eff[ix1], is_dark, k_is_inset_cand)
+                        || kp_seg_wall_ext_clear(vw, g_eff[ix2], is_dark, k_is_inset_cand);
+                if (gclr) { no_gap_run = 0; cand_lo = s; }
+                else { no_gap_run++; if (no_gap_run > 6) break; }
+            }
+            ws_lo = cand_lo;
+        }
+        if (ws_hi >= span_hi - 4) {
+            int ext_lim = kp_min_i(s_lim, span_hi + 64);
+            int no_gap_run = 0, cand_hi = ws_hi;
+            for (int s = ws_hi; s < ext_lim; s++) {
+                size_t i0 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_in1)
+                                    : ((size_t)p_in1 * (size_t)w + (size_t)s);
+                if (pm_bits_cur && (pm_bits_cur[i0] & nh_k)) break;
+                int has_i = 0;
+                uint8_t vw = is_dark ? 0u : 255u;
+                for (int tw_i = 0; tw_i <= kp_min_i(3, probe_tw); tw_i++) {
+                    int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
+                    size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
+                                        : ((size_t)pt * (size_t)w + (size_t)s);
+                    uint8_t vt = g_eff[it];
+                    if (is_dark ? (vt > 110u) : (vt < 145u)) {
+                        if (!has_i || (is_dark ? (vt > vw) : (vt < vw))) vw = vt;
+                        has_i = 1;
+                    }
+                }
+                if (!has_i) break;
+                size_t ix1 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex1)
+                                     : ((size_t)p_ex1 * (size_t)w + (size_t)s);
+                size_t ix2 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex2)
+                                     : ((size_t)p_ex2 * (size_t)w + (size_t)s);
+                int gclr = kp_seg_wall_ext_clear(vw, g_eff[ix1], is_dark, k_is_inset_cand)
+                        || kp_seg_wall_ext_clear(vw, g_eff[ix2], is_dark, k_is_inset_cand);
+                if (gclr) { no_gap_run = 0; cand_hi = s + 1; }
+                else { no_gap_run++; if (no_gap_run > 6) break; }
+            }
+            ws_hi = cand_hi;
+        }
+    }
+    *out_lo = (ws_lo < ws_hi) ? ws_lo : span_lo;
+    *out_hi = (ws_lo < ws_hi) ? ws_hi : span_hi;
+}
+
+/* Scan one panel side [k, side] for its drawn outer frame wall in pass `jround`. */
+static void kp_seg_walls_scan_panel_side(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    const kp_spmask_t *p_arr, int K, int k, int side, int jround,
+    kp_sbox_t b, uint32_t nh_k, uint32_t ins_occ_k, int k_is_inset_cand,
+    const int32_t *atom_id, const uint32_t *pm_bits_cur,
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4],
+    uint8_t blocked_by_other[KP_SEG_MAX_PANELS][4],
+    uint8_t blocked_near_edge[KP_SEG_MAX_PANELS][4]
+) {
+    int is_vert = (side < 2);
+    int out_s = (side == 0 || side == 2) ? -1 : 1;
+    int lim = is_vert ? w : h;
+    int opp_span = is_vert ? (b.x1 - b.x0) : (b.y1 - b.y0);
+    int e0 = (side == 0) ? b.x0 : ((side == 1) ? (b.x1 - 1) : ((side == 2) ? b.y0 : (b.y1 - 1)));
+    int span_lo = is_vert ? b.y0 : b.x0;
+    int span_hi = is_vert ? b.y1 : b.x1;
+    int span = span_hi - span_lo;
+    if (span < 64) return;
+    int trim = (span * 8) / 100;
+    int s0 = span_lo + trim, s1 = span_hi - trim;
+    if (s1 - s0 < 48) return;
+
+    int max_in = kp_clamp_i((opp_span * 16) / 100, 16, 80);
+    int best_wp = -1, best_wt = 4, best_di_pct = 0, best_is_thin = 0, best_was_dbl = 0;
+    int empty_after = 0, crossed_empty = 0, out_empty = 0;
+    const uint8_t *pm_k = p_arr[k].pm;
+    size_t step_s = is_vert ? (size_t)w : 1u;
+
+    int v_non_atom[100], v_direct_ink[100], v_ink_ok[100];
+    int use_vpre = is_vert;
+    if (use_vpre) {
+        int n_sl = max_in + 17;
+        memset(v_non_atom, 0, (size_t)n_sl * sizeof(int));
+        memset(v_direct_ink, 0, (size_t)n_sl * sizeof(int));
+        memset(v_ink_ok, 0, (size_t)n_sl * sizeof(int));
+        int x_lo = lim, x_hi = -1;
+        for (int d = -max_in; d <= 16; d++) {
+            int wp = e0 + d * out_s;
+            if (wp >= 2 && wp <= lim - 3) {
+                if (wp < x_lo) x_lo = wp;
+                if (wp > x_hi) x_hi = wp;
+            }
+        }
+        if (x_hi >= x_lo) {
+            int x_cnt = x_hi - x_lo + 1;
+            int cnt_na[100], cnt_di[100], cnt_io[100];
+            memset(cnt_na, 0, (size_t)x_cnt * sizeof(int));
+            memset(cnt_di, 0, (size_t)x_cnt * sizeof(int));
+            memset(cnt_io, 0, (size_t)x_cnt * sizeof(int));
+            int has_skip = (atom_id != NULL) || (pm_bits_cur != NULL && ins_occ_k != 0u);
+            int o1 = -out_s, o2 = -2 * out_s;
+            if (!has_skip) {
+                int span_n = s1 - s0;
+                for (int i = 0; i < x_cnt; i++) cnt_na[i] = span_n;
+                if (is_dark) {
+                    for (int s = s0; s < s1; s++) {
+                        const uint8_t *gr = g_eff + (size_t)s * (size_t)w + (size_t)x_lo;
+                        for (int i = 0; i < x_cnt; i++) {
+                            int c0 = (gr[i] > 110u);
+                            cnt_di[i] += c0;
+                            cnt_io[i] += (c0 | (gr[i + o1] > 110u) | (gr[i + o2] > 110u));
+                        }
+                    }
+                } else {
+                    for (int s = s0; s < s1; s++) {
+                        const uint8_t *gr = g_eff + (size_t)s * (size_t)w + (size_t)x_lo;
+                        for (int i = 0; i < x_cnt; i++) {
+                            int c0 = (gr[i] < 145u);
+                            cnt_di[i] += c0;
+                            cnt_io[i] += (c0 | (gr[i + o1] < 145u) | (gr[i + o2] < 145u));
+                        }
+                    }
+                }
+            } else {
+                for (int s = s0; s < s1; s++) {
+                    size_t row = (size_t)s * (size_t)w + (size_t)x_lo;
+                    const uint8_t *gr = g_eff + row;
+                    const int32_t *ar = atom_id ? (atom_id + row) : NULL;
+                    const uint32_t *br = (pm_bits_cur && ins_occ_k) ? (pm_bits_cur + row) : NULL;
+                    for (int i = 0; i < x_cnt; i++) {
+                        if ((ar && ar[i] != 0) || (br && (br[i] & ins_occ_k))) continue;
+                        cnt_na[i]++;
+                        if (is_dark) {
+                            int c0 = (gr[i] > 110u);
+                            cnt_di[i] += c0;
+                            cnt_io[i] += (c0 | (gr[i + o1] > 110u) | (gr[i + o2] > 110u));
+                        } else {
+                            int c0 = (gr[i] < 145u);
+                            cnt_di[i] += c0;
+                            cnt_io[i] += (c0 | (gr[i + o1] < 145u) | (gr[i + o2] < 145u));
+                        }
+                    }
+                }
+            }
+            for (int d = -max_in; d <= 16; d++) {
+                int wp = e0 + d * out_s;
+                if (wp >= x_lo && wp <= x_hi) {
+                    int di = d + max_in;
+                    v_non_atom[di] = cnt_na[wp - x_lo];
+                    v_direct_ink[di] = cnt_di[wp - x_lo];
+                    v_ink_ok[di] = cnt_io[wp - x_lo];
                 }
             }
         }
     }
 
-    /* Compute exact-D1 inset-excluded 10%-trimmed body boxes `trim_box[k]` and per-panel
-     * inset occlusion bitmask `inset_occ_mask[k]` so narrow corner bulges (<=10% of span)
-     * or foreground insets sitting across a host's border never hide the host's drawn walls! */
-    kp_sbox_t trim_box[KP_SEG_MAX_PANELS];
-    uint32_t inset_occ_mask[KP_SEG_MAX_PANELS];
-    for (int k = 0; k < K; k++) { trim_box[k] = p_arr[k].box; inset_occ_mask[k] = 0u; }
-    if (pm_bits) {
-        int max_dim = kp_max_i(w, h);
-        int *ehist = (int *)kp_malloc_n((size_t)max_dim * 2u, sizeof(int));
-        int *cy0_arr = (int *)kp_malloc_n((size_t)w, sizeof(int));
-        int *cy1_arr = (int *)kp_malloc_n((size_t)w, sizeof(int));
-        int *act_x = (int *)kp_malloc_n((size_t)w, sizeof(int));
-        if (ehist && cy0_arr && cy1_arr && act_x) {
-            int *h_lo = ehist;
-            int *h_hi = ehist + max_dim;
-            for (int k = 0; k < K; k++) {
-                kp_sbox_t bk = p_arr[k].box;
-                int bx0 = kp_max_i(0, bk.x0), bx1 = kp_min_i(w, bk.x1);
-                int by0 = kp_max_i(0, bk.y0), by1 = kp_min_i(h, bk.y1);
-                if (bx1 - bx0 < 48 || by1 - by0 < 48) continue;
-                uint32_t bit_k = 1u << (unsigned)k;
-                uint32_t ins_k = 0u;
-                for (int a = 0; a < K; a++) {
-                    if (a == k) continue;
-                    int is_sub = (is_inset && is_inset[a * KP_SEG_MAX_PANELS + k]) ? 1 : 0;
-                    if (!is_sub && p_arr[a].area * 100LL < 55LL * p_arr[k].area && has_host[a]) {
-                        kp_sbox_t ba = p_arr[a].box;
-                        int ix0 = kp_max_i(bx0, ba.x0), iy0 = kp_max_i(by0, ba.y0);
-                        int ix1 = kp_min_i(bx1, ba.x1), iy1 = kp_min_i(by1, ba.y1);
-                        if (ix1 - ix0 > 24 && iy1 - iy0 > 24) {
-                            int64_t ov = (int64_t)(ix1 - ix0) * (int64_t)(iy1 - iy0);
-                            int64_t a_ba = kp_max_i64(1, (int64_t)(ba.x1 - ba.x0) * (int64_t)(ba.y1 - ba.y0));
-                            if (ov * 100LL >= 30LL * a_ba) is_sub = 1;
-                        }
+    for (int d = -max_in; d <= 16; d++) {
+        int wp = e0 + d * out_s;
+        if (wp < 2 || wp > lim - 3) continue;
+        int non_atom = 0, ink_ok = 0, thin_ok = 0, gap_ok = 0, direct_ink = 0;
+        int other_own = 0, other_p1 = 0, other_beyond = 0, own_beyond = 0, own_at_wp = 0;
+        int64_t th_sum = 0, th_cnt = 0;
+        size_t base_wp = is_vert ? (size_t)wp : ((size_t)wp * (size_t)w);
+        int p_in1 = kp_clamp_i(wp - out_s, 0, lim - 1);
+        int p_in2 = kp_clamp_i(wp - 2 * out_s, 0, lim - 1);
+        size_t base_in1 = is_vert ? (size_t)p_in1 : ((size_t)p_in1 * (size_t)w);
+        size_t base_in2 = is_vert ? (size_t)p_in2 : ((size_t)p_in2 * (size_t)w);
+        if (use_vpre) {
+            int di = d + max_in;
+            non_atom = v_non_atom[di];
+            direct_ink = v_direct_ink[di];
+            ink_ok = v_ink_ok[di];
+        } else {
+            const uint8_t *gr = g_eff + base_wp;
+            const uint8_t *gi1 = g_eff + base_in1;
+            const uint8_t *gi2 = g_eff + base_in2;
+            if (!atom_id && (!pm_bits_cur || !ins_occ_k)) {
+                non_atom = s1 - s0;
+                if (is_dark) {
+                    for (int s = s0; s < s1; s++) {
+                        int c0 = (gr[s] > 110u);
+                        direct_ink += c0;
+                        ink_ok += (c0 | (gi1[s] > 110u) | (gi2[s] > 110u));
                     }
-                    if (is_sub) ins_k |= (1u << (unsigned)a);
-                }
-                inset_occ_mask[k] = ins_k;
-                memset(h_lo + bx0, 0, (size_t)(bx1 - bx0) * sizeof(int));
-                memset(h_hi + bx0, 0, (size_t)(bx1 - bx0) * sizeof(int));
-                /* Fast exact boundary scan: find per-row [rx0, rx1] from both ends, then
-                 * top-down cy0 and bottom-up cy1 via shrinking active-column frontier! */
-                int nr = 0;
-                for (int y = by0; y < by1; y++) {
-                    const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
-                    int rx0 = w;
-                    for (int x = bx0; x < bx1; x++) {
-                        uint32_t m = pr[x];
-                        if ((m & bit_k) && !(m & ins_k)) { rx0 = x; break; }
-                    }
-                    if (rx0 < w) {
-                        int rx1 = rx0;
-                        for (int x = bx1 - 1; x > rx0; x--) {
-                            uint32_t m = pr[x];
-                            if ((m & bit_k) && !(m & ins_k)) { rx1 = x; break; }
-                        }
-                        h_lo[rx0]++;
-                        h_hi[rx1]++;
-                        nr++;
+                } else {
+                    for (int s = s0; s < s1; s++) {
+                        int c0 = (gr[s] < 145u);
+                        direct_ink += c0;
+                        ink_ok += (c0 | (gi1[s] < 145u) | (gi2[s] < 145u));
                     }
                 }
-                int act_n = 0;
-                for (int x = bx0; x < bx1; x++) {
-                    cy0_arr[x] = h;
-                    cy1_arr[x] = -1;
-                    act_x[act_n++] = x;
-                }
-                for (int y = by0; y < by1 && act_n > 0; y++) {
-                    const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
-                    int next_n = 0;
-                    for (int ai = 0; ai < act_n; ai++) {
-                        int x = act_x[ai];
-                        uint32_t m = pr[x];
-                        if ((m & bit_k) && !(m & ins_k)) cy0_arr[x] = y;
-                        else act_x[next_n++] = x;
+            } else {
+                const int32_t *ar = atom_id ? (atom_id + base_wp) : NULL;
+                const uint32_t *br = (pm_bits_cur && ins_occ_k) ? (pm_bits_cur + base_wp) : NULL;
+                for (int s = s0; s < s1; s++) {
+                    if ((ar && ar[s] != 0) || (br && (br[s] & ins_occ_k))) continue;
+                    non_atom++;
+                    if (is_dark) {
+                        int c0 = (gr[s] > 110u);
+                        direct_ink += c0;
+                        ink_ok += (c0 | (gi1[s] > 110u) | (gi2[s] > 110u));
+                    } else {
+                        int c0 = (gr[s] < 145u);
+                        direct_ink += c0;
+                        ink_ok += (c0 | (gi1[s] < 145u) | (gi2[s] < 145u));
                     }
-                    act_n = next_n;
-                }
-                act_n = 0;
-                for (int x = bx0; x < bx1; x++) {
-                    if (cy0_arr[x] < h) act_x[act_n++] = x;
-                }
-                for (int y = by1 - 1; y >= by0 && act_n > 0; y--) {
-                    const uint32_t *pr = pm_bits + (size_t)y * (size_t)w;
-                    int next_n = 0;
-                    for (int ai = 0; ai < act_n; ai++) {
-                        int x = act_x[ai];
-                        uint32_t m = pr[x];
-                        if ((m & bit_k) && !(m & ins_k)) cy1_arr[x] = y;
-                        else act_x[next_n++] = x;
-                    }
-                    act_n = next_n;
-                }
-                int nx0 = bx0, nx1 = bx1;
-                if (nr >= 32) {
-                    int tr = (nr * 10) / 100;
-                    int acc = 0;
-                    for (int x = bx0; x < bx1; x++) { acc += h_lo[x]; if (acc > tr) { nx0 = x; break; } }
-                    acc = 0;
-                    for (int x = bx1 - 1; x >= bx0; x--) { acc += h_hi[x]; if (acc > tr) { nx1 = x + 1; break; } }
-                }
-                memset(h_lo + by0, 0, (size_t)(by1 - by0) * sizeof(int));
-                memset(h_hi + by0, 0, (size_t)(by1 - by0) * sizeof(int));
-                int nc = 0;
-                for (int x = bx0; x < bx1; x++) {
-                    if (cy1_arr[x] >= cy0_arr[x]) {
-                        h_lo[cy0_arr[x]]++;
-                        h_hi[cy1_arr[x]]++;
-                        nc++;
-                    }
-                }
-                int ny0 = by0, ny1 = by1;
-                if (nc >= 32) {
-                    int tc = (nc * 10) / 100;
-                    int acc = 0;
-                    for (int y = by0; y < by1; y++) { acc += h_lo[y]; if (acc > tc) { ny0 = y; break; } }
-                    acc = 0;
-                    for (int y = by1 - 1; y >= by0; y--) { acc += h_hi[y]; if (acc > tc) { ny1 = y + 1; break; } }
-                }
-                if (nx1 - nx0 >= 48 && ny1 - ny0 >= 48) {
-                    trim_box[k] = kp_sbox_mk(nx0, ny0, nx1, ny1);
                 }
             }
         }
-        free(ehist); free(cy0_arr); free(cy1_arr); free(act_x);
+        if (d >= 0 && best_wp < 0 && non_atom > 0 && direct_ink * 100 < 15 * non_atom) out_empty++;
+        if (best_wp >= 0) {
+            if (non_atom > 0 && direct_ink * 100 < 15 * non_atom) {
+                empty_after++;
+                if (empty_after >= 16 && d >= 0) break;
+                if (empty_after >= 1) crossed_empty = 1;
+            } else {
+                empty_after = 0;
+            }
+        }
+        if (non_atom < 40 || direct_ink * 100 < 15 * non_atom || ink_ok * 100 < 85 * non_atom) continue;
+        int p_b3 = kp_clamp_i(wp + 3 * out_s, 0, lim - 1);
+        int p_ex1 = wp + out_s, p_ex2 = wp + 2 * out_s;
+        size_t base_b3 = is_vert ? (size_t)p_b3 : ((size_t)p_b3 * (size_t)w);
+        size_t base_ex1 = is_vert ? (size_t)p_ex1 : ((size_t)p_ex1 * (size_t)w);
+        size_t base_ex2 = is_vert ? (size_t)p_ex2 : ((size_t)p_ex2 * (size_t)w);
+        {
+            size_t off_s = (size_t)s0 * step_s;
+            for (int s = s0; s < s1; s++, off_s += step_s) {
+                size_t idx = base_wp + off_s;
+                if ((atom_id && atom_id[idx] != 0)
+                    || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
+                if (pm_k[idx] >= 128u) own_at_wp++;
+                size_t ib3 = base_b3 + off_s;
+                if (pm_k[ib3] >= 128u) own_beyond++;
+                if (pm_bits_cur) {
+                    if (pm_bits_cur[idx] & nh_k) other_own++;
+                    if (pm_bits_cur[base_ex1 + off_s] & nh_k) other_p1++;
+                    if (pm_bits_cur[ib3] & nh_k) other_beyond++;
+                } else {
+                    for (int m = 0; m < K; m++) {
+                        if ((nh_k & (1u << (unsigned)m)) && p_arr[m].pm[idx] >= 128u) { other_own++; break; }
+                    }
+                }
+                uint8_t v_cur = g_eff[idx];
+                uint8_t v_in1 = g_eff[base_in1 + off_s];
+                uint8_t v_in2 = g_eff[base_in2 + off_s];
+                int has_ink = 0;
+                uint8_t v_wall = v_cur;
+                if (is_dark) {
+                    if (v_cur > 110u) { has_ink = 1; v_wall = v_cur; }
+                    if (v_in1 > 110u && (!has_ink || v_in1 > v_wall)) { v_wall = v_in1; has_ink = 1; }
+                    if (v_in2 > 110u && (!has_ink || v_in2 > v_wall)) { v_wall = v_in2; has_ink = 1; }
+                } else {
+                    if (v_cur < 145u) { has_ink = 1; v_wall = v_cur; }
+                    if (v_in1 < 145u && (!has_ink || v_in1 < v_wall)) { v_wall = v_in1; has_ink = 1; }
+                    if (v_in2 < 145u && (!has_ink || v_in2 < v_wall)) { v_wall = v_in2; has_ink = 1; }
+                }
+                uint8_t vx1 = g_eff[base_ex1 + off_s], vx2 = g_eff[base_ex2 + off_s];
+                int has_gap = (has_ink || (is_dark ? (vx1 <= 55u || vx2 <= 55u) : (vx1 >= 195u || vx2 >= 195u)))
+                    && (kp_seg_wall_ext_clear(v_wall, vx1, is_dark, k_is_inset_cand)
+                        || kp_seg_wall_ext_clear(v_wall, vx2, is_dark, k_is_inset_cand));
+                if (has_gap) gap_ok++;
+            }
+        }
+        int is_thin_wall = 0;
+        int is_step_wall = (non_atom >= 40 && ink_ok * 100 >= 90 * non_atom && gap_ok * 100 >= 85 * non_atom);
+        if (non_atom >= 40 && direct_ink * 100 >= 15 * non_atom
+            && ink_ok * 100 >= 85 * non_atom && gap_ok * 100 >= 72 * non_atom) {
+            size_t off_s2 = (size_t)s0 * step_s;
+            for (int s = s0; s < s1; s++, off_s2 += step_s) {
+                size_t idx = base_wp + off_s2;
+                if ((atom_id && atom_id[idx] != 0)
+                    || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
+                uint8_t v_cur = g_eff[idx], v_in1 = g_eff[base_in1 + off_s2], v_in2 = g_eff[base_in2 + off_s2];
+                int has_ink = 0;
+                uint8_t v_wall = v_cur;
+                if (is_dark) {
+                    if (v_cur > 110u) { has_ink = 1; v_wall = v_cur; }
+                    if (v_in1 > 110u && (!has_ink || v_in1 > v_wall)) { v_wall = v_in1; has_ink = 1; }
+                    if (v_in2 > 110u && (!has_ink || v_in2 > v_wall)) { v_wall = v_in2; has_ink = 1; }
+                } else {
+                    if (v_cur < 145u) { has_ink = 1; v_wall = v_cur; }
+                    if (v_in1 < 145u && (!has_ink || v_in1 < v_wall)) { v_wall = v_in1; has_ink = 1; }
+                    if (v_in2 < 145u && (!has_ink || v_in2 < v_wall)) { v_wall = v_in2; has_ink = 1; }
+                }
+                if (has_ink) {
+                    int th = 0;
+                    int rel_ink = is_dark ? kp_max_i(111, (int)v_wall - 18)
+                                          : kp_min_i(144, (int)v_wall + 45);
+                    for (int t = 0; t <= 12; t++) {
+                        int pt = wp - t * out_s;
+                        if (pt < 0 || pt >= lim) break;
+                        size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
+                                            : ((size_t)pt * (size_t)w + (size_t)s);
+                        uint8_t vt = g_eff[it];
+                        if (is_dark ? ((int)vt >= rel_ink) : ((int)vt <= rel_ink)) th++;
+                        else if (t >= 3) break;
+                    }
+                    if (th >= 1 && th <= 11) {
+                        thin_ok++;
+                        if (th >= 2 && th <= 9) { th_sum += (int64_t)th; th_cnt++; }
+                    }
+                }
+            }
+            is_thin_wall = (thin_ok * 100 >= 75 * non_atom);
+        }
+        if (!(non_atom >= 40 && direct_ink * 100 >= 15 * non_atom
+              && ink_ok * 100 >= 85 * non_atom && (is_thin_wall || is_step_wall)
+              && gap_ok * 100 >= 72 * non_atom)) {
+            continue;
+        }
+        if (other_own * 2 >= non_atom) {
+            int mutual_cont = (jround == 0 && best_wp >= 0 && !crossed_empty
+                               && wp == best_wp + out_s && direct_ink * 100 >= 50 * non_atom
+                               && d <= 2 && is_thin_wall);
+            int mutual_first = (jround == 0 && best_wp < 0 && d <= 0
+                                && own_at_wp * 2 >= non_atom) || mutual_cont;
+            if (jround == 0) {
+                blocked_by_other[k][side] = 1u;
+                if (!mutual_first && d >= -3 && own_beyond * 2 < non_atom
+                    && !(crossed_empty && other_beyond * 2 >= non_atom)) {
+                    blocked_near_edge[k][side] = 1u;
+                }
+            }
+            if (!mutual_first) {
+                if (crossed_empty && (own_beyond * 2 >= non_atom || other_beyond * 2 >= non_atom)) break;
+                continue;
+            }
+        }
+        if (crossed_empty && other_p1 * 2 >= non_atom) {
+            if (jround == 0) blocked_by_other[k][side] = 1u;
+            break;
+        }
+        int dbl_bridge = (crossed_empty && best_wp >= 0 && other_p1 * 2 < non_atom)
+            ? kp_seg_wall_has_double_bridge(g_eff, is_dark, w, h, is_vert, best_wp, wp, span_lo, span_hi)
+            : 0;
+        if (crossed_empty && best_wp >= 0 && !dbl_bridge && pm_bits_cur && nh_k != 0u) {
+            int out_c = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -out_s, wp, span_lo, span_hi);
+            int in_c = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, out_s, wp, span_lo, span_hi);
+            if (out_c > in_c) {
+                if (jround == 0) blocked_by_other[k][side] = 1u;
+                break;
+            }
+            int hit_nbr_direct = 0, seen_non_ink = 0;
+            for (int la = 1; la <= 32; la++) {
+                int cp = wp + la * out_s;
+                if (cp < 0 || cp >= lim) break;
+                int cp1 = cp + out_s, has_cp1 = (cp1 >= 0 && cp1 < lim);
+                int lt = 0, lo = 0, link = 0, link1 = 0;
+                size_t base_cp = is_vert ? (size_t)cp : ((size_t)cp * (size_t)w);
+                size_t base_cp1 = has_cp1 ? (is_vert ? (size_t)cp1 : ((size_t)cp1 * (size_t)w)) : 0u;
+                size_t off_s = (size_t)s0 * step_s;
+                for (int s = s0; s < s1; s++, off_s += step_s) {
+                    size_t idx = base_cp + off_s;
+                    if ((atom_id && atom_id[idx] != 0)
+                        || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
+                    lt++;
+                    if (pm_bits_cur[idx] & nh_k) lo++;
+                    uint8_t vc = g_eff[idx];
+                    if (is_dark ? (vc > 180u) : (vc < 75u)) link++;
+                    if (has_cp1) {
+                        uint8_t vc1 = g_eff[base_cp1 + off_s];
+                        if (is_dark ? (vc1 > 180u) : (vc1 < 75u)) link1++;
+                    }
+                }
+                if (lt > 0 && link * 2 < lt) seen_non_ink = 1;
+                if (seen_non_ink && lt > 0 && (link * 2 >= lt || link1 * 2 >= lt)) break;
+                if (la >= 2 && lt > 0 && lo * 2 >= lt) { hit_nbr_direct = 1; break; }
+            }
+            if (hit_nbr_direct) {
+                if (jround == 0) blocked_by_other[k][side] = 1u;
+                break;
+            }
+        }
+        int cur_dbl = dbl_bridge || (!crossed_empty && best_was_dbl);
+        if (d > 0 && other_beyond * 2 >= non_atom && !cur_dbl && !(d <= 3 && out_empty == 0)) {
+            if (jround == 0 && d <= 4 && out_empty == 0) blocked_by_other[k][side] = 1u;
+            break;
+        }
+        int di_pct = (direct_ink * 100) / non_atom;
+        if (best_wp >= 0 && !crossed_empty && best_di_pct >= 50 && di_pct < 50) continue;
+        int strip_ok = 1;
+        if (d < -16 || (!is_thin_wall && d < -6)) {
+            int64_t st_tot = 0, st_bg = 0;
+            int seen_clear_cols = 0;
+            int step_lim = (-d) - 2;
+            uint8_t ref_wall = is_dark ? 235u : 20u;
+            for (int off = 2; off <= step_lim; off++) {
+                int cp = wp + off * out_s;
+                if (cp < 0 || cp >= lim) break;
+                int64_t col_tot = 0, col_other = 0, col_bg = 0;
+                for (int s = s0; s < s1; s++) {
+                    size_t idx = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
+                                         : ((size_t)cp * (size_t)w + (size_t)s);
+                    if (atom_id && atom_id[idx] != 0) continue;
+                    col_tot++;
+                    if (pm_bits_cur && (pm_bits_cur[idx] & nh_k)) { col_other++; continue; }
+                    uint8_t vc = g_eff[idx];
+                    if (kp_seg_wall_ext_clear(ref_wall, vc, is_dark, k_is_inset_cand)) col_bg++;
+                }
+                if (col_tot > 0 && col_other * 2LL >= col_tot) break;
+                int64_t rem = col_tot - col_other;
+                if (rem > 0 && col_bg * 2LL >= rem) {
+                    seen_clear_cols++;
+                } else if (seen_clear_cols >= 3 && pm_bits_cur) {
+                    int hit_nbr = 0;
+                    for (int la = 1; la <= 24 && !hit_nbr; la++) {
+                        int np_c = cp + la * out_s;
+                        if (np_c < 0 || np_c >= lim) break;
+                        int64_t lt = 0, lo = 0;
+                        for (int s = s0; s < s1; s++) {
+                            size_t idx = is_vert ? ((size_t)s * (size_t)w + (size_t)np_c)
+                                                 : ((size_t)np_c * (size_t)w + (size_t)s);
+                            if (atom_id && atom_id[idx] != 0) continue;
+                            lt++;
+                            if (pm_bits_cur[idx] & nh_k) lo++;
+                        }
+                        if (lt > 0 && lo * 2LL >= lt) hit_nbr = 1;
+                    }
+                    if (hit_nbr) break;
+                }
+                st_tot += rem;
+                st_bg += col_bg;
+            }
+            int64_t min_bg_pct = k_is_inset_cand ? 60LL : 85LL;
+            if (st_tot > 0 && st_bg * 100LL < min_bg_pct * st_tot) strip_ok = 0;
+        }
+        if (strip_ok) {
+            best_wp = wp;
+            best_is_thin = is_thin_wall;
+            best_was_dbl = cur_dbl;
+            best_di_pct = (crossed_empty || di_pct > best_di_pct) ? di_pct : best_di_pct;
+            best_wt = (th_cnt >= 16)
+                ? kp_clamp_i((int)((th_sum + th_cnt / 2) / th_cnt), 3, 8)
+                : 4;
+            empty_after = 0;
+            crossed_empty = 0;
+        }
     }
+    if (best_wp >= 0) {
+        wall_pos[k][side] = best_wp;
+        wall_thick[k][side] = best_wt;
+        wall_is_thin[k][side] = (uint8_t)best_is_thin;
+        kp_seg_walls_trace_endpoints(
+            g_eff, is_dark, w, h, is_vert, out_s, best_wp, best_wt,
+            span_lo, span_hi, s0, s1, k_is_inset_cand, pm_bits_cur, nh_k,
+            &wall_lo[k][side], &wall_hi[k][side]
+        );
+    }
+}
 
-    uint8_t blocked_by_other[KP_SEG_MAX_PANELS][4];
-    uint8_t blocked_near_edge[KP_SEG_MAX_PANELS][4];
-    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4];
-    uint8_t corner_locked[KP_SEG_MAX_PANELS][4];
-    int wall_pos_r0[KP_SEG_MAX_PANELS][4];
-    int wall_lo_r0[KP_SEG_MAX_PANELS][4];
-    int wall_hi_r0[KP_SEG_MAX_PANELS][4];
-    int wall_thick_r0[KP_SEG_MAX_PANELS][4];
-    uint8_t wall_is_thin_r0[KP_SEG_MAX_PANELS][4];
-    memset(blocked_by_other, 0, sizeof(blocked_by_other));
-    memset(blocked_near_edge, 0, sizeof(blocked_near_edge));
-    memset(wall_is_thin, 0, sizeof(wall_is_thin));
-    memset(corner_locked, 0, sizeof(corner_locked));
+/* Post-pass order-independent preservation of Round-0 thin walls & reversion of crossed jumps. */
+static void kp_seg_walls_reconcile_rounds(
+    const kp_spmask_t *p_arr, int K, const uint32_t non_host_mask[KP_SEG_MAX_PANELS],
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4],
+    int wall_pos_r0[KP_SEG_MAX_PANELS][4],
+    int wall_lo_r0[KP_SEG_MAX_PANELS][4],
+    int wall_hi_r0[KP_SEG_MAX_PANELS][4],
+    int wall_thick_r0[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin_r0[KP_SEG_MAX_PANELS][4]
+) {
+    uint8_t restore_r0[KP_SEG_MAX_PANELS][4];
+    memset(restore_r0, 0, sizeof(restore_r0));
     for (int k = 0; k < K; k++) {
         for (int s = 0; s < 4; s++) {
-            wall_pos_r0[k][s] = -1;
-            wall_lo_r0[k][s] = 0;
-            wall_hi_r0[k][s] = 0;
-            wall_thick_r0[k][s] = 4;
-            wall_is_thin_r0[k][s] = 0u;
+            if (wall_pos[k][s] >= 0 || wall_pos_r0[k][s] < 0 || !wall_is_thin_r0[k][s]) continue;
+            int opp = s ^ 1, axis = s / 2, crosses = 0;
+            for (int b = 0; b < K && !crosses; b++) {
+                if (b == k || !(non_host_mask[k] & (1u << (unsigned)b))) continue;
+                if (wall_pos[b][opp] < 0) continue;
+                int ov = kp_min_i(wall_hi_r0[k][s], wall_hi[b][opp]) - kp_max_i(wall_lo_r0[k][s], wall_lo[b][opp]);
+                if (ov < 24) continue;
+                int ck = (axis == 0) ? (p_arr[k].box.x0 + p_arr[k].box.x1) : (p_arr[k].box.y0 + p_arr[k].box.y1);
+                int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
+                if ((s & 1) ? (ck < cb && wall_pos_r0[k][s] >= wall_pos[b][opp])
+                            : (ck > cb && wall_pos_r0[k][s] <= wall_pos[b][opp])) {
+                    crosses = 1;
+                }
+            }
+            if (!crosses) restore_r0[k][s] = 1u;
         }
     }
-    uint32_t *pm_bits_cur = pm_bits;
-    uint32_t *pm_bits_r2 = NULL;
-
-    for (int jround = 0; jround < 2; jround++) {
-        if (jround == 1) {
-            for (int k = 0; k < K; k++) {
-                for (int s = 0; s < 4; s++) {
-                    wall_pos_r0[k][s] = wall_pos[k][s];
-                    wall_lo_r0[k][s] = wall_lo[k][s];
-                    wall_hi_r0[k][s] = wall_hi[k][s];
-                    wall_thick_r0[k][s] = wall_thick[k][s];
-                    wall_is_thin_r0[k][s] = wall_is_thin[k][s];
-                }
-            }
-            int any_retry = 0;
-            for (int k = 0; k < K && !any_retry; k++) {
-                for (int s = 0; s < 4; s++) {
-                    if (blocked_by_other[k][s]) { any_retry = 1; break; }
-                }
-            }
-            if (!any_retry || !pm_bits) break;
-            pm_bits_r2 = (uint32_t *)kp_malloc_n(np, sizeof(uint32_t));
-            if (!pm_bits_r2) break;
-            memcpy(pm_bits_r2, pm_bits, np * sizeof(uint32_t));
-            /* Clear each panel's exterior bulge bit in `pm_bits_r2` for Round-0 walls whose outer
-             * edge was NOT itself blocked (`!blocked_near_edge`) and whose existing perpendicular
-             * drawn frame borders do NOT all continue unbroken past `wp` across `off = 1..7`
-             * (an interior arch/pillar line strictly inside a panel's continuing frame borders is
-             * never an exterior bulge edge, while a wall whose 2 perpendicular borders BOTH stop
-             * cleanly at `wp` is certified as a true outer corner and locked against Round-1 jump!). */
-            for (int k = 0; k < K; k++) {
-                uint32_t clr = ~(1u << (unsigned)k);
-                for (int side = 0; side < 4; side++) {
-                    int wp = wall_pos[k][side];
-                    if (wp < 0 || blocked_near_edge[k][side]) continue;
-                    int is_v = (side < 2), out_s = (side == 0 || side == 2) ? -1 : 1;
-                    int lim = is_v ? w : h, s_lim = is_v ? h : w;
-                    int n_perp = 0, perp_cont = 0;
-                    int ps0 = is_v ? 2 : 0;
-                    for (int psi = 0; psi < 2; psi++) {
-                        int ps = ps0 + psi;
-                        int pw = wall_pos[k][ps];
-                        if (pw < 0) continue;
-                        n_perp++;
-                        int p_out = (ps == 0 || ps == 2) ? -1 : 1;
-                        int p_th = kp_clamp_i(wall_thick[k][ps], 3, 6);
-                        int cont_ok = 1;
-                        for (int off = 1; off <= 7 && cont_ok; off++) {
-                            int cp = wp + off * out_s;
-                            if (cp < 0 || cp >= lim) { cont_ok = 0; break; }
-                            int has_i = 0;
-                            for (int tw_i = 0; tw_i <= p_th && !has_i; tw_i++) {
-                                int pt = pw - tw_i * p_out;
-                                if (pt < 0 || pt >= s_lim) break;
-                                size_t idx = is_v ? ((size_t)pt * (size_t)w + (size_t)cp)
-                                                  : ((size_t)cp * (size_t)w + (size_t)pt);
-                                uint8_t vt = g_eff[idx];
-                                if (is_dark ? (vt > 110u) : (vt < 145u)) has_i = 1;
-                            }
-                            if (!has_i) cont_ok = 0;
-                        }
-                        if (cont_ok) perp_cont++;
-                    }
-                    if (blocked_by_other[k][side] && n_perp > 0 && perp_cont == n_perp) {
-                        continue;
-                    }
-                    if (n_perp == 2 && perp_cont == 0) {
-                        corner_locked[k][side] = 1u;
-                    }
-                    int c_lo = kp_max_i(0, wall_lo[k][side] - 8);
-                    int c_hi = kp_min_i(s_lim, wall_hi[k][side] + 8);
-                    int b_lo = is_v ? p_arr[k].box.x0 : p_arr[k].box.y0;
-                    int b_hi = is_v ? p_arr[k].box.x1 : p_arr[k].box.y1;
-                    for (int s = c_lo; s < c_hi; s++) {
-                        int in_span = (s >= wall_lo[k][side] && s < wall_hi[k][side]);
-                        if (in_span && !kp_seg_wall_closed_at(g_eff, is_dark, w, h, is_v, out_s, wp, s, wall_thick[k][side])) {
-                            continue;
-                        }
-                        for (int off = 2; ; off++) {
-                            int cp = wp + off * out_s;
-                            if (out_s < 0 ? (cp < b_lo) : (cp >= b_hi)) break;
-                            if (cp < 0 || cp >= lim) break;
-                            size_t idx = is_v ? ((size_t)s * (size_t)w + (size_t)cp)
-                                              : ((size_t)cp * (size_t)w + (size_t)s);
-                            if (atom_id && atom_id[idx] != 0) continue;
-                            pm_bits_r2[idx] &= clr;
-                        }
-                    }
-                }
-            }
-            pm_bits_cur = pm_bits_r2;
+    for (int k = 0; k < K; k++) {
+        for (int s = 0; s < 4; s++) {
+            if (!restore_r0[k][s]) continue;
+            wall_pos[k][s] = wall_pos_r0[k][s];
+            wall_lo[k][s] = wall_lo_r0[k][s];
+            wall_hi[k][s] = wall_hi_r0[k][s];
+            wall_thick[k][s] = wall_thick_r0[k][s];
+            wall_is_thin[k][s] = wall_is_thin_r0[k][s];
         }
-
-        for (int k = 0; k < K; k++) {
-            kp_sbox_t b = trim_box[k];
-            uint32_t nh_k = non_host_mask[k];
-            uint32_t ins_occ_k = inset_occ_mask[k];
-            int k_is_inset_cand = (has_host[k] != 0u);
-            for (int side = 0; side < 4; side++) {
-                if (jround == 1 && (!blocked_by_other[k][side] || corner_locked[k][side])) continue;
-                int is_vert = (side < 2);
-                int out_s = (side == 0 || side == 2) ? -1 : 1;
-                int lim = is_vert ? w : h;
-                int s_lim = is_vert ? h : w;
-                int opp_span = is_vert ? (b.x1 - b.x0) : (b.y1 - b.y0);
-                int e0 = (side == 0) ? b.x0 : ((side == 1) ? (b.x1 - 1) : ((side == 2) ? b.y0 : (b.y1 - 1)));
-                int span_lo = is_vert ? b.y0 : b.x0;
-                int span_hi = is_vert ? b.y1 : b.x1;
-                int span = span_hi - span_lo;
-                if (span < 64) continue;
-                int trim = (span * 8) / 100;
-                int s0 = span_lo + trim, s1 = span_hi - trim;
-                if (s1 - s0 < 48) continue;
-
-                int max_in = kp_clamp_i((opp_span * 16) / 100, 16, 80);
-                int best_wp = -1, best_wt = 4, best_di_pct = 0, best_is_thin = 0, best_was_dbl = 0;
-                int empty_after = 0;
-                int crossed_empty = 0;
-                int out_empty = 0;
-                const uint8_t *pm_k = p_arr[k].pm;
-                size_t step_s = is_vert ? (size_t)w : 1u;
-                /* Two-stage exact 0-ULP direct-ink + 3-px ink_ok gate: every wall predicate requires
-                 * `non_atom >= 40 && direct_ink >= 15% && ink_ok >= 85%`. Pre-count ONLY
-                 * (non_atom, direct_ink, ink_ok) from `g_eff` in a streaming pass (rejects 100% of
-                 * interior halftone slices where ink_ok == 50% < 85% without touching pm_k/pm_bits!) */
-                int v_non_atom[100], v_direct_ink[100], v_ink_ok[100];
-                int use_vpre = is_vert;
-                if (use_vpre) {
-                    int n_sl = max_in + 17;
-                    memset(v_non_atom, 0, (size_t)n_sl * sizeof(int));
-                    memset(v_direct_ink, 0, (size_t)n_sl * sizeof(int));
-                    memset(v_ink_ok, 0, (size_t)n_sl * sizeof(int));
-                    int x_lo = lim, x_hi = -1;
-                    for (int d = -max_in; d <= 16; d++) {
-                        int wp = e0 + d * out_s;
-                        if (wp >= 2 && wp <= lim - 3) {
-                            if (wp < x_lo) x_lo = wp;
-                            if (wp > x_hi) x_hi = wp;
-                        }
+    }
+    uint8_t revert_r0[KP_SEG_MAX_PANELS][4];
+    memset(revert_r0, 0, sizeof(revert_r0));
+    for (int a = 0; a < K; a++) {
+        for (int b = 0; b < K; b++) {
+            if (a == b || !(non_host_mask[a] & (1u << (unsigned)b))
+                || !(non_host_mask[b] & (1u << (unsigned)a))) continue;
+            for (int axis = 0; axis < 2; axis++) {
+                int sa = axis * 2 + 1, sb = axis * 2 + 0;
+                if (wall_pos[a][sa] < 0 || wall_pos[b][sb] < 0) continue;
+                int ov = kp_min_i(wall_hi[a][sa], wall_hi[b][sb]) - kp_max_i(wall_lo[a][sa], wall_lo[b][sb]);
+                if (ov < 24) continue;
+                int ca = (axis == 0) ? (p_arr[a].box.x0 + p_arr[a].box.x1) : (p_arr[a].box.y0 + p_arr[a].box.y1);
+                int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
+                if (ca >= cb) continue;
+                if (wall_pos[a][sa] >= wall_pos[b][sb]) {
+                    int a_r0 = wall_pos_r0[a][sa], b_r0 = wall_pos_r0[b][sb];
+                    int a_jumped = (a_r0 >= 0 && wall_pos[a][sa] > a_r0);
+                    int b_jumped = (b_r0 >= 0 && wall_pos[b][sb] < b_r0);
+                    if (a_jumped && !b_jumped && a_r0 < wall_pos[b][sb]) revert_r0[a][sa] = 1u;
+                    else if (b_jumped && !a_jumped && wall_pos[a][sa] < b_r0) revert_r0[b][sb] = 1u;
+                    else if (a_jumped && b_jumped) {
+                        int da = wall_pos[a][sa] - a_r0, db = b_r0 - wall_pos[b][sb];
+                        if (da > db && a_r0 < wall_pos[b][sb]) revert_r0[a][sa] = 1u;
+                        else if (db > da && wall_pos[a][sa] < b_r0) revert_r0[b][sb] = 1u;
+                        else if (a_r0 < b_r0) { revert_r0[a][sa] = 1u; revert_r0[b][sb] = 1u; }
                     }
-                    if (x_hi >= x_lo) {
-                        int x_cnt = x_hi - x_lo + 1;
-                        int cnt_na[100], cnt_di[100], cnt_io[100];
-                        memset(cnt_na, 0, (size_t)x_cnt * sizeof(int));
-                        memset(cnt_di, 0, (size_t)x_cnt * sizeof(int));
-                        memset(cnt_io, 0, (size_t)x_cnt * sizeof(int));
-                        int has_skip = (atom_id != NULL) || (pm_bits_cur != NULL && ins_occ_k != 0u);
-                        int o1 = -out_s, o2 = -2 * out_s;
-                        if (!has_skip) {
-                            int span_n = s1 - s0;
-                            for (int i = 0; i < x_cnt; i++) cnt_na[i] = span_n;
-                            if (is_dark) {
-                                for (int s = s0; s < s1; s++) {
-                                    const uint8_t *gr = g_eff + (size_t)s * (size_t)w + (size_t)x_lo;
-                                    for (int i = 0; i < x_cnt; i++) {
-                                        int c0 = (gr[i] > 110u);
-                                        cnt_di[i] += c0;
-                                        cnt_io[i] += (c0 | (gr[i + o1] > 110u) | (gr[i + o2] > 110u));
-                                    }
-                                }
-                            } else {
-                                for (int s = s0; s < s1; s++) {
-                                    const uint8_t *gr = g_eff + (size_t)s * (size_t)w + (size_t)x_lo;
-                                    for (int i = 0; i < x_cnt; i++) {
-                                        int c0 = (gr[i] < 145u);
-                                        cnt_di[i] += c0;
-                                        cnt_io[i] += (c0 | (gr[i + o1] < 145u) | (gr[i + o2] < 145u));
-                                    }
-                                }
-                            }
-                        } else {
-                            for (int s = s0; s < s1; s++) {
-                                size_t row = (size_t)s * (size_t)w + (size_t)x_lo;
-                                const uint8_t *gr = g_eff + row;
-                                const int32_t *ar = atom_id ? (atom_id + row) : NULL;
-                                const uint32_t *br = (pm_bits_cur && ins_occ_k) ? (pm_bits_cur + row) : NULL;
-                                for (int i = 0; i < x_cnt; i++) {
-                                    if ((ar && ar[i] != 0) || (br && (br[i] & ins_occ_k))) continue;
-                                    cnt_na[i]++;
-                                    if (is_dark) {
-                                        int c0 = (gr[i] > 110u);
-                                        cnt_di[i] += c0;
-                                        cnt_io[i] += (c0 | (gr[i + o1] > 110u) | (gr[i + o2] > 110u));
-                                    } else {
-                                        int c0 = (gr[i] < 145u);
-                                        cnt_di[i] += c0;
-                                        cnt_io[i] += (c0 | (gr[i + o1] < 145u) | (gr[i + o2] < 145u));
-                                    }
-                                }
-                            }
-                        }
-                        for (int d = -max_in; d <= 16; d++) {
-                            int wp = e0 + d * out_s;
-                            if (wp >= x_lo && wp <= x_hi) {
-                                int di = d + max_in;
-                                v_non_atom[di] = cnt_na[wp - x_lo];
-                                v_direct_ink[di] = cnt_di[wp - x_lo];
-                                v_ink_ok[di] = cnt_io[wp - x_lo];
-                            }
-                        }
-                    }
-                }
-                for (int d = -max_in; d <= 16; d++) {
-                    int wp = e0 + d * out_s;
-                    if (wp < 2 || wp > lim - 3) continue;
-                    int non_atom = 0, ink_ok = 0, thin_ok = 0, gap_ok = 0, direct_ink = 0;
-                    int other_own = 0, other_p1 = 0, other_beyond = 0, own_beyond = 0, own_at_wp = 0;
-                    int64_t th_sum = 0, th_cnt = 0;
-                    size_t base_wp = is_vert ? (size_t)wp : ((size_t)wp * (size_t)w);
-                    int p_in1 = kp_clamp_i(wp - out_s, 0, lim - 1);
-                    int p_in2 = kp_clamp_i(wp - 2 * out_s, 0, lim - 1);
-                    size_t base_in1 = is_vert ? (size_t)p_in1 : ((size_t)p_in1 * (size_t)w);
-                    size_t base_in2 = is_vert ? (size_t)p_in2 : ((size_t)p_in2 * (size_t)w);
-                    if (use_vpre) {
-                        int di = d + max_in;
-                        non_atom = v_non_atom[di];
-                        direct_ink = v_direct_ink[di];
-                        ink_ok = v_ink_ok[di];
-                    } else {
-                        const uint8_t *gr = g_eff + base_wp;
-                        const uint8_t *gi1 = g_eff + base_in1;
-                        const uint8_t *gi2 = g_eff + base_in2;
-                        if (!atom_id && (!pm_bits_cur || !ins_occ_k)) {
-                            non_atom = s1 - s0;
-                            if (is_dark) {
-                                for (int s = s0; s < s1; s++) {
-                                    int c0 = (gr[s] > 110u);
-                                    direct_ink += c0;
-                                    ink_ok += (c0 | (gi1[s] > 110u) | (gi2[s] > 110u));
-                                }
-                            } else {
-                                for (int s = s0; s < s1; s++) {
-                                    int c0 = (gr[s] < 145u);
-                                    direct_ink += c0;
-                                    ink_ok += (c0 | (gi1[s] < 145u) | (gi2[s] < 145u));
-                                }
-                            }
-                        } else {
-                            const int32_t *ar = atom_id ? (atom_id + base_wp) : NULL;
-                            const uint32_t *br = (pm_bits_cur && ins_occ_k) ? (pm_bits_cur + base_wp) : NULL;
-                            for (int s = s0; s < s1; s++) {
-                                if ((ar && ar[s] != 0) || (br && (br[s] & ins_occ_k))) continue;
-                                non_atom++;
-                                if (is_dark) {
-                                    int c0 = (gr[s] > 110u);
-                                    direct_ink += c0;
-                                    ink_ok += (c0 | (gi1[s] > 110u) | (gi2[s] > 110u));
-                                } else {
-                                    int c0 = (gr[s] < 145u);
-                                    direct_ink += c0;
-                                    ink_ok += (c0 | (gi1[s] < 145u) | (gi2[s] < 145u));
-                                }
-                            }
-                        }
-                    }
-                    if (d >= 0 && best_wp < 0 && non_atom > 0 && direct_ink * 100 < 15 * non_atom) {
-                        out_empty++;
-                    }
-                    if (best_wp >= 0) {
-                        if (non_atom > 0 && direct_ink * 100 < 15 * non_atom) {
-                            empty_after++;
-                            if (empty_after >= 16 && d >= 0) break;
-                            if (empty_after >= 1) crossed_empty = 1;
-                        } else {
-                            empty_after = 0;
-                        }
-                    }
-                    if (non_atom < 40 || direct_ink * 100 < 15 * non_atom || ink_ok * 100 < 85 * non_atom) continue;
-                    int p_b3 = kp_clamp_i(wp + 3 * out_s, 0, lim - 1);
-                    int p_ex1 = wp + out_s, p_ex2 = wp + 2 * out_s;
-                    size_t base_b3 = is_vert ? (size_t)p_b3 : ((size_t)p_b3 * (size_t)w);
-                    size_t base_ex1 = is_vert ? (size_t)p_ex1 : ((size_t)p_ex1 * (size_t)w);
-                    size_t base_ex2 = is_vert ? (size_t)p_ex2 : ((size_t)p_ex2 * (size_t)w);
-                    {
-                        size_t off_s = (size_t)s0 * step_s;
-                        for (int s = s0; s < s1; s++, off_s += step_s) {
-                            size_t idx = base_wp + off_s;
-                            if ((atom_id && atom_id[idx] != 0)
-                                || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
-                            if (pm_k[idx] >= 128u) own_at_wp++;
-                            size_t ib3 = base_b3 + off_s;
-                            if (pm_k[ib3] >= 128u) own_beyond++;
-                            if (pm_bits_cur) {
-                                if (pm_bits_cur[idx] & nh_k) other_own++;
-                                if (pm_bits_cur[base_ex1 + off_s] & nh_k) other_p1++;
-                                if (pm_bits_cur[ib3] & nh_k) other_beyond++;
-                            } else {
-                                for (int m = 0; m < K; m++) {
-                                    if ((nh_k & (1u << (unsigned)m)) && p_arr[m].pm[idx] >= 128u) { other_own++; break; }
-                                }
-                            }
-                            uint8_t v_cur = g_eff[idx];
-                            uint8_t v_in1 = g_eff[base_in1 + off_s];
-                            uint8_t v_in2 = g_eff[base_in2 + off_s];
-                            int has_ink = 0;
-                            uint8_t v_wall = v_cur;
-                            if (is_dark) {
-                                if (v_cur > 110u) { has_ink = 1; v_wall = v_cur; }
-                                if (v_in1 > 110u && (!has_ink || v_in1 > v_wall)) { v_wall = v_in1; has_ink = 1; }
-                                if (v_in2 > 110u && (!has_ink || v_in2 > v_wall)) { v_wall = v_in2; has_ink = 1; }
-                            } else {
-                                if (v_cur < 145u) { has_ink = 1; v_wall = v_cur; }
-                                if (v_in1 < 145u && (!has_ink || v_in1 < v_wall)) { v_wall = v_in1; has_ink = 1; }
-                                if (v_in2 < 145u && (!has_ink || v_in2 < v_wall)) { v_wall = v_in2; has_ink = 1; }
-                            }
-                            uint8_t vx1 = g_eff[base_ex1 + off_s], vx2 = g_eff[base_ex2 + off_s];
-                            int has_gap = (has_ink || (is_dark ? (vx1 <= 55u || vx2 <= 55u) : (vx1 >= 195u || vx2 >= 195u)))
-                                && (kp_seg_wall_ext_clear(v_wall, vx1, is_dark, k_is_inset_cand)
-                                    || kp_seg_wall_ext_clear(v_wall, vx2, is_dark, k_is_inset_cand));
-                            if (has_gap) gap_ok++;
-                        }
-                    }
-                    int is_thin_wall = 0;
-                    int is_step_wall = (non_atom >= 40 && ink_ok * 100 >= 90 * non_atom && gap_ok * 100 >= 85 * non_atom);
-                    if (non_atom >= 40
-                        && direct_ink * 100 >= 15 * non_atom
-                        && ink_ok * 100 >= 85 * non_atom
-                        && gap_ok * 100 >= 72 * non_atom) {
-                        /* Only measure 13-px stroke thickness on genuine wall candidates (~3% of slices, 0-ULP identical!) */
-                        size_t off_s2 = (size_t)s0 * step_s;
-                        for (int s = s0; s < s1; s++, off_s2 += step_s) {
-                            size_t idx = base_wp + off_s2;
-                            if ((atom_id && atom_id[idx] != 0)
-                                || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
-                            uint8_t v_cur = g_eff[idx];
-                            uint8_t v_in1 = g_eff[base_in1 + off_s2];
-                            uint8_t v_in2 = g_eff[base_in2 + off_s2];
-                            int has_ink = 0;
-                            uint8_t v_wall = v_cur;
-                            if (is_dark) {
-                                if (v_cur > 110u) { has_ink = 1; v_wall = v_cur; }
-                                if (v_in1 > 110u && (!has_ink || v_in1 > v_wall)) { v_wall = v_in1; has_ink = 1; }
-                                if (v_in2 > 110u && (!has_ink || v_in2 > v_wall)) { v_wall = v_in2; has_ink = 1; }
-                            } else {
-                                if (v_cur < 145u) { has_ink = 1; v_wall = v_cur; }
-                                if (v_in1 < 145u && (!has_ink || v_in1 < v_wall)) { v_wall = v_in1; has_ink = 1; }
-                                if (v_in2 < 145u && (!has_ink || v_in2 < v_wall)) { v_wall = v_in2; has_ink = 1; }
-                            }
-                            if (has_ink) {
-                                int th = 0;
-                                /* Self-consistent stroke thickness band: `v_wall` always satisfies
-                                 * `rel_ink`, so uniform solid mid-gray slabs produce th=13 > 11
-                                 * (never th == 0!) while real borders on shaded interiors give 2..9. */
-                                int rel_ink = is_dark ? kp_max_i(111, (int)v_wall - 18)
-                                                      : kp_min_i(144, (int)v_wall + 45);
-                                for (int t = 0; t <= 12; t++) {
-                                    int pt = wp - t * out_s;
-                                    if (pt < 0 || pt >= lim) break;
-                                    size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
-                                                        : ((size_t)pt * (size_t)w + (size_t)s);
-                                    uint8_t vt = g_eff[it];
-                                    if (is_dark ? ((int)vt >= rel_ink) : ((int)vt <= rel_ink)) th++;
-                                    else if (t >= 3) break;
-                                }
-                                if (th >= 1 && th <= 11) {
-                                    thin_ok++;
-                                    if (th >= 2 && th <= 9) { th_sum += (int64_t)th; th_cnt++; }
-                                }
-                            }
-                        }
-                        is_thin_wall = (thin_ok * 100 >= 75 * non_atom);
-                    }
-                    if (non_atom >= 40
-                        && direct_ink * 100 >= 15 * non_atom
-                        && ink_ok * 100 >= 85 * non_atom
-                        && (is_thin_wall || is_step_wall)
-                        && gap_ok * 100 >= 72 * non_atom) {
-                        if (other_own * 2 >= non_atom) {
-                            /* Break mutual-bulge overlap deadlocks when `k` has not yet found any
-                             * interior wall (`best_wp < 0`) and `k` itself owns `wp` (`d <= 0`),
-                             * and allow contiguous 1px advancement along the exact same drawn
-                             * stroke (`!crossed_empty && wp == best_wp + out_s`) so `wall_pos`
-                             * lands on the true outer border face rather than stopping 1px inside! */
-                            int mutual_cont = (jround == 0 && best_wp >= 0 && !crossed_empty
-                                               && wp == best_wp + out_s && direct_ink * 100 >= 50 * non_atom
-                                               && d <= 2 && is_thin_wall);
-                            int mutual_first = (jround == 0 && best_wp < 0 && d <= 0
-                                                && own_at_wp * 2 >= non_atom) || mutual_cont;
-                            if (jround == 0) {
-                                blocked_by_other[k][side] = 1u;
-                                if (!mutual_first && d >= -3 && own_beyond * 2 < non_atom
-                                    && !(crossed_empty && other_beyond * 2 >= non_atom)) {
-                                    blocked_near_edge[k][side] = 1u;
-                                }
-                            }
-                            if (!mutual_first) {
-                                if (crossed_empty && (own_beyond * 2 >= non_atom || other_beyond * 2 >= non_atom)) break;
-                                continue;
-                            }
-                        }
-                        if (crossed_empty && other_p1 * 2 >= non_atom) {
-                            if (jround == 0) blocked_by_other[k][side] = 1u;
-                            break;
-                        }
-                        int dbl_bridge = (crossed_empty && best_wp >= 0 && other_p1 * 2 < non_atom)
-                            ? kp_seg_wall_has_double_bridge(g_eff, is_dark, w, h, is_vert, best_wp, wp, span_lo, span_hi)
-                            : 0;
-                        if (crossed_empty && best_wp >= 0 && !dbl_bridge && pm_bits_cur && nh_k != 0u) {
-                            /* Jordan-curve outward-corner veto: if perpendicular crisp borders at `wp`
-                             * turn outward into a neighbor (`out_c > in_c`), `wp` is unmistakably that
-                             * neighbor's frame border across the empty gutter! */
-                            int out_c = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -out_s, wp, span_lo, span_hi);
-                            int in_c = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, out_s, wp, span_lo, span_hi);
-                            if (out_c > in_c) {
-                                if (jround == 0) blocked_by_other[k][side] = 1u;
-                                break;
-                            }
-                            /* Topological direct-neighbor lookahead across <= 32px:
-                             * if stepping outward from `wp` reaches a non-host neighbor BEFORE
-                             * crossing an empty gutter into a new CRISP drawn border wall (<75/>180,
-                             * never mid-gray shaded fills!), `wp` is that neighbor's border! */
-                            int hit_nbr_direct = 0;
-                            int seen_non_ink = 0;
-                            for (int la = 1; la <= 32; la++) {
-                                int cp = wp + la * out_s;
-                                if (cp < 0 || cp >= lim) break;
-                                int cp1 = cp + out_s;
-                                int has_cp1 = (cp1 >= 0 && cp1 < lim);
-                                int lt = 0, lo = 0, link = 0, link1 = 0;
-                                size_t base_cp = is_vert ? (size_t)cp : ((size_t)cp * (size_t)w);
-                                size_t base_cp1 = has_cp1 ? (is_vert ? (size_t)cp1 : ((size_t)cp1 * (size_t)w)) : 0u;
-                                size_t off_s = (size_t)s0 * step_s;
-                                for (int s = s0; s < s1; s++, off_s += step_s) {
-                                    size_t idx = base_cp + off_s;
-                                    if ((atom_id && atom_id[idx] != 0)
-                                        || (pm_bits_cur && ins_occ_k && (pm_bits_cur[idx] & ins_occ_k))) continue;
-                                    lt++;
-                                    if (pm_bits_cur[idx] & nh_k) lo++;
-                                    uint8_t vc = g_eff[idx];
-                                    if (is_dark ? (vc > 180u) : (vc < 75u)) link++;
-                                    if (has_cp1) {
-                                        uint8_t vc1 = g_eff[base_cp1 + off_s];
-                                        if (is_dark ? (vc1 > 180u) : (vc1 < 75u)) link1++;
-                                    }
-                                }
-                                if (lt > 0 && link * 2 < lt) seen_non_ink = 1;
-                                if (seen_non_ink && lt > 0 && (link * 2 >= lt || link1 * 2 >= lt)) break;
-                                if (la >= 2 && lt > 0 && lo * 2 >= lt) { hit_nbr_direct = 1; break; }
-                            }
-                            if (hit_nbr_direct) {
-                                if (jround == 0) blocked_by_other[k][side] = 1u;
-                                break;
-                            }
-                        }
-                        /* Never jump outward past panel `k`'s own mask box across an empty gutter
-                         * onto the back face of another non-host panel's drawn border! */
-                        int cur_dbl = dbl_bridge || (!crossed_empty && best_was_dbl);
-                        if (d > 0 && other_beyond * 2 >= non_atom && !cur_dbl && !(d <= 3 && out_empty == 0)) {
-                            if (jround == 0 && d <= 4 && out_empty == 0) blocked_by_other[k][side] = 1u;
-                            break;
-                        }
-                        int di_pct = (direct_ink * 100) / non_atom;
-                        if (best_wp >= 0 && !crossed_empty && best_di_pct >= 50 && di_pct < 50) continue;
-                        int strip_ok = 1;
-                        if (d < -16 || (!is_thin_wall && d < -6)) {
-                            int64_t st_tot = 0, st_bg = 0;
-                            int seen_clear_cols = 0;
-                            int step_lim = (-d) - 2;
-                            uint8_t ref_wall = is_dark ? 235u : 20u;
-                            for (int off = 2; off <= step_lim; off++) {
-                                int cp = wp + off * out_s;
-                                if (cp < 0 || cp >= lim) break;
-                                int64_t col_tot = 0, col_other = 0, col_bg = 0;
-                                for (int s = s0; s < s1; s++) {
-                                    size_t idx = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
-                                                         : ((size_t)cp * (size_t)w + (size_t)s);
-                                    if (atom_id && atom_id[idx] != 0) continue;
-                                    col_tot++;
-                                    if (pm_bits_cur && (pm_bits_cur[idx] & nh_k)) { col_other++; continue; }
-                                    uint8_t vc = g_eff[idx];
-                                    if (kp_seg_wall_ext_clear(ref_wall, vc, is_dark, k_is_inset_cand)) col_bg++;
-                                }
-                                if (col_tot > 0 && col_other * 2LL >= col_tot) break;
-                                int64_t rem = col_tot - col_other;
-                                if (rem > 0 && col_bg * 2LL >= rem) {
-                                    seen_clear_cols++;
-                                } else if (seen_clear_cols >= 3 && pm_bits_cur) {
-                                    /* Stop cleanly upon hitting a neighbor panel's underpredicted frame border! */
-                                    int hit_nbr = 0;
-                                    for (int la = 1; la <= 24 && !hit_nbr; la++) {
-                                        int np_c = cp + la * out_s;
-                                        if (np_c < 0 || np_c >= lim) break;
-                                        int64_t lt = 0, lo = 0;
-                                        for (int s = s0; s < s1; s++) {
-                                            size_t idx = is_vert ? ((size_t)s * (size_t)w + (size_t)np_c)
-                                                                 : ((size_t)np_c * (size_t)w + (size_t)s);
-                                            if (atom_id && atom_id[idx] != 0) continue;
-                                            lt++;
-                                            if (pm_bits_cur[idx] & nh_k) lo++;
-                                        }
-                                        if (lt > 0 && lo * 2LL >= lt) hit_nbr = 1;
-                                    }
-                                    if (hit_nbr) break;
-                                }
-                                st_tot += rem;
-                                st_bg += col_bg;
-                            }
-                            int64_t min_bg_pct = k_is_inset_cand ? 60LL : 85LL;
-                            if (st_tot > 0 && st_bg * 100LL < min_bg_pct * st_tot) strip_ok = 0;
-                        }
-                        if (strip_ok) {
-                            best_wp = wp;
-                            best_is_thin = is_thin_wall;
-                            best_was_dbl = cur_dbl;
-                            best_di_pct = (crossed_empty || di_pct > best_di_pct) ? di_pct : best_di_pct;
-                            best_wt = (th_cnt >= 16)
-                                ? kp_clamp_i((int)((th_sum + th_cnt / 2) / th_cnt), 3, 8)
-                                : 4;
-                            empty_after = 0;
-                            crossed_empty = 0;
-                        }
-                    }
-                }
-                if (best_wp >= 0) {
-                    wall_pos[k][side] = best_wp;
-                    wall_thick[k][side] = best_wt;
-                    wall_is_thin[k][side] = (uint8_t)best_is_thin;
-                    /* Exact-D1 symmetric continuous wall endpoint tracing inside [span_lo, span_hi)
-                     * (tolerates up to 4px scan tilt via `probe_tw` and <= 16px internal overhangs),
-                     * followed by strictly UNBROKEN (`gap_run == 0`) corner extension up to 64px past
-                     * `span_lo`/`span_hi` while exterior substrate stays clear and no neighbor mask
-                     * owns the pixel — recovers underpredicted 90-degree & diagonal corners without
-                     * EVER jumping even a 2px collinear gutter onto another panel! */
-                    int mid_lo = (s0 + s1 - 1) / 2;
-                    int mid_hi = (s0 + s1) / 2;
-                    int ws_lo = span_hi, ws_hi = span_lo;
-                    int probe_tw = kp_clamp_i(best_wt, 3, 5);
-                    for (int dir_t = -1; dir_t <= 1; dir_t += 2) {
-                        int gap_run = 0;
-                        int s_start = (dir_t < 0) ? mid_hi : mid_lo;
-                        for (int s = s_start; s >= span_lo && s < span_hi; s += dir_t) {
-                            int has_i = 0;
-                            for (int tw_i = 0; tw_i <= probe_tw && !has_i; tw_i++) {
-                                int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
-                                size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
-                                                    : ((size_t)pt * (size_t)w + (size_t)s);
-                                uint8_t vt = g_eff[it];
-                                if (is_dark ? (vt > 110u) : (vt < 145u)) has_i = 1;
-                            }
-                            if (has_i) {
-                                gap_run = 0;
-                                if (s < ws_lo) ws_lo = s;
-                                if (s + 1 > ws_hi) ws_hi = s + 1;
-                            } else {
-                                gap_run++;
-                                if (gap_run > 16) break;
-                            }
-                        }
-                    }
-                    if (ws_lo < ws_hi) {
-                        int p_ex1 = kp_clamp_i(best_wp + out_s, 0, lim - 1);
-                        int p_ex2 = kp_clamp_i(best_wp + 2 * out_s, 0, lim - 1);
-                        if (ws_lo <= span_lo + 4) {
-                            int ext_lim = kp_max_i(0, span_lo - 64);
-                            int no_gap_run = 0;
-                            int cand_lo = ws_lo;
-                            int p_in1 = kp_clamp_i(best_wp - out_s, 0, lim - 1);
-                            for (int s = ws_lo - 1; s >= ext_lim; s--) {
-                                size_t i0 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_in1)
-                                                    : ((size_t)p_in1 * (size_t)w + (size_t)s);
-                                if (pm_bits_cur && (pm_bits_cur[i0] & nh_k)) break;
-                                int has_i = 0;
-                                uint8_t vw = is_dark ? 0u : 255u;
-                                for (int tw_i = 0; tw_i <= kp_min_i(3, probe_tw); tw_i++) {
-                                    int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
-                                    size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
-                                                        : ((size_t)pt * (size_t)w + (size_t)s);
-                                    uint8_t vt = g_eff[it];
-                                    if (is_dark ? (vt > 110u) : (vt < 145u)) {
-                                        if (!has_i || (is_dark ? (vt > vw) : (vt < vw))) vw = vt;
-                                        has_i = 1;
-                                    }
-                                }
-                                if (!has_i) break;
-                                size_t ix1 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex1)
-                                                     : ((size_t)p_ex1 * (size_t)w + (size_t)s);
-                                size_t ix2 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex2)
-                                                     : ((size_t)p_ex2 * (size_t)w + (size_t)s);
-                                int gclr = kp_seg_wall_ext_clear(vw, g_eff[ix1], is_dark, k_is_inset_cand)
-                                        || kp_seg_wall_ext_clear(vw, g_eff[ix2], is_dark, k_is_inset_cand);
-                                if (gclr) {
-                                    no_gap_run = 0;
-                                    cand_lo = s;
-                                } else {
-                                    no_gap_run++;
-                                    if (no_gap_run > 6) break;
-                                }
-                            }
-                            ws_lo = cand_lo;
-                        }
-                        if (ws_hi >= span_hi - 4) {
-                            int ext_lim = kp_min_i(s_lim, span_hi + 64);
-                            int no_gap_run = 0;
-                            int cand_hi = ws_hi;
-                            int p_in1 = kp_clamp_i(best_wp - out_s, 0, lim - 1);
-                            for (int s = ws_hi; s < ext_lim; s++) {
-                                size_t i0 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_in1)
-                                                    : ((size_t)p_in1 * (size_t)w + (size_t)s);
-                                if (pm_bits_cur && (pm_bits_cur[i0] & nh_k)) break;
-                                int has_i = 0;
-                                uint8_t vw = is_dark ? 0u : 255u;
-                                for (int tw_i = 0; tw_i <= kp_min_i(3, probe_tw); tw_i++) {
-                                    int pt = kp_clamp_i(best_wp - tw_i * out_s, 0, lim - 1);
-                                    size_t it = is_vert ? ((size_t)s * (size_t)w + (size_t)pt)
-                                                        : ((size_t)pt * (size_t)w + (size_t)s);
-                                    uint8_t vt = g_eff[it];
-                                    if (is_dark ? (vt > 110u) : (vt < 145u)) {
-                                        if (!has_i || (is_dark ? (vt > vw) : (vt < vw))) vw = vt;
-                                        has_i = 1;
-                                    }
-                                }
-                                if (!has_i) break;
-                                size_t ix1 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex1)
-                                                     : ((size_t)p_ex1 * (size_t)w + (size_t)s);
-                                size_t ix2 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_ex2)
-                                                     : ((size_t)p_ex2 * (size_t)w + (size_t)s);
-                                int gclr = kp_seg_wall_ext_clear(vw, g_eff[ix1], is_dark, k_is_inset_cand)
-                                        || kp_seg_wall_ext_clear(vw, g_eff[ix2], is_dark, k_is_inset_cand);
-                                if (gclr) {
-                                    no_gap_run = 0;
-                                    cand_hi = s + 1;
-                                } else {
-                                    no_gap_run++;
-                                    if (no_gap_run > 6) break;
-                                }
-                            }
-                            ws_hi = cand_hi;
-                        }
-                    }
-                    wall_lo[k][side] = (ws_lo < ws_hi) ? ws_lo : span_lo;
-                    wall_hi[k][side] = (ws_lo < ws_hi) ? ws_hi : span_hi;
                 }
             }
         }
     }
+    for (int k = 0; k < K; k++) {
+        for (int s = 0; s < 4; s++) {
+            if (!revert_r0[k][s]) continue;
+            wall_pos[k][s] = wall_pos_r0[k][s];
+            wall_lo[k][s] = wall_lo_r0[k][s];
+            wall_hi[k][s] = wall_hi_r0[k][s];
+            wall_thick[k][s] = wall_thick_r0[k][s];
+            wall_is_thin[k][s] = wall_is_thin_r0[k][s];
+        }
+    }
+}
 
-    /* Post-pass order-independent preservation of verified initial thin walls when a
-     * borderless neighbor's bulge still overlapped in the second pass, followed by the opposing-wall
-     * non-crossing & Jordan-curve corner-continuity resolution (0-ULP exact D1). */
-    if (pm_bits_r2) {
-        uint8_t restore_r0[KP_SEG_MAX_PANELS][4];
-        memset(restore_r0, 0, sizeof(restore_r0));
-        for (int k = 0; k < K; k++) {
-            for (int s = 0; s < 4; s++) {
-                if (wall_pos[k][s] >= 0 || wall_pos_r0[k][s] < 0 || !wall_is_thin_r0[k][s]) continue;
-                int opp = s ^ 1;
-                int axis = s / 2;
-                int crosses = 0;
-                for (int b = 0; b < K && !crosses; b++) {
-                    if (b == k || !(non_host_mask[k] & (1u << (unsigned)b))) continue;
-                    if (wall_pos[b][opp] < 0) continue;
-                    int ov = kp_min_i(wall_hi_r0[k][s], wall_hi[b][opp]) - kp_max_i(wall_lo_r0[k][s], wall_lo[b][opp]);
-                    if (ov < 24) continue;
-                    int ck = (axis == 0) ? (p_arr[k].box.x0 + p_arr[k].box.x1) : (p_arr[k].box.y0 + p_arr[k].box.y1);
-                    int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
-                    if ((s & 1) ? (ck < cb && wall_pos_r0[k][s] >= wall_pos[b][opp])
-                                : (ck > cb && wall_pos_r0[k][s] <= wall_pos[b][opp])) {
-                        crosses = 1;
+/* Order-independent Jordan-curve resolution for crossed opposing walls & single-sided back-face steals. */
+static void kp_seg_walls_resolve_jordan_and_backface(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    const kp_spmask_t *p_arr, int K, const int32_t *atom_id,
+    const uint32_t non_host_mask[KP_SEG_MAX_PANELS],
+    const uint32_t inset_occ_mask[KP_SEG_MAX_PANELS],
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4]
+) {
+    uint8_t drop_wall[KP_SEG_MAX_PANELS][4];
+    uint8_t rec_has[KP_SEG_MAX_PANELS][4];
+    int rec_ov[KP_SEG_MAX_PANELS][4];
+    int rec_pos[KP_SEG_MAX_PANELS][4], rec_lo[KP_SEG_MAX_PANELS][4];
+    int rec_hi[KP_SEG_MAX_PANELS][4], rec_wt[KP_SEG_MAX_PANELS][4];
+    memset(drop_wall, 0, sizeof(drop_wall));
+    memset(rec_has, 0, sizeof(rec_has));
+    memset(rec_ov, 0, sizeof(rec_ov));
+    int thin_tot[KP_SEG_MAX_PANELS];
+    for (int k = 0; k < K; k++) {
+        thin_tot[k] = (wall_pos[k][0] >= 0 && wall_is_thin[k][0])
+                    + (wall_pos[k][1] >= 0 && wall_is_thin[k][1])
+                    + (wall_pos[k][2] >= 0 && wall_is_thin[k][2])
+                    + (wall_pos[k][3] >= 0 && wall_is_thin[k][3]);
+    }
+    for (int a = 0; a < K; a++) {
+        for (int b = 0; b < K; b++) {
+            if (a == b || !(non_host_mask[a] & (1u << (unsigned)b))
+                || !(non_host_mask[b] & (1u << (unsigned)a))) continue;
+            if ((inset_occ_mask[a] & (1u << (unsigned)b))
+                || (inset_occ_mask[b] & (1u << (unsigned)a))) continue;
+            for (int axis = 0; axis < 2; axis++) {
+                int sa = axis * 2 + 1, sb = axis * 2 + 0;
+                if (wall_pos[a][sa] < 0 || wall_pos[b][sb] < 0) continue;
+                int ov = kp_min_i(wall_hi[a][sa], wall_hi[b][sb]) - kp_max_i(wall_lo[a][sa], wall_lo[b][sb]);
+                if (ov < 24) continue;
+                int ca = (axis == 0) ? (p_arr[a].box.x0 + p_arr[a].box.x1) : (p_arr[a].box.y0 + p_arr[a].box.y1);
+                int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
+                if (ca >= cb) continue;
+                if (wall_pos[a][sa] >= wall_pos[b][sb] && wall_pos[a][sa] - wall_pos[b][sb] <= 16) {
+                    int is_vert = (axis == 0);
+                    int ac = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, +1,
+                                                        wall_pos[a][sa], wall_lo[a][sa], wall_hi[a][sa]);
+                    int bc = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -1,
+                                                        wall_pos[b][sb], wall_lo[b][sb], wall_hi[b][sb]);
+                    int a_oth = thin_tot[a] - (wall_is_thin[a][sa] ? 1 : 0);
+                    int b_oth = thin_tot[b] - (wall_is_thin[b][sb] ? 1 : 0);
+                    if (ac < bc) drop_wall[a][sa] = 1u;
+                    else if (bc < ac) drop_wall[b][sb] = 1u;
+                    else if (ac == 0 && bc == 0) {
+                        if (a_oth == 0 && b_oth >= 1) drop_wall[a][sa] = 1u;
+                        else if (b_oth == 0 && a_oth >= 1) drop_wall[b][sb] = 1u;
                     }
                 }
-                if (!crosses) restore_r0[k][s] = 1u;
             }
         }
-        for (int k = 0; k < K; k++) {
-            for (int s = 0; s < 4; s++) {
-                if (!restore_r0[k][s]) continue;
-                wall_pos[k][s] = wall_pos_r0[k][s];
-                wall_lo[k][s] = wall_lo_r0[k][s];
-                wall_hi[k][s] = wall_hi_r0[k][s];
-                wall_thick[k][s] = wall_thick_r0[k][s];
-                wall_is_thin[k][s] = wall_is_thin_r0[k][s];
-            }
-        }
-        uint8_t revert_r0[KP_SEG_MAX_PANELS][4];
-        memset(revert_r0, 0, sizeof(revert_r0));
-        for (int a = 0; a < K; a++) {
+    }
+    for (int k = 0; k < K; k++) {
+        for (int side = 0; side < 4; side++) {
+            int wp = wall_pos[k][side];
+            if (wp < 0 || drop_wall[k][side]) continue;
+            int k_oth = thin_tot[k] - (wall_is_thin[k][side] ? 1 : 0);
+            if (k_oth > 0) continue;
+            int is_vert = (side < 2);
+            int out_s = (side == 0 || side == 2) ? -1 : 1;
+            int opp = side ^ 1;
+            int lim = is_vert ? w : h;
+            int ps0 = is_vert ? 2 : 0, ps1 = is_vert ? 3 : 1;
+            int ck = is_vert ? (p_arr[k].box.x0 + p_arr[k].box.x1) : (p_arr[k].box.y0 + p_arr[k].box.y1);
             for (int b = 0; b < K; b++) {
-                if (a == b || !(non_host_mask[a] & (1u << (unsigned)b))
-                    || !(non_host_mask[b] & (1u << (unsigned)a))) continue;
-                for (int axis = 0; axis < 2; axis++) {
-                    int sa = axis * 2 + 1; /* right (1) or bottom (3) */
-                    int sb = axis * 2 + 0; /* left (0) or top (2) */
-                    if (wall_pos[a][sa] < 0 || wall_pos[b][sb] < 0) continue;
-                    int ov = kp_min_i(wall_hi[a][sa], wall_hi[b][sb]) - kp_max_i(wall_lo[a][sa], wall_lo[b][sb]);
-                    if (ov < 24) continue;
-                    /* Check opposing geometry: a's center < b's center along axis */
-                    int ca = (axis == 0) ? (p_arr[a].box.x0 + p_arr[a].box.x1) : (p_arr[a].box.y0 + p_arr[a].box.y1);
-                    int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
-                    if (ca >= cb) continue;
-                    if (wall_pos[a][sa] >= wall_pos[b][sb]) {
-                        int a_r0 = wall_pos_r0[a][sa], b_r0 = wall_pos_r0[b][sb];
-                        int a_jumped = (a_r0 >= 0 && wall_pos[a][sa] > a_r0);
-                        int b_jumped = (b_r0 >= 0 && wall_pos[b][sb] < b_r0);
-                        if (a_jumped && !b_jumped && a_r0 < wall_pos[b][sb]) revert_r0[a][sa] = 1u;
-                        else if (b_jumped && !a_jumped && wall_pos[a][sa] < b_r0) revert_r0[b][sb] = 1u;
-                        else if (a_jumped && b_jumped) {
-                            /* Pick whichever panel jumped further past its Round-0 wall */
-                            int da = wall_pos[a][sa] - a_r0, db = b_r0 - wall_pos[b][sb];
-                            if (da > db && a_r0 < wall_pos[b][sb]) revert_r0[a][sa] = 1u;
-                            else if (db > da && wall_pos[a][sa] < b_r0) revert_r0[b][sb] = 1u;
-                            else if (a_r0 < b_r0) { revert_r0[a][sa] = 1u; revert_r0[b][sb] = 1u; }
-                        }
-                    }
-                }
-            }
-        }
-        for (int k = 0; k < K; k++) {
-            for (int s = 0; s < 4; s++) {
-                if (!revert_r0[k][s]) continue;
-                wall_pos[k][s] = wall_pos_r0[k][s];
-                wall_lo[k][s] = wall_lo_r0[k][s];
-                wall_hi[k][s] = wall_hi_r0[k][s];
-                wall_thick[k][s] = wall_thick_r0[k][s];
-                wall_is_thin[k][s] = wall_is_thin_r0[k][s];
-            }
-        }
-    }
-
-    /* Order-independent Jordan-curve resolution for:
-     * (1) Any remaining crossed opposing walls (`wall_pos[a][sa] >= wall_pos[b][sb]`):
-     *     drop the side with fewer crisp inward perpendicular drawn frame corners (`ac < bc`),
-     *     breaking `ac == 0 && bc == 0` ties by count of other verified thin walls!
-     * (2) Single-sided back-face steals (a borderless panel with 0 other thin walls snapped onto
-     *     the back face of an adjacent framed panel whose outer face was flush against a dark sky):
-     *     drop the borderless panel's back-face wall and recover the framed panel's outer face! */
-    {
-        uint8_t drop_wall[KP_SEG_MAX_PANELS][4];
-        uint8_t rec_has[KP_SEG_MAX_PANELS][4];
-        int rec_ov[KP_SEG_MAX_PANELS][4];
-        int rec_pos[KP_SEG_MAX_PANELS][4], rec_lo[KP_SEG_MAX_PANELS][4];
-        int rec_hi[KP_SEG_MAX_PANELS][4], rec_wt[KP_SEG_MAX_PANELS][4];
-        memset(drop_wall, 0, sizeof(drop_wall));
-        memset(rec_has, 0, sizeof(rec_has));
-        memset(rec_ov, 0, sizeof(rec_ov));
-        int thin_tot[KP_SEG_MAX_PANELS];
-        for (int k = 0; k < K; k++) {
-            thin_tot[k] = (wall_pos[k][0] >= 0 && wall_is_thin[k][0])
-                        + (wall_pos[k][1] >= 0 && wall_is_thin[k][1])
-                        + (wall_pos[k][2] >= 0 && wall_is_thin[k][2])
-                        + (wall_pos[k][3] >= 0 && wall_is_thin[k][3]);
-        }
-        for (int a = 0; a < K; a++) {
-            for (int b = 0; b < K; b++) {
-                if (a == b || !(non_host_mask[a] & (1u << (unsigned)b))
-                    || !(non_host_mask[b] & (1u << (unsigned)a))) continue;
-                if ((inset_occ_mask[a] & (1u << (unsigned)b))
-                    || (inset_occ_mask[b] & (1u << (unsigned)a))) continue;
-                for (int axis = 0; axis < 2; axis++) {
-                    int sa = axis * 2 + 1;
-                    int sb = axis * 2 + 0;
-                    if (wall_pos[a][sa] < 0 || wall_pos[b][sb] < 0) continue;
-                    int ov = kp_min_i(wall_hi[a][sa], wall_hi[b][sb]) - kp_max_i(wall_lo[a][sa], wall_lo[b][sb]);
-                    if (ov < 24) continue;
-                    int ca = (axis == 0) ? (p_arr[a].box.x0 + p_arr[a].box.x1) : (p_arr[a].box.y0 + p_arr[a].box.y1);
-                    int cb = (axis == 0) ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
-                    if (ca >= cb) continue;
-                    if (wall_pos[a][sa] >= wall_pos[b][sb] && wall_pos[a][sa] - wall_pos[b][sb] <= 16) {
-                        int is_vert = (axis == 0);
-                        int ac = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, +1,
-                                                            wall_pos[a][sa], wall_lo[a][sa], wall_hi[a][sa]);
-                        int bc = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -1,
-                                                            wall_pos[b][sb], wall_lo[b][sb], wall_hi[b][sb]);
-                        int a_oth = thin_tot[a] - (wall_is_thin[a][sa] ? 1 : 0);
-                        int b_oth = thin_tot[b] - (wall_is_thin[b][sb] ? 1 : 0);
-                        if (ac < bc) drop_wall[a][sa] = 1u;
-                        else if (bc < ac) drop_wall[b][sb] = 1u;
-                        else if (ac == 0 && bc == 0) {
-                            if (a_oth == 0 && b_oth >= 1) drop_wall[a][sa] = 1u;
-                            else if (b_oth == 0 && a_oth >= 1) drop_wall[b][sb] = 1u;
-                        }
-                    }
-                }
-            }
-        }
-        /* Single-sided back-face steal recovery (order-independent, 0-ULP exact D1 across all 4 sides):
-         * recovers ALL matching framed neighbors `b` (supports 1-over-2 & 2-over-1 layouts), requires
-         * physical Jordan-curve perpendicular corner continuity into `b` (never steals across a gutter!),
-         * and clamps the relative-contrast backward stroke walk at `b`'s perpendicular wall endpoint! */
-        for (int k = 0; k < K; k++) {
-            for (int side = 0; side < 4; side++) {
-                int wp = wall_pos[k][side];
-                if (wp < 0 || drop_wall[k][side]) continue;
-                int k_oth = thin_tot[k] - (wall_is_thin[k][side] ? 1 : 0);
-                if (k_oth > 0) continue;
-                int is_vert = (side < 2);
-                int out_s = (side == 0 || side == 2) ? -1 : 1;
-                int opp = side ^ 1;
-                int lim = is_vert ? w : h;
-                int ps0 = is_vert ? 2 : 0, ps1 = is_vert ? 3 : 1;
-                int ck = is_vert ? (p_arr[k].box.x0 + p_arr[k].box.x1) : (p_arr[k].box.y0 + p_arr[k].box.y1);
-                for (int b = 0; b < K; b++) {
-                    if (b == k || !(non_host_mask[k] & (1u << (unsigned)b))
-                        || !(non_host_mask[b] & (1u << (unsigned)k))) continue;
-                    if ((inset_occ_mask[k] & (1u << (unsigned)b))
-                        || (inset_occ_mask[b] & (1u << (unsigned)k))) continue;
-                    if (wall_pos[b][opp] >= 0) continue;
-                    int cb = is_vert ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
-                    if ((out_s > 0) ? (ck >= cb) : (ck <= cb)) continue;
-                    int s_lim_b = is_vert ? h : w;
-                    int b_s0 = (wall_pos[b][ps0] >= 0) ? wall_pos[b][ps0]
-                                                       : (is_vert ? p_arr[b].box.y0 : p_arr[b].box.x0);
-                    int b_s1 = (wall_pos[b][ps1] >= 0) ? (wall_pos[b][ps1] + 1)
-                                                       : (is_vert ? p_arr[b].box.y1 : p_arr[b].box.x1);
-                    int ov0 = kp_max_i(wall_lo[k][side], b_s0);
-                    int ov1 = kp_min_i(wall_hi[k][side], b_s1);
-                    if (ov1 - ov0 < 24) continue;
-                    int b_bleed_2w = (thin_tot[b] == 1 && wall_pos[b][side] >= 0 && wall_is_thin[b][side]
-                                      && b_s0 <= 4 && b_s1 >= s_lim_b - 4);
-                    if (thin_tot[b] < 2 && !b_bleed_2w) continue;
-                    int b_perp_near = 0;
-                    int perp_lim = -1;
-                    if (!b_bleed_2w) {
-                        for (int pi = 0; pi < 2; pi++) {
-                            int ps = (pi == 0) ? ps0 : ps1;
-                            if (wall_pos[b][ps] < 0 || !wall_is_thin[b][ps]) continue;
-                            int end_p = (out_s > 0) ? wall_lo[b][ps] : (wall_hi[b][ps] - 1);
-                            int dist_out = (wp - end_p) * out_s;
-                            if (dist_out >= -2 && dist_out <= 10) {
-                                b_perp_near++;
-                                if (perp_lim < 0 || ((end_p - perp_lim) * out_s > 0)) perp_lim = end_p;
-                            } else if (dist_out >= -16 && dist_out < -2) {
-                                /* `b`'s perpendicular wall endpoint was truncated inward by `k`'s
-                                 * overlapping bulge: verify unbroken drawn ink along `wall_pos[b][ps]`
-                                 * from `wp` all the way to `end_p` (rejects any empty gutter!). */
-                                int pwp = wall_pos[b][ps];
-                                int p_in = (ps == 0 || ps == 2) ? 1 : -1;
-                                int pwth = kp_clamp_i(wall_thick[b][ps], 3, 8);
-                                int p_lim = is_vert ? h : w;
-                                int cont_ok = 1;
-                                for (int st = 1; st <= -dist_out && cont_ok; st++) {
-                                    int cp = wp + st * out_s;
-                                    if (cp < 0 || cp >= lim) { cont_ok = 0; break; }
-                                    int has_i = 0;
-                                    for (int tw = 0; tw < pwth; tw++) {
-                                        int pp = pwp + tw * p_in;
-                                        if (pp < 0 || pp >= p_lim) break;
-                                        size_t ix = is_vert ? ((size_t)pp * (size_t)w + (size_t)cp)
-                                                            : ((size_t)cp * (size_t)w + (size_t)pp);
-                                        uint8_t gv = g_eff[ix];
-                                        if (is_dark ? (gv > 110u) : (gv < 145u)) { has_i = 1; break; }
-                                    }
-                                    if (!has_i) cont_ok = 0;
+                if (b == k || !(non_host_mask[k] & (1u << (unsigned)b))
+                    || !(non_host_mask[b] & (1u << (unsigned)k))) continue;
+                if ((inset_occ_mask[k] & (1u << (unsigned)b))
+                    || (inset_occ_mask[b] & (1u << (unsigned)k))) continue;
+                if (wall_pos[b][opp] >= 0) continue;
+                int cb = is_vert ? (p_arr[b].box.x0 + p_arr[b].box.x1) : (p_arr[b].box.y0 + p_arr[b].box.y1);
+                if ((out_s > 0) ? (ck >= cb) : (ck <= cb)) continue;
+                int s_lim_b = is_vert ? h : w;
+                int b_s0 = (wall_pos[b][ps0] >= 0) ? wall_pos[b][ps0]
+                                                   : (is_vert ? p_arr[b].box.y0 : p_arr[b].box.x0);
+                int b_s1 = (wall_pos[b][ps1] >= 0) ? (wall_pos[b][ps1] + 1)
+                                                   : (is_vert ? p_arr[b].box.y1 : p_arr[b].box.x1);
+                int ov0 = kp_max_i(wall_lo[k][side], b_s0);
+                int ov1 = kp_min_i(wall_hi[k][side], b_s1);
+                if (ov1 - ov0 < 24) continue;
+                int b_bleed_2w = (thin_tot[b] == 1 && wall_pos[b][side] >= 0 && wall_is_thin[b][side]
+                                  && b_s0 <= 4 && b_s1 >= s_lim_b - 4);
+                if (thin_tot[b] < 2 && !b_bleed_2w) continue;
+                int b_perp_near = 0, perp_lim = -1;
+                if (!b_bleed_2w) {
+                    for (int pi = 0; pi < 2; pi++) {
+                        int ps = (pi == 0) ? ps0 : ps1;
+                        if (wall_pos[b][ps] < 0 || !wall_is_thin[b][ps]) continue;
+                        int end_p = (out_s > 0) ? wall_lo[b][ps] : (wall_hi[b][ps] - 1);
+                        int dist_out = (wp - end_p) * out_s;
+                        if (dist_out >= -2 && dist_out <= 10) {
+                            b_perp_near++;
+                            if (perp_lim < 0 || ((end_p - perp_lim) * out_s > 0)) perp_lim = end_p;
+                        } else if (dist_out >= -16 && dist_out < -2) {
+                            int pwp = wall_pos[b][ps];
+                            int p_in = (ps == 0 || ps == 2) ? 1 : -1;
+                            int pwth = kp_clamp_i(wall_thick[b][ps], 3, 8);
+                            int p_lim = is_vert ? h : w;
+                            int cont_ok = 1;
+                            for (int st = 1; st <= -dist_out && cont_ok; st++) {
+                                int cp = wp + st * out_s;
+                                if (cp < 0 || cp >= lim) { cont_ok = 0; break; }
+                                int has_i = 0;
+                                for (int tw = 0; tw < pwth; tw++) {
+                                    int pp = pwp + tw * p_in;
+                                    if (pp < 0 || pp >= p_lim) break;
+                                    size_t ix = is_vert ? ((size_t)pp * (size_t)w + (size_t)cp)
+                                                        : ((size_t)cp * (size_t)w + (size_t)pp);
+                                    uint8_t gv = g_eff[ix];
+                                    if (is_dark ? (gv > 110u) : (gv < 145u)) { has_i = 1; break; }
                                 }
-                                if (cont_ok) b_perp_near++;
+                                if (!has_i) cont_ok = 0;
                             }
+                            if (cont_ok) b_perp_near++;
                         }
-                        if (b_perp_near < 1) continue;
-                    } else {
-                        int b_edge = (out_s > 0) ? (is_vert ? p_arr[b].box.x0 : p_arr[b].box.y0)
-                                                 : ((is_vert ? p_arr[b].box.x1 : p_arr[b].box.y1) - 1);
-                        int d_be = (b_edge - wp) * out_s;
-                        if (d_be < -4 || d_be > 14) continue;
                     }
-                    /* Confirm `wp` faces directly into `b`'s interior (at +4px or +10px for <=1-cell
-                     * underprediction) while `k` terminates shallowly (<= 36px)! */
-                    int s_cnt = 0, b_in_cnt = 0, k_term_cnt = 0, k_bulge_cnt = 0;
-                    int bg_out_cnt = 0, nonbg_in_cnt = 0;
-                    int cp_in = wp + 4 * out_s;
-                    if (cp_in < 0 || cp_in >= lim) continue;
-                    int cp_in10 = kp_clamp_i(wp + 10 * out_s, 0, lim - 1);
-                    int cp_o1 = kp_clamp_i(wp + 1 * out_s, 0, lim - 1);
-                    int cp_o2 = kp_clamp_i(wp + 2 * out_s, 0, lim - 1);
-                    int cp_o6 = kp_clamp_i(wp + 6 * out_s, 0, lim - 1);
-                    int cp_o14 = kp_clamp_i(wp + 14 * out_s, 0, lim - 1);
-                    for (int s = ov0; s < ov1; s++) {
-                        size_t i_in = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_in)
-                                              : ((size_t)cp_in * (size_t)w + (size_t)s);
-                        if (atom_id && atom_id[i_in] != 0) continue;
-                        size_t i_in10 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_in10)
-                                                : ((size_t)cp_in10 * (size_t)w + (size_t)s);
-                        s_cnt++;
-                        if (p_arr[b].pm[i_in] >= 128u || p_arr[b].pm[i_in10] >= 128u) b_in_cnt++;
-                        if (b_bleed_2w) {
-                            size_t i_o1 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o1)
-                                                  : ((size_t)cp_o1 * (size_t)w + (size_t)s);
-                            size_t i_o2 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o2)
-                                                  : ((size_t)cp_o2 * (size_t)w + (size_t)s);
-                            size_t i_o6 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o6)
-                                                  : ((size_t)cp_o6 * (size_t)w + (size_t)s);
-                            size_t i_o14 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o14)
-                                                   : ((size_t)cp_o14 * (size_t)w + (size_t)s);
-                            if (p_arr[k].pm[i_o6] >= 128u) k_bulge_cnt++;
-                            uint8_t g1 = g_eff[i_o1], g2 = g_eff[i_o2], g14 = g_eff[i_o14];
-                            if (is_dark ? (g1 <= 25u && g2 <= 25u) : (g1 >= 245u && g2 >= 245u)) bg_out_cnt++;
-                            if (is_dark ? (g14 >= 40u) : (g14 <= 235u)) nonbg_in_cnt++;
-                        }
-                        int k_end = 0;
-                        for (int off = 1; off <= 36; off++) {
-                            int cp = wp + off * out_s;
-                            if (cp < 0 || cp >= lim) { k_end = 1; break; }
-                            size_t ix = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
-                                                : ((size_t)cp * (size_t)w + (size_t)s);
-                            if (p_arr[k].pm[ix] < 32u) { k_end = 1; break; }
-                        }
-                        if (k_end) k_term_cnt++;
-                    }
-                    if (s_cnt < 24 || b_in_cnt * 2 < s_cnt || k_term_cnt * 2 < s_cnt) continue;
+                    if (b_perp_near < 1) continue;
+                } else {
+                    int b_edge = (out_s > 0) ? (is_vert ? p_arr[b].box.x0 : p_arr[b].box.y0)
+                                             : ((is_vert ? p_arr[b].box.x1 : p_arr[b].box.y1) - 1);
+                    int d_be = (b_edge - wp) * out_s;
+                    if (d_be < -4 || d_be > 14) continue;
+                }
+                int s_cnt = 0, b_in_cnt = 0, k_term_cnt = 0, k_bulge_cnt = 0;
+                int bg_out_cnt = 0, nonbg_in_cnt = 0;
+                int cp_in = wp + 4 * out_s;
+                if (cp_in < 0 || cp_in >= lim) continue;
+                int cp_in10 = kp_clamp_i(wp + 10 * out_s, 0, lim - 1);
+                int cp_o1 = kp_clamp_i(wp + 1 * out_s, 0, lim - 1);
+                int cp_o2 = kp_clamp_i(wp + 2 * out_s, 0, lim - 1);
+                int cp_o6 = kp_clamp_i(wp + 6 * out_s, 0, lim - 1);
+                int cp_o14 = kp_clamp_i(wp + 14 * out_s, 0, lim - 1);
+                for (int s = ov0; s < ov1; s++) {
+                    size_t i_in = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_in)
+                                          : ((size_t)cp_in * (size_t)w + (size_t)s);
+                    if (atom_id && atom_id[i_in] != 0) continue;
+                    size_t i_in10 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_in10)
+                                            : ((size_t)cp_in10 * (size_t)w + (size_t)s);
+                    s_cnt++;
+                    if (p_arr[b].pm[i_in] >= 128u || p_arr[b].pm[i_in10] >= 128u) b_in_cnt++;
                     if (b_bleed_2w) {
-                        if (k_bulge_cnt * 2 < s_cnt) continue;
-                        if (bg_out_cnt * 5 >= 4 * s_cnt && nonbg_in_cnt * 5 >= 4 * s_cnt) continue;
+                        size_t i_o1 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o1)
+                                              : ((size_t)cp_o1 * (size_t)w + (size_t)s);
+                        size_t i_o2 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o2)
+                                              : ((size_t)cp_o2 * (size_t)w + (size_t)s);
+                        size_t i_o6 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o6)
+                                              : ((size_t)cp_o6 * (size_t)w + (size_t)s);
+                        size_t i_o14 = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_o14)
+                                               : ((size_t)cp_o14 * (size_t)w + (size_t)s);
+                        if (p_arr[k].pm[i_o6] >= 128u) k_bulge_cnt++;
+                        uint8_t g1 = g_eff[i_o1], g2 = g_eff[i_o2], g14 = g_eff[i_o14];
+                        if (is_dark ? (g1 <= 25u && g2 <= 25u) : (g1 >= 245u && g2 >= 245u)) bg_out_cnt++;
+                        if (is_dark ? (g14 >= 40u) : (g14 <= 235u)) nonbg_in_cnt++;
                     }
-                    /* Walk backward (-out_s) across `b`'s drawn stroke using tight relative contrast
-                     * vs `wp` and capping at both `perp_lim` and `b`'s own verified frame thickness
-                     * `max_b_wt` (zero over-walk even into pitch-dark 0px-flush borderless skies!). */
-                    int max_b_wt = 4;
-                    for (int s2 = 0; s2 < 4; s2++) {
-                        if (s2 != opp && wall_pos[b][s2] >= 0 && wall_is_thin[b][s2]
-                            && wall_thick[b][s2] > max_b_wt) {
-                            max_b_wt = wall_thick[b][s2];
-                        }
+                    int k_end = 0;
+                    for (int off = 1; off <= 36; off++) {
+                        int cp = wp + off * out_s;
+                        if (cp < 0 || cp >= lim) { k_end = 1; break; }
+                        size_t ix = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
+                                            : ((size_t)cp * (size_t)w + (size_t)s);
+                        if (p_arr[k].pm[ix] < 32u) { k_end = 1; break; }
                     }
-                    int outer_wp = wp;
-                    int stroke_w = 1;
-                    int wp_in1 = kp_clamp_i(wp - out_s, 0, lim - 1);
-                    for (int st = 1; st < kp_min_i(8, max_b_wt); st++) {
-                        int cp = wp - st * out_s;
-                        if (cp < 0 || cp >= lim) break;
-                        if (perp_lim >= 0 && ((out_s > 0) ? (cp < perp_lim) : (cp > perp_lim))) break;
-                        int ct = 0, ci = 0;
-                        for (int s = ov0; s < ov1; s++) {
-                            size_t ix = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
-                                                : ((size_t)cp * (size_t)w + (size_t)s);
-                            if (atom_id && atom_id[ix] != 0) continue;
-                            size_t iw0 = is_vert ? ((size_t)s * (size_t)w + (size_t)wp)
-                                                 : ((size_t)wp * (size_t)w + (size_t)s);
-                            size_t iw1 = is_vert ? ((size_t)s * (size_t)w + (size_t)wp_in1)
-                                                 : ((size_t)wp_in1 * (size_t)w + (size_t)s);
-                            uint8_t vw0 = g_eff[iw0], vw1 = g_eff[iw1];
-                            uint8_t vw = is_dark ? ((vw0 > vw1) ? vw0 : vw1)
-                                                 : ((vw0 < vw1) ? vw0 : vw1);
-                            ct++;
-                            uint8_t vc = g_eff[ix];
-                            if (is_dark ? (vc > 180u && (int)vc >= (int)vw - 12)
-                                        : (vc < 75u && (int)vc <= (int)vw + 12)) ci++;
-                        }
-                        if (ct > 0 && ci * 100 >= 60 * ct) {
-                            outer_wp = cp;
-                            stroke_w = st + 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    /* Require physical continuous perpendicular corner ink extending from `outer_wp`
-                     * directly into `b` for 3/4-wall panels (0px gutter gap), or stroke_w >= 2 for
-                     * 2-wall full-bleed TB/LR panels! */
-                    if (!b_bleed_2w) {
-                        if (perp_lim >= 0 && kp_abs_i(perp_lim - outer_wp) > 5) continue;
-                        int b_corners = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -out_s,
-                                                                   outer_wp, b_s0, b_s1);
-                        if (b_corners < 1) continue;
-                    } else {
-                        if (stroke_w < 2) continue;
-                        if (bg_out_cnt * 5 >= 4 * s_cnt) {
-                            int cp_ki = kp_clamp_i(outer_wp - 2 * out_s, 0, lim - 1);
-                            int kt = 0, ks = 0;
-                            for (int s = ov0; s < ov1; s++) {
-                                size_t iki = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_ki)
-                                                     : ((size_t)cp_ki * (size_t)w + (size_t)s);
-                                if (atom_id && atom_id[iki] != 0) continue;
-                                kt++;
-                                uint8_t gk = g_eff[iki];
-                                if (is_dark ? (gk >= 65u) : (gk <= 190u)) ks++;
-                            }
-                            if (kt <= 0 || ks * 2 < kt) continue;
-                        }
-                    }
-                    drop_wall[k][side] = 1u;
-                    int cur_ov = ov1 - ov0;
-                    int cur_wt = kp_clamp_i(stroke_w, 3, 8);
-                    int better = !rec_has[b][opp]
-                        || (cur_ov > rec_ov[b][opp])
-                        || (cur_ov == rec_ov[b][opp] && (outer_wp - rec_pos[b][opp]) * (-out_s) > 0)
-                        || (cur_ov == rec_ov[b][opp] && outer_wp == rec_pos[b][opp] && cur_wt > rec_wt[b][opp]);
-                    if (better) {
-                        rec_has[b][opp] = 1u;
-                        rec_ov[b][opp] = cur_ov;
-                        rec_pos[b][opp] = outer_wp;
-                        rec_lo[b][opp] = b_s0;
-                        rec_hi[b][opp] = b_s1;
-                        rec_wt[b][opp] = cur_wt;
+                    if (k_end) k_term_cnt++;
+                }
+                if (s_cnt < 24 || b_in_cnt * 2 < s_cnt || k_term_cnt * 2 < s_cnt) continue;
+                if (b_bleed_2w) {
+                    if (k_bulge_cnt * 2 < s_cnt) continue;
+                    if (bg_out_cnt * 5 >= 4 * s_cnt && nonbg_in_cnt * 5 >= 4 * s_cnt) continue;
+                }
+                int max_b_wt = 4;
+                for (int s2 = 0; s2 < 4; s2++) {
+                    if (s2 != opp && wall_pos[b][s2] >= 0 && wall_is_thin[b][s2]
+                        && wall_thick[b][s2] > max_b_wt) {
+                        max_b_wt = wall_thick[b][s2];
                     }
                 }
-            }
-        }
-        for (int k = 0; k < K; k++) {
-            for (int s = 0; s < 4; s++) {
-                if (drop_wall[k][s]) {
-                    wall_pos[k][s] = -1;
-                    wall_is_thin[k][s] = 0u;
-                } else if (rec_has[k][s] && wall_pos[k][s] < 0) {
-                    wall_pos[k][s] = rec_pos[k][s];
-                    wall_lo[k][s] = rec_lo[k][s];
-                    wall_hi[k][s] = rec_hi[k][s];
-                    wall_thick[k][s] = rec_wt[k][s];
-                    wall_is_thin[k][s] = 1u;
+                int outer_wp = wp, stroke_w = 1;
+                int wp_in1 = kp_clamp_i(wp - out_s, 0, lim - 1);
+                for (int st = 1; st < kp_min_i(8, max_b_wt); st++) {
+                    int cp = wp - st * out_s;
+                    if (cp < 0 || cp >= lim) break;
+                    if (perp_lim >= 0 && ((out_s > 0) ? (cp < perp_lim) : (cp > perp_lim))) break;
+                    int ct = 0, ci = 0;
+                    for (int s = ov0; s < ov1; s++) {
+                        size_t ix = is_vert ? ((size_t)s * (size_t)w + (size_t)cp)
+                                            : ((size_t)cp * (size_t)w + (size_t)s);
+                        if (atom_id && atom_id[ix] != 0) continue;
+                        size_t iw0 = is_vert ? ((size_t)s * (size_t)w + (size_t)wp)
+                                             : ((size_t)wp * (size_t)w + (size_t)s);
+                        size_t iw1 = is_vert ? ((size_t)s * (size_t)w + (size_t)wp_in1)
+                                             : ((size_t)wp_in1 * (size_t)w + (size_t)s);
+                        uint8_t vw0 = g_eff[iw0], vw1 = g_eff[iw1];
+                        uint8_t vw = is_dark ? ((vw0 > vw1) ? vw0 : vw1)
+                                             : ((vw0 < vw1) ? vw0 : vw1);
+                        ct++;
+                        uint8_t vc = g_eff[ix];
+                        if (is_dark ? (vc > 180u && (int)vc >= (int)vw - 12)
+                                    : (vc < 75u && (int)vc <= (int)vw + 12)) ci++;
+                    }
+                    if (ct > 0 && ci * 100 >= 60 * ct) { outer_wp = cp; stroke_w = st + 1; }
+                    else break;
+                }
+                if (!b_bleed_2w) {
+                    if (perp_lim >= 0 && kp_abs_i(perp_lim - outer_wp) > 5) continue;
+                    int b_corners = kp_seg_wall_inward_corners(g_eff, is_dark, w, h, is_vert, -out_s,
+                                                               outer_wp, b_s0, b_s1);
+                    if (b_corners < 1) continue;
+                } else {
+                    if (stroke_w < 2) continue;
+                    if (bg_out_cnt * 5 >= 4 * s_cnt) {
+                        int cp_ki = kp_clamp_i(outer_wp - 2 * out_s, 0, lim - 1);
+                        int kt = 0, ks = 0;
+                        for (int s = ov0; s < ov1; s++) {
+                            size_t iki = is_vert ? ((size_t)s * (size_t)w + (size_t)cp_ki)
+                                                 : ((size_t)cp_ki * (size_t)w + (size_t)s);
+                            if (atom_id && atom_id[iki] != 0) continue;
+                            kt++;
+                            uint8_t gk = g_eff[iki];
+                            if (is_dark ? (gk >= 65u) : (gk <= 190u)) ks++;
+                        }
+                        if (kt <= 0 || ks * 2 < kt) continue;
+                    }
+                }
+                drop_wall[k][side] = 1u;
+                int cur_ov = ov1 - ov0;
+                int cur_wt = kp_clamp_i(stroke_w, 3, 8);
+                int better = !rec_has[b][opp]
+                    || (cur_ov > rec_ov[b][opp])
+                    || (cur_ov == rec_ov[b][opp] && (outer_wp - rec_pos[b][opp]) * (-out_s) > 0)
+                    || (cur_ov == rec_ov[b][opp] && outer_wp == rec_pos[b][opp] && cur_wt > rec_wt[b][opp]);
+                if (better) {
+                    rec_has[b][opp] = 1u;
+                    rec_ov[b][opp] = cur_ov;
+                    rec_pos[b][opp] = outer_wp;
+                    rec_lo[b][opp] = b_s0;
+                    rec_hi[b][opp] = b_s1;
+                    rec_wt[b][opp] = cur_wt;
                 }
             }
         }
     }
+    for (int k = 0; k < K; k++) {
+        for (int s = 0; s < 4; s++) {
+            if (drop_wall[k][s]) {
+                wall_pos[k][s] = -1;
+                wall_is_thin[k][s] = 0u;
+            } else if (rec_has[k][s] && wall_pos[k][s] < 0) {
+                wall_pos[k][s] = rec_pos[k][s];
+                wall_lo[k][s] = rec_lo[k][s];
+                wall_hi[k][s] = rec_hi[k][s];
+                wall_thick[k][s] = rec_wt[k][s];
+                wall_is_thin[k][s] = 1u;
+            }
+        }
+    }
+}
 
-    /* Clamp unbroken corner extensions strictly within each panel's OWN detected perpendicular
-     * walls (prevents a panel on a shared-edge step corner from walking down an adjacent panel's
-     * collinear outer border past its own bottom/top/left/right frame wall!). */
+/* Clamp wall endpoints to own perpendicular walls, complete 90-degree corners, and flag 4-wall insets. */
+static void kp_seg_walls_clamp_complete_and_flag_insets(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    const kp_spmask_t *p_arr, int K, const uint8_t *is_inset,
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4],
+    uint8_t inset_act[KP_SEG_MAX_PANELS]
+) {
     for (int k = 0; k < K; k++) {
         for (int vs = 0; vs < 2; vs++) {
             if (wall_pos[k][vs] < 0) continue;
-            if (wall_pos[k][2] >= 0 && wall_lo[k][vs] < wall_pos[k][2]) {
-                wall_lo[k][vs] = wall_pos[k][2];
-            }
-            if (wall_pos[k][3] >= 0 && wall_hi[k][vs] > wall_pos[k][3] + 1) {
-                wall_hi[k][vs] = wall_pos[k][3] + 1;
-            }
-            if (wall_lo[k][vs] >= wall_hi[k][vs]) {
-                wall_lo[k][vs] = p_arr[k].box.y0;
-                wall_hi[k][vs] = p_arr[k].box.y1;
-            }
+            if (wall_pos[k][2] >= 0 && wall_lo[k][vs] < wall_pos[k][2]) wall_lo[k][vs] = wall_pos[k][2];
+            if (wall_pos[k][3] >= 0 && wall_hi[k][vs] > wall_pos[k][3] + 1) wall_hi[k][vs] = wall_pos[k][3] + 1;
+            if (wall_lo[k][vs] >= wall_hi[k][vs]) { wall_lo[k][vs] = p_arr[k].box.y0; wall_hi[k][vs] = p_arr[k].box.y1; }
         }
         for (int hs = 2; hs < 4; hs++) {
             if (wall_pos[k][hs] < 0) continue;
-            if (wall_pos[k][0] >= 0 && wall_lo[k][hs] < wall_pos[k][0]) {
-                wall_lo[k][hs] = wall_pos[k][0];
-            }
-            if (wall_pos[k][1] >= 0 && wall_hi[k][hs] > wall_pos[k][1] + 1) {
-                wall_hi[k][hs] = wall_pos[k][1] + 1;
-            }
-            if (wall_lo[k][hs] >= wall_hi[k][hs]) {
-                wall_lo[k][hs] = p_arr[k].box.x0;
-                wall_hi[k][hs] = p_arr[k].box.x1;
-            }
+            if (wall_pos[k][0] >= 0 && wall_lo[k][hs] < wall_pos[k][0]) wall_lo[k][hs] = wall_pos[k][0];
+            if (wall_pos[k][1] >= 0 && wall_hi[k][hs] > wall_pos[k][1] + 1) wall_hi[k][hs] = wall_pos[k][1] + 1;
+            if (wall_lo[k][hs] >= wall_hi[k][hs]) { wall_lo[k][hs] = p_arr[k].box.x0; wall_hi[k][hs] = p_arr[k].box.x1; }
         }
     }
-
-    /* 90-degree exact-D1 corner completion: whenever adjacent vertical + horizontal walls meet
-     * within <= 32px of their traced endpoints via unbroken drawn frame ink, snap both endpoints
-     * flush to `(wx, wy)` so rounded neural mask corners never shear a 90-degree panel corner! */
     for (int k = 0; k < K; k++) {
         for (int vs = 0; vs < 2; vs++) {
             int wx = wall_pos[k][vs];
@@ -1455,10 +1310,6 @@ void kp_seg_snap_drawn_frame_walls(
             }
         }
     }
-
-    /* Identify 4-wall framed insets (read-only) before mutating probability masks:
-     * require genuine thin drawn border strokes (`wall_is_thin == 1`) on all 4 sides so
-     * unframed solid bright/dark rectangles inside a host never falsely trigger `inset_act`! */
     for (int a = 0; a < K; a++) {
         if (wall_pos[a][0] < 0 || wall_pos[a][1] < 0 || wall_pos[a][2] < 0 || wall_pos[a][3] < 0) continue;
         if (!wall_is_thin[a][0] || !wall_is_thin[a][1] || !wall_is_thin[a][2] || !wall_is_thin[a][3]) continue;
@@ -1485,13 +1336,19 @@ void kp_seg_snap_drawn_frame_walls(
         }
         if (any_host) inset_act[a] = 1u;
     }
+}
 
-    /* Pass 2 (order-independent): zero coarse probability skirts strictly outside each CLOSED
-     * drawn wall column all the way to the page boundary `lim` (eliminates detached floating mask
-     * islands stranded beyond 32px, while NEVER erasing legitimate connected overhangs breaking
-     * through an open wall column!). On an open wall column, still clear skirts stepping onto
-     * another non-host sibling's confident territory (`pm_bits_cur[idx] & non_host_mask[k]`, closes
-     * corner T-junction leaks onto neighbor borders without ever touching open-gutter overhangs!). */
+/* Pass 2: Zero coarse probability skirts strictly outside each closed drawn wall column. */
+static void kp_seg_walls_pass2_clip_skirts(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    kp_spmask_t *p_arr, int K, const int32_t *atom_id,
+    const uint32_t *pm_bits_cur, const uint32_t non_host_mask[KP_SEG_MAX_PANELS],
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    const uint8_t inset_act[KP_SEG_MAX_PANELS]
+) {
     for (int k = 0; k < K; k++) {
         uint32_t nh_k = non_host_mask[k];
         for (int side = 0; side < 4; side++) {
@@ -1503,12 +1360,9 @@ void kp_seg_snap_drawn_frame_walls(
             int s_lim = is_vert ? h : w;
             int c_lo = kp_max_i(0, wall_lo[k][side] - 8);
             int c_hi = kp_min_i(s_lim, wall_hi[k][side] + 8);
-            int ps_lo = is_vert ? 2 : 0;
-            int ps_hi = is_vert ? 3 : 1;
+            int ps_lo = is_vert ? 2 : 0, ps_hi = is_vert ? 3 : 1;
             int wt_lo = (wall_pos[k][ps_lo] >= 0) ? kp_clamp_i(wall_thick[k][ps_lo], 3, 9) : 0;
             int wt_hi = (wall_pos[k][ps_hi] >= 0) ? kp_clamp_i(wall_thick[k][ps_hi], 3, 9) : 0;
-            /* Clear the full +/-5 probe footprint of kp_seg_wall_closed_at past panel k's own
-             * perpendicular border so zero-gutter 3-panel corner T-junctions stay closed! */
             int s_in_lo = (wall_pos[k][ps_lo] >= 0) ? (wall_pos[k][ps_lo] + wt_lo + 5) : 0;
             int s_in_hi = (wall_pos[k][ps_hi] >= 0) ? (wall_pos[k][ps_hi] - wt_hi - 5) : (s_lim - 1);
             int nz_lo = is_vert ? p_arr[k].nz_box.x0 : p_arr[k].nz_box.y0;
@@ -1519,10 +1373,6 @@ void kp_seg_snap_drawn_frame_walls(
                 int closed = 1;
                 if (!inset_act[k] && in_wall_span) {
                     closed = kp_seg_wall_closed_at(g_eff, is_dark, w, h, is_vert, out_s, best_wp, s, wall_thick[k][side]);
-                    /* At a 90-degree corner where `s` sits on panel `k`'s OWN perpendicular border,
-                     * `in_clear` inside `kp_seg_wall_closed_at` probes panel `k`'s own perpendicular
-                     * stroke; re-check interior clearance just inside the corner (`s_probe`) when
-                     * border ink is unbroken at `s` so external corner T-junctions stay closed! */
                     if (!closed && s_in_lo <= s_in_hi && (s < s_in_lo || s > s_in_hi)) {
                         int s_probe = (s < s_in_lo) ? s_in_lo : s_in_hi;
                         int corner_lim = ((s < s_in_lo) ? wt_lo : wt_hi) + 7;
@@ -1541,10 +1391,6 @@ void kp_seg_snap_drawn_frame_walls(
                             }
                         }
                     }
-                    /* At a foreground 4-wall inset junction (`s == ins_lo - 1` or `s == ins_hi + 1`),
-                     * `kp_seg_wall_closed_at`'s +/-1 probe touches the inset's perpendicular wall;
-                     * if `best_wp` itself is unbroken and exterior-clear at `s` AND closed 1px further
-                     * clear of the inset, keep `s` closed so no 1px mask needle leaks beside the inset! */
                     if (!closed) {
                         for (int a = 0; a < K && !closed; a++) {
                             if (a == k || !inset_act[a]) continue;
@@ -1593,19 +1439,25 @@ void kp_seg_snap_drawn_frame_walls(
                                          : ((size_t)cp * (size_t)w + (size_t)s);
                     if (pm_bits_cur && (pm_bits_cur[idx] & nh_k)) hit_other = 1;
                     if (atom_id && atom_id[idx] != 0) continue;
-                    if (closed || hit_other) {
-                        p_arr[k].pm[idx] = 0u;
-                    }
+                    if (closed || hit_other) p_arr[k].pm[idx] = 0u;
                 }
             }
         }
     }
+}
 
-    /* Pass 2b (exact-D1 Jordan-curve exterior wall non-penetration):
-     * When framed panel `m` has a verified closed thin drawn border wall (`wall_is_thin[m][side]`),
-     * any non-host neighbor `k` (including a borderless full-bleed panel!) whose mask bulges
-     * shallowly (<= 24px) across that closed wall into `m`'s interior has its penetrating skirt
-     * cleared inside `m`'s wall and across any immediately adjacent pure page-background gutter! */
+/* Pass 2b: Exact-D1 Jordan-curve exterior wall non-penetration across verified closed thin walls. */
+static void kp_seg_walls_pass2b_nonpenetration(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    kp_spmask_t *p_arr, int K, const int32_t *atom_id,
+    const uint32_t non_host_mask[KP_SEG_MAX_PANELS],
+    const uint32_t inset_occ_mask[KP_SEG_MAX_PANELS],
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4]
+) {
     for (int m = 0; m < K; m++) {
         uint32_t nh_m = non_host_mask[m];
         for (int side = 0; side < 4; side++) {
@@ -1623,7 +1475,6 @@ void kp_seg_snap_drawn_frame_walls(
             int max_pen = kp_min_i(36, kp_max_i(24, m_span - 8));
             for (int k = 0; k < K; k++) {
                 if (k == m || (inset_occ_mask[m] & (1u << (unsigned)k))) continue;
-                /* Never run Pass 2b across an unresolved crossed opposing shared wall! */
                 int opp = side ^ 1;
                 if (wall_pos[k][opp] >= 0) {
                     int ck = is_vert ? (p_arr[k].box.x0 + p_arr[k].box.x1) : (p_arr[k].box.y0 + p_arr[k].box.y1);
@@ -1642,8 +1493,6 @@ void kp_seg_snap_drawn_frame_walls(
                     size_t i_wp = is_vert ? ((size_t)s * (size_t)w + (size_t)wp)
                                           : ((size_t)wp * (size_t)w + (size_t)s);
                     if (p_arr[k].pm[i_wp] == 0u) continue;
-                    /* Require `k` to approach from OUTSIDE `m`'s wall (`wp + out_s`) and terminate
-                     * shallowly (<= max_pen) inside `m`'s interior! */
                     int p_out1 = wp + out_s;
                     if (p_out1 < 0 || p_out1 >= lim) continue;
                     size_t i_out1 = is_vert ? ((size_t)s * (size_t)w + (size_t)p_out1)
@@ -1668,8 +1517,6 @@ void kp_seg_snap_drawn_frame_walls(
                         if (atom_id && atom_id[idx] != 0) continue;
                         p_arr[k].pm[idx] = 0u;
                     }
-                    /* Floor `m`'s own verified closed drawn border ink so 0px-flush borderless
-                     * panels never split `m`'s border 50/50 in Stage 4 geodesic/PDHG! */
                     for (int off = 0; off < wth; off++) {
                         int cp = wp + off * in_s;
                         if (cp < 0 || cp >= lim) break;
@@ -1702,12 +1549,18 @@ void kp_seg_snap_drawn_frame_walls(
             }
         }
     }
-    free(pm_bits_r2);
+}
 
-    /* Pass 3 (order-independent & transitive on nested insets A < B < C!):
-     * Handles both 4-wall framed insets (`inset_act[a]`) AND 3-wall framed insets (`is_inset[a][b]`
-     * with >= 3 verified thin drawn walls whose open side is bounded by the traced perpendicular
-     * wall endpoints!). Step 3a floors inset interiors FIRST; Step 3b zeroes larger hosts SECOND. */
+/* Pass 3 & Pass 4: Transitive 3/4-wall inset precedence + unbroken border stroke reinforcement. */
+static void kp_seg_walls_pass3_insets_and_pass4_borders(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    kp_spmask_t *p_arr, int K, const int32_t *atom_id, const uint8_t *is_inset,
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4],
+    const uint8_t inset_act[KP_SEG_MAX_PANELS]
+) {
     int p3_box[KP_SEG_MAX_PANELS][4];
     uint8_t p3_act[KP_SEG_MAX_PANELS];
     memset(p3_act, 0, sizeof(p3_act));
@@ -1756,10 +1609,7 @@ void kp_seg_snap_drawn_frame_walls(
                 int sub_owned = 0;
                 if (is_inset) {
                     for (int c = 0; c < K; c++) {
-                        if (is_inset[c * KP_SEG_MAX_PANELS + a] && p_arr[c].pm[idx] >= 128u) {
-                            sub_owned = 1;
-                            break;
-                        }
+                        if (is_inset[c * KP_SEG_MAX_PANELS + a] && p_arr[c].pm[idx] >= 128u) { sub_owned = 1; break; }
                     }
                 }
                 if (!sub_owned && p_arr[a].pm[idx] < 220u) p_arr[a].pm[idx] = 220u;
@@ -1785,8 +1635,6 @@ void kp_seg_snap_drawn_frame_walls(
         }
     }
 
-    /* Pass 4 (exact-D1 order-independent): reinforce each panel's verified unbroken border stroke
-     * [best_wp .. best_wp - 8*out_s] using a read-only occupancy check on wall strips only! */
     typedef struct { size_t idx; uint8_t k; } kp_p4_write_t;
     size_t p4_cap = 0u;
     for (int k = 0; k < K; k++) {
@@ -1846,6 +1694,152 @@ void kp_seg_snap_drawn_frame_walls(
         }
         free(p4_buf);
     }
+}
+
+void kp_seg_snap_drawn_frame_walls(
+    const uint8_t *g_eff, int is_dark, int w, int h,
+    kp_spmask_t *p_arr, int K, const int32_t *atom_id,
+    const uint8_t *is_inset,
+    int wall_pos[KP_SEG_MAX_PANELS][4],
+    int wall_lo[KP_SEG_MAX_PANELS][4],
+    int wall_hi[KP_SEG_MAX_PANELS][4],
+    int wall_thick[KP_SEG_MAX_PANELS][4],
+    uint8_t inset_act[KP_SEG_MAX_PANELS],
+    int32_t *scratch_i32
+) {
+    memset(inset_act, 0, (size_t)KP_SEG_MAX_PANELS);
+    uint8_t has_host[KP_SEG_MAX_PANELS];
+    uint32_t non_host_mask[KP_SEG_MAX_PANELS];
+    memset(has_host, 0, sizeof(has_host));
+    for (int k = 0; k < K; k++) {
+        for (int s = 0; s < 4; s++) {
+            wall_pos[k][s] = -1;
+            wall_lo[k][s] = 0;
+            wall_hi[k][s] = 0;
+            wall_thick[k][s] = 4;
+        }
+        kp_sbox_t bk = p_arr[k].box;
+        int64_t ba_k = kp_max_i64(1, (int64_t)(bk.x1 - bk.x0) * (int64_t)(bk.y1 - bk.y0));
+        uint32_t nhm = 0u;
+        for (int m = 0; m < K; m++) {
+            if (m == k) continue;
+            int host = (is_inset && is_inset[k * KP_SEG_MAX_PANELS + m]) ? 1 : 0;
+            if (!host && p_arr[k].area * 100LL < 55LL * p_arr[m].area) {
+                kp_sbox_t bm = p_arr[m].box;
+                int ix0 = kp_max_i(bk.x0, bm.x0), iy0 = kp_max_i(bk.y0, bm.y0);
+                int ix1 = kp_min_i(bk.x1, bm.x1), iy1 = kp_min_i(bk.y1, bm.y1);
+                if (ix1 - ix0 > 24 && iy1 - iy0 > 24) {
+                    int64_t ov = (int64_t)(ix1 - ix0) * (int64_t)(iy1 - iy0);
+                    if (ov * 100LL >= 30LL * ba_k) host = 1;
+                }
+            }
+            if (host) has_host[k] = 1u;
+            else nhm |= (1u << (unsigned)m);
+        }
+        non_host_mask[k] = nhm;
+    }
+
+    size_t np = (size_t)w * (size_t)h;
+    uint32_t *pm_bits = (uint32_t *)scratch_i32;
+    if (pm_bits) {
+        memset(pm_bits, 0, np * sizeof(uint32_t));
+        for (int m = 0; m < K; m++) {
+            uint32_t bit = 1u << (unsigned)m;
+            const uint8_t *pm_m = p_arr[m].pm;
+            kp_sbox_t bm = p_arr[m].box;
+            int my0 = kp_max_i(0, bm.y0), my1 = kp_min_i(h, bm.y1);
+            int mx0 = kp_max_i(0, bm.x0), mx1 = kp_min_i(w, bm.x1);
+            for (int y = my0; y < my1; y++) {
+                const uint8_t *sr = pm_m + (size_t)y * (size_t)w;
+                uint32_t *dr = pm_bits + (size_t)y * (size_t)w;
+                for (int x = mx0; x < mx1; x++) if (sr[x] >= 128u) dr[x] |= bit;
+            }
+        }
+    }
+
+    kp_sbox_t trim_box[KP_SEG_MAX_PANELS];
+    uint32_t inset_occ_mask[KP_SEG_MAX_PANELS];
+    kp_seg_walls_compute_trim_boxes(w, h, p_arr, K, is_inset, has_host, pm_bits, trim_box, inset_occ_mask);
+
+    uint8_t blocked_by_other[KP_SEG_MAX_PANELS][4], blocked_near_edge[KP_SEG_MAX_PANELS][4];
+    uint8_t wall_is_thin[KP_SEG_MAX_PANELS][4], corner_locked[KP_SEG_MAX_PANELS][4];
+    int wall_pos_r0[KP_SEG_MAX_PANELS][4], wall_lo_r0[KP_SEG_MAX_PANELS][4];
+    int wall_hi_r0[KP_SEG_MAX_PANELS][4], wall_thick_r0[KP_SEG_MAX_PANELS][4];
+    uint8_t wall_is_thin_r0[KP_SEG_MAX_PANELS][4];
+    memset(blocked_by_other, 0, sizeof(blocked_by_other));
+    memset(blocked_near_edge, 0, sizeof(blocked_near_edge));
+    memset(wall_is_thin, 0, sizeof(wall_is_thin));
+    memset(corner_locked, 0, sizeof(corner_locked));
+    for (int k = 0; k < K; k++) {
+        for (int s = 0; s < 4; s++) {
+            wall_pos_r0[k][s] = -1; wall_lo_r0[k][s] = 0; wall_hi_r0[k][s] = 0;
+            wall_thick_r0[k][s] = 4; wall_is_thin_r0[k][s] = 0u;
+        }
+    }
+
+    uint32_t *pm_bits_cur = pm_bits;
+    uint32_t *pm_bits_r2 = NULL;
+    for (int jround = 0; jround < 2; jround++) {
+        if (jround == 1) {
+            for (int k = 0; k < K; k++) {
+                for (int s = 0; s < 4; s++) {
+                    wall_pos_r0[k][s] = wall_pos[k][s];
+                    wall_lo_r0[k][s] = wall_lo[k][s];
+                    wall_hi_r0[k][s] = wall_hi[k][s];
+                    wall_thick_r0[k][s] = wall_thick[k][s];
+                    wall_is_thin_r0[k][s] = wall_is_thin[k][s];
+                }
+            }
+            pm_bits_r2 = kp_seg_walls_build_round2_bits(
+                g_eff, is_dark, w, h, p_arr, K, atom_id, pm_bits,
+                wall_pos, wall_lo, wall_hi, wall_thick,
+                blocked_by_other, blocked_near_edge, corner_locked
+            );
+            if (!pm_bits_r2) break;
+            pm_bits_cur = pm_bits_r2;
+        }
+        for (int k = 0; k < K; k++) {
+            for (int side = 0; side < 4; side++) {
+                if (jround == 1 && (!blocked_by_other[k][side] || corner_locked[k][side])) continue;
+                kp_seg_walls_scan_panel_side(
+                    g_eff, is_dark, w, h, p_arr, K, k, side, jround,
+                    trim_box[k], non_host_mask[k], inset_occ_mask[k], (has_host[k] != 0u),
+                    atom_id, pm_bits_cur,
+                    wall_pos, wall_lo, wall_hi, wall_thick, wall_is_thin,
+                    blocked_by_other, blocked_near_edge
+                );
+            }
+        }
+    }
+
+    if (pm_bits_r2) {
+        kp_seg_walls_reconcile_rounds(
+            p_arr, K, non_host_mask,
+            wall_pos, wall_lo, wall_hi, wall_thick, wall_is_thin,
+            wall_pos_r0, wall_lo_r0, wall_hi_r0, wall_thick_r0, wall_is_thin_r0
+        );
+    }
+    kp_seg_walls_resolve_jordan_and_backface(
+        g_eff, is_dark, w, h, p_arr, K, atom_id, non_host_mask, inset_occ_mask,
+        wall_pos, wall_lo, wall_hi, wall_thick, wall_is_thin
+    );
+    kp_seg_walls_clamp_complete_and_flag_insets(
+        g_eff, is_dark, w, h, p_arr, K, is_inset,
+        wall_pos, wall_lo, wall_hi, wall_is_thin, inset_act
+    );
+    kp_seg_walls_pass2_clip_skirts(
+        g_eff, is_dark, w, h, p_arr, K, atom_id, pm_bits_cur, non_host_mask,
+        wall_pos, wall_lo, wall_hi, wall_thick, inset_act
+    );
+    kp_seg_walls_pass2b_nonpenetration(
+        g_eff, is_dark, w, h, p_arr, K, atom_id, non_host_mask, inset_occ_mask,
+        wall_pos, wall_lo, wall_hi, wall_thick, wall_is_thin
+    );
+    free(pm_bits_r2);
+    kp_seg_walls_pass3_insets_and_pass4_borders(
+        g_eff, is_dark, w, h, p_arr, K, atom_id, is_inset,
+        wall_pos, wall_lo, wall_hi, wall_is_thin, inset_act
+    );
 }
 
 static inline int8_t kp_cav_eval_pixel(

@@ -18,8 +18,18 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends gcc clang libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
       - name: Build static core, shared library & CLI (strict -Wconversion -Wshadow)
         run: make build
-      - name: Run all 11 native C11 core, host runtime & CLI tests
-        run: make test
+      - name: Build & statically analyze portable ONNX Runtime backend (libkomapress_ort.so)
+        run: |
+          mkdir -p /tmp/ort_sdk
+          curl -fsSL https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz | tar -xz -C /tmp/ort_sdk --strip-components=1
+          make ort ORT_ROOT=/tmp/ort_sdk
+          ldd build/libkomapress_ort.so | grep -q libonnxruntime
+          gcc -fanalyzer -O2 -std=c11 -ffp-contract=off -Wall -Wextra -Werror -Iinclude -isystem /tmp/ort_sdk/include -c src/host/kp_ort_backend.c -o /tmp/kp_ort_ana.o
+          rm -f /tmp/kp_ort_ana.o
+      - name: Run all 11 native C11 core, host runtime, live ORT & CLI tests
+        run: |
+          make test
+          rm -rf build/libkomapress_ort.so /tmp/ort_sdk
       - name: Run ASan + UBSan + float-cast-overflow across AVX2 & scalar + fuzz smoke
         run: make test-san
       - name: Cross-compile ARM64 NEON freestanding C11 core
@@ -60,7 +70,7 @@ jobs:
         run: make formal-smt
       - name: Layer 3 CBMC bit-exact C11 symbolic model checking
         run: make formal-cbmc
-      - name: Layer 4 Lean 4 <-> C11 22,000-vector differential oracle
+      - name: Layer 4 Lean 4 <-> C11 24,000-vector differential oracle
         run: make formal-diff
       - name: Layer 8 Parallel mutation-testing audit (100% kill rate)
         run: make formal-mutate

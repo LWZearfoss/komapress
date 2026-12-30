@@ -26,11 +26,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends gcc libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
+          sudo apt-get install -y -qq --no-install-recommends gcc curl libjpeg-dev libpng-dev libwebp-dev zlib1g-dev
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install libpng jpeg-turbo webp
-      - name: Build & smoke-test native komapress
+      - name: Build & smoke-test native komapress (+ portable ONNX Runtime backend)
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
             BREW_PREFIX="$(brew --prefix)"
@@ -38,21 +38,33 @@ jobs:
             export CPATH="${JPEG_PREFIX}/include:${BREW_PREFIX}/include"
             export LIBRARY_PATH="${JPEG_PREFIX}/lib:${BREW_PREFIX}/lib"
           fi
+          case "${{ matrix.target }}" in
+            linux-x86_64)  ORT_PKG="onnxruntime-linux-x64-1.22.0.tgz" ;;
+            linux-aarch64) ORT_PKG="onnxruntime-linux-aarch64-1.22.0.tgz" ;;
+            macos-arm64)   ORT_PKG="onnxruntime-osx-arm64-1.22.0.tgz" ;;
+          esac
+          mkdir -p /tmp/ort_sdk
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/${ORT_PKG}" | tar -xz -C /tmp/ort_sdk --strip-components=1
           make build
+          make ort ORT_ROOT=/tmp/ort_sdk ORT_EXTRA_RPATH=""
           if [ "${{ runner.os }}" = "macOS" ]; then
             otool -L build/libkomapress.dylib | grep -q libjpeg
+            otool -L build/libkomapress_ort.dylib | grep -q libonnxruntime
+            DYLD_LIBRARY_PATH=/tmp/ort_sdk/lib make test
           else
             ldd build/libkomapress.so | grep -q libjpeg
+            readelf -d build/libkomapress_ort.so | grep -q libonnxruntime
+            LD_LIBRARY_PATH=/tmp/ort_sdk/lib make test
           fi
-          make test
           ./build/komapress version
+          rm -rf /tmp/ort_sdk
       - name: Package release tarball
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
           PKG="komapress-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}/bin" "dist/${PKG}/lib" "dist/${PKG}/include" "dist/${PKG}/wasm"
           cp build/komapress "dist/${PKG}/bin/"
-          cp build/libkomapress.* build/libkomapress_core.a "dist/${PKG}/lib/"
+          cp build/libkomapress.* build/libkomapress_ort.* build/libkomapress_core.a "dist/${PKG}/lib/"
           cp include/komapress.h "dist/${PKG}/include/"
           cp web/wasm/komapress.wasm "dist/${PKG}/wasm/"
           cp LICENSE NOTICE README.md "dist/${PKG}/"

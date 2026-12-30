@@ -517,9 +517,15 @@ assert.equal(pResWhole.screens.length, 1);
   assert.equal(decOv.gray[barY * 120 + 6], 0, "Filled progress bar pixel should be Black (0)");
   assert.equal(decOv.gray[barY * 120 + 100], 170, "Unfilled 2-bit progress bar pixel should be LightGrey (170)!");
 
-  // (d) Cache-bust query string on single SIMD128 komapress.wasm
+  // (d) Cache-bust query string on single SIMD128 komapress.wasm (synced with include/komapress.h)
+  const hdrSrc = fs.readFileSync(path.join(root, "include/komapress.h"), "utf8");
+  const verMatch = hdrSrc.match(/KOMAPRESS_VERSION_STRING\s+"([^"]+)"/);
+  assert.ok(verMatch, "Missing KOMAPRESS_VERSION_STRING in include/komapress.h");
   const wasmJsSrc = fs.readFileSync(path.join(root, "web/src/wasm.js"), "utf8");
-  assert.ok(wasmJsSrc.includes('WASM_CACHE_VER = "4.0.2"'), "web/src/wasm.js missing WASM_CACHE_VER = 4.0.2!");
+  assert.ok(
+    wasmJsSrc.includes(`WASM_CACHE_VER = "${verMatch[1]}"`),
+    `web/src/wasm.js missing WASM_CACHE_VER = "${verMatch[1]}"!`
+  );
   assert.ok(wasmJsSrc.includes("komapress.wasm?v="), "web/src/wasm.js missing cache-busted komapress.wasm URL!");
 
   // (e) Hardware bezel safe area insets + footer corner clearance (upright & landscape_halves)
@@ -1783,6 +1789,92 @@ assert.equal(pResWhole.screens.length, 1);
         );
         assert.equal(deg.srcLabels, null);
         assert.equal(deg.regions[0].hasMask, false);
+      }
+
+      // 37. ONNX Runtime Web asset SHA-256 integrity verification, CacheStorage offline reuse & local-first baseUrl
+      {
+        const {
+          ORT_ASSETS,
+          loadVerifiedOrtAsset,
+          sha256PureJsHex,
+        } = await import(path.join(root, "web/src/hybrid_detector.js"));
+        for (const variant of ["all", "wasm"]) {
+          for (const key of ["module", "glue", "wasm"]) {
+            const a = ORT_ASSETS[variant][key];
+            assert.match(a.sha256, /^[0-9a-f]{64}$/, `Invalid SHA-256 pin for ${variant}.${key}`);
+          }
+        }
+        const payload = new TextEncoder().encode("export default { ok: true };");
+        const goodSha = sha256PureJsHex(payload);
+        const testAsset = { file: "ort.test.min.mjs", mime: "text/javascript", sha256: goodSha };
+
+        const store = new Map();
+        const mockCaches = {
+          async open() {
+            return {
+              async match(k) {
+                const v = store.get(k);
+                return v ? new Response(v) : undefined;
+              },
+              async put(k, resp) {
+                store.set(k, new Uint8Array(await resp.arrayBuffer()));
+              },
+              async delete(k) {
+                store.delete(k);
+              },
+            };
+          },
+        };
+
+        // (a) Tampered CDN response MUST be hard-rejected and never cached
+        await assert.rejects(
+          () => loadVerifiedOrtAsset(testAsset, {
+            baseUrl: "https://example.invalid/ort/",
+            cachesObj: mockCaches,
+            fetchFn: async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }),
+          }),
+          /SHA-256 mismatch/
+        );
+        assert.equal(store.size, 0, "Tampered ORT asset must not be persisted in CacheStorage!");
+
+        // (b) Self-hosted baseUrl loads verified bytes and caches for offline reuse
+        let fetchCount = 0;
+        let lastUrl = "";
+        const r1 = await loadVerifiedOrtAsset(testAsset, {
+          baseUrl: "https://komapress.local/vendor/ort",
+          cachesObj: mockCaches,
+          fetchFn: async (u) => {
+            fetchCount++;
+            lastUrl = u;
+            return new Response(payload, { status: 200 });
+          },
+        });
+        assert.equal(r1.fromCache, false);
+        assert.equal(lastUrl, "https://komapress.local/vendor/ort/ort.test.min.mjs");
+        assert.equal(fetchCount, 1);
+
+        // (c) Second call boots 100% offline from CacheStorage with zero fetches
+        const r2 = await loadVerifiedOrtAsset(testAsset, {
+          baseUrl: "https://komapress.local/vendor/ort",
+          cachesObj: mockCaches,
+          fetchFn: async () => { throw new Error("Should not hit network on verified cache hit"); },
+        });
+        assert.equal(r2.fromCache, true);
+        assert.deepEqual(Array.from(r2.bytes), Array.from(payload));
+
+        // (d) Corrupted CacheStorage entry is evicted and re-fetched cleanly
+        const cacheKey = Array.from(store.keys())[0];
+        store.set(cacheKey, new Uint8Array([9, 9, 9]));
+        const r3 = await loadVerifiedOrtAsset(testAsset, {
+          baseUrl: "https://komapress.local/vendor/ort/",
+          cachesObj: mockCaches,
+          fetchFn: async () => {
+            fetchCount++;
+            return new Response(payload, { status: 200 });
+          },
+        });
+        assert.equal(r3.fromCache, false);
+        assert.equal(fetchCount, 2);
       }
 
       assert.equal(ex.wasm_active_bytes(), 0, "New WASM guards leaked memory!");
