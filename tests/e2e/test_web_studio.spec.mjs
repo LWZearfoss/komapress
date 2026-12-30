@@ -22,6 +22,9 @@ import { fileURLToPath } from "node:url";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const webDir = path.join(root, "web");
+const headersSrc = fs.readFileSync(path.join(webDir, "_headers"), "utf8");
+const cspLine = headersSrc.split("\n").find((l) => l.trim().startsWith("Content-Security-Policy:")) || "";
+const cspValue = cspLine ? cspLine.trim().slice("Content-Security-Policy:".length).trim() : "";
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -54,7 +57,9 @@ function startStaticServer() {
         return;
       }
       const ext = path.extname(filePath).toLowerCase();
-      res.writeHead(200, { "Content-Type": MIME[ext] || "application/octet-stream" });
+      const hdrs = { "Content-Type": MIME[ext] || "application/octet-stream" };
+      if (cspValue) hdrs["Content-Security-Policy"] = cspValue;
+      res.writeHead(200, hdrs);
       fs.createReadStream(filePath).pipe(res);
     });
     server.listen(0, "127.0.0.1", () => {

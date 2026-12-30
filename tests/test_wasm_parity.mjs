@@ -1875,6 +1875,14 @@ assert.equal(pResWhole.screens.length, 1);
         });
         assert.equal(r3.fromCache, false);
         assert.equal(fetchCount, 2);
+
+        // (e) Regression guard: never set ort.env.wasm.wasmBinary alongside blob: wasmPaths.mjs
+        // (ORT 1.21 skips locateFile when wasmBinary is set, deadlocking Emscripten `new URL(..., blob:)`).
+        const hdSrc = fs.readFileSync(path.join(root, "web/src/hybrid_detector.js"), "utf8");
+        assert.match(hdSrc, /ort\.env\.wasm\.wasmPaths\s*=\s*\{\s*mjs:\s*glueBlobUrl,\s*wasm:\s*wasmBlobUrl\s*\}/);
+        assert.match(hdSrc, /ort\.env\.wasm\.wasmBinary\s*=\s*undefined/);
+        assert.match(hdSrc, /ort\.env\.wasm\.proxy\s*=\s*false/);
+        assert.match(hdSrc, /ort\.env\.wasm\.initTimeout\s*=\s*\d+/);
       }
 
       assert.equal(ex.wasm_active_bytes(), 0, "New WASM guards leaked memory!");

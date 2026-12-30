@@ -581,19 +581,29 @@ export async function loadVerifiedOrtAsset(asset, { baseUrl = null, fetchFn = nu
   return { bytes, fromCache: false, url };
 }
 
+function revokeOrtBlobUrls() {
+  for (const oldUrl of _ortBlobUrls) {
+    try { URL.revokeObjectURL(oldUrl); } catch { /* ignore */ }
+  }
+  _ortBlobUrls = [];
+}
+
 async function loadOrtRuntime(preferLeanWasm = false, ortBaseUrl = null) {
   const variant = preferLeanWasm ? "wasm" : "all";
   if (_ortModule && _ortVariant === variant) return _ortModule;
   const spec = ORT_ASSETS[variant];
-  const [modRes, glueRes, wasmRes] = await Promise.all([
+  let [modRes, glueRes, wasmRes] = await Promise.all([
     loadVerifiedOrtAsset(spec.module, { baseUrl: ortBaseUrl }),
     loadVerifiedOrtAsset(spec.glue, { baseUrl: ortBaseUrl }),
     loadVerifiedOrtAsset(spec.wasm, { baseUrl: ortBaseUrl }),
   ]);
 
   const modBlobUrl = URL.createObjectURL(new Blob([modRes.bytes], { type: spec.module.mime }));
+  modRes = null;
   const glueBlobUrl = URL.createObjectURL(new Blob([glueRes.bytes], { type: spec.glue.mime }));
+  glueRes = null;
   const wasmBlobUrl = URL.createObjectURL(new Blob([wasmRes.bytes], { type: spec.wasm.mime }));
+  wasmRes = null;
 
   let mod;
   try {
@@ -605,17 +615,20 @@ async function loadOrtRuntime(preferLeanWasm = false, ortBaseUrl = null) {
     throw err;
   }
   URL.revokeObjectURL(modBlobUrl);
-  for (const oldUrl of _ortBlobUrls) {
-    try { URL.revokeObjectURL(oldUrl); } catch { /* ignore */ }
-  }
+  revokeOrtBlobUrls();
   _ortBlobUrls = [glueBlobUrl, wasmBlobUrl];
 
   const ort = mod.default || mod;
   if (ort?.env?.wasm) {
+    // Pass verified Blob URLs via wasmPaths ONLY (never set wasmBinary alongside a blob: mjs URL:
+    // ORT 1.21 skips locateFile when wasmBinary is set, causing Emscripten's glue to call
+    // `new URL("*.wasm", import.meta.url)` on the blob: URL and deadlock initializeWebAssembly).
     ort.env.wasm.wasmPaths = { mjs: glueBlobUrl, wasm: wasmBlobUrl };
-    ort.env.wasm.wasmBinary = wasmRes.bytes;
+    ort.env.wasm.wasmBinary = undefined;
+    ort.env.wasm.proxy = false;
     ort.env.wasm.numThreads = 1; // Single-thread safe without COOP/COEP SharedArrayBuffer requirement
     ort.env.wasm.simd = true;
+    ort.env.wasm.initTimeout = 30000;
   }
   _ortModule = ort;
   _ortVariant = variant;
@@ -676,6 +689,7 @@ export async function ensureMlSession({
             };
         const session = await ort.InferenceSession.create(bytes, sessionOpts);
         bytes = null;
+        revokeOrtBlobUrls();
         _sessionState = {
           ort,
           session,
