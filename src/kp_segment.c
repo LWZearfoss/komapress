@@ -3564,6 +3564,33 @@ static int32_t kp_seg_stage2_lock_borders_and_seeds(
     return max_px_act;
 }
 
+static int kp_seg_edges_push(
+    kp_seg_edge_t **io_edges, size_t *io_n, size_t *io_cap,
+    int32_t u, int32_t v, float we, int64_t *deg_q20
+) {
+    if (*io_n >= *io_cap) {
+        size_t cur_cap = *io_cap;
+        if (cur_cap == 0u || cur_cap > SIZE_MAX / 2u) return -1;
+        size_t new_cap = cur_cap * 2u;
+        kp_seg_edge_t *ne = (kp_seg_edge_t *)kp_malloc_n(new_cap, sizeof(kp_seg_edge_t));
+        if (!ne) return -1;
+        if (*io_n > 0u) memcpy(ne, *io_edges, (*io_n) * sizeof(kp_seg_edge_t));
+        free(*io_edges);
+        *io_edges = ne;
+        *io_cap = new_cap;
+    }
+    int32_t eu = (u >= 0) ? u : v;
+    int32_t ev = (u >= 0) ? v : u;
+    kp_seg_edge_t *e = &(*io_edges)[(*io_n)++];
+    e->u = eu;
+    e->v = ev;
+    e->w = we;
+    int64_t wq = kp_seg_llround_d((double)we * 1048576.0);
+    deg_q20[eu] += wq;
+    if (ev >= 0) deg_q20[ev] += wq;
+    return 0;
+}
+
 /* Stage 4 helper: Build compact quotient-graph edge list, exact-D1 Q20 node degrees, and ink CC flags. */
 static int kp_seg_stage4_build_edges_and_ink_flags(
     const uint8_t *ink, const kp_geo_feat_t *feat, const kp_spmask_t *p_arr, int K,
@@ -3579,8 +3606,7 @@ static int kp_seg_stage4_build_edges_and_ink_flags(
     int64_t *deg_q20 = (int64_t *)kp_calloc_n((size_t)kp_max_i(1, n_act), sizeof(int64_t));
     if (!edges || !deg_q20) { free(edges); free(deg_q20); return -1; }
 
-    int edge_oom = 0;
-    for (int y = 0; y < h && !edge_oom; y++) {
+    for (int y = 0; y < h; y++) {
         size_t row = (size_t)y * (size_t)w;
         const int32_t *nr = node_of_px + row;
         const int32_t *nr1 = (y + 1 < h) ? (nr + w) : NULL;
@@ -3595,50 +3621,25 @@ static int kp_seg_stage4_build_edges_and_ink_flags(
             if (x + 1 < w) {
                 int32_t v = nr[x + 1];
                 if (u != v && (u >= 0 || v >= 0)) {
-                    if (n_edges >= edge_cap) {
-                        size_t nbytes = 0;
-                        if (edge_cap == 0u || edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes) || nbytes == 0u) {
-                            edge_oom = 1; break;
-                        }
-                        kp_seg_edge_t *ne = (kp_seg_edge_t *)realloc(edges, nbytes);
-                        if (!ne) { edge_oom = 1; break; }
-                        edges = ne; edge_cap *= 2u;
-                    }
                     size_t p = row + (size_t)x;
                     float we = kp_seg_edge_weight_feat(feat, 0, p, p + 1u);
-                    int32_t eu = (u >= 0) ? u : v, ev = (u >= 0) ? v : u;
-                    edges[n_edges].u = eu; edges[n_edges].v = ev; edges[n_edges].w = we;
-                    n_edges++;
-                    int64_t wq = kp_seg_llround_d((double)we * 1048576.0);
-                    deg_q20[eu] += wq;
-                    if (ev >= 0) deg_q20[ev] += wq;
+                    if (kp_seg_edges_push(&edges, &n_edges, &edge_cap, u, v, we, deg_q20) != 0) {
+                        free(edges); free(deg_q20); return -1;
+                    }
                 }
             }
             if (nr1) {
                 int32_t v = nr1[x];
                 if (u != v && (u >= 0 || v >= 0)) {
-                    if (n_edges >= edge_cap) {
-                        size_t nbytes = 0;
-                        if (edge_cap == 0u || edge_cap > SIZE_MAX / 2u || !kp_mul_size(edge_cap * 2u, sizeof(kp_seg_edge_t), &nbytes) || nbytes == 0u) {
-                            edge_oom = 1; break;
-                        }
-                        kp_seg_edge_t *ne = (kp_seg_edge_t *)realloc(edges, nbytes);
-                        if (!ne) { edge_oom = 1; break; }
-                        edges = ne; edge_cap *= 2u;
-                    }
                     size_t p = row + (size_t)x;
                     float we = kp_seg_edge_weight_feat(feat, 1, p, p + (size_t)w);
-                    int32_t eu = (u >= 0) ? u : v, ev = (u >= 0) ? v : u;
-                    edges[n_edges].u = eu; edges[n_edges].v = ev; edges[n_edges].w = we;
-                    n_edges++;
-                    int64_t wq = kp_seg_llround_d((double)we * 1048576.0);
-                    deg_q20[eu] += wq;
-                    if (ev >= 0) deg_q20[ev] += wq;
+                    if (kp_seg_edges_push(&edges, &n_edges, &edge_cap, u, v, we, deg_q20) != 0) {
+                        free(edges); free(deg_q20); return -1;
+                    }
                 }
             }
         }
     }
-    if (edge_oom) { free(edges); free(deg_q20); return -1; }
 
     int n_ic = 0;
     uint8_t *cc_flags = NULL;
@@ -4431,7 +4432,7 @@ KP_API int kp_segment_ml_masks_u8(
         goto cleanup;
     }
 
-    node_of_px = (int32_t *)kp_malloc_n(np, sizeof(int32_t));
+    node_of_px = (int32_t *)kp_calloc_n(np, sizeof(int32_t));
     atom_remap = aid_r ? (int32_t *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int32_t)) : NULL;
     act_atom_kind = aid_r ? (uint8_t *)kp_calloc_n((size_t)(n_atoms + 1), 1u) : NULL;
     act_gn_owner = (aid_r && gn_owner) ? (int *)kp_malloc_n((size_t)(n_atoms + 1), sizeof(int)) : NULL;
